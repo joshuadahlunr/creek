@@ -311,7 +311,7 @@ direct_abstract_declarator <-
 # --- Initializers (C23 §6.7.10) ----------------------------------------------
 
 initializer <-
-	braced_initializer
+	braced_initializer &(',' / ';' / '}')
 	/ assignment_expression
 
 braced_initializer <-
@@ -362,10 +362,13 @@ balanced_token <-
 # Statements and Blocks (C23 §6.8 + Creek extensions)
 # =============================================================================
 
-# A block may end with an optional trailing expression without `;` (`B-Result`),
-# yielding that expression's value in expression position or `void` when absent.
+# A block is a first-class expression (`CK-Block`, DOIR `B-Result`): when its final element is
+# an expression without a trailing `;`, it yields that expression's value; otherwise it yields `void`.
+# Checking `!tail_expression` before `block_item` ensures trailing block/if/loop expressions and
+# compound tail expressions such as `{ int a = 1; a } + { int b = 2; b }` are captured intact,
+# while statement-position `{ setup(); } *p = 42;` still parses as two separate statements.
 block_expression <-
-	'{' _ block_item* tail_expression? '}' _
+	'{' _ (!tail_expression block_item)* tail_expression? '}' _
 
 block_item <-
 	labeled_item

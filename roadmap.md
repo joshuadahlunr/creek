@@ -70,7 +70,7 @@ This roadmap sequences Creek from the initial repository scaffold and PEG gramma
 
 - **Goal:** Full semantic checking and DOIR lowering for Creek's structured expression and cleanup extensions.
 - **Deliverables:**
-  - Trailing-expression blocks (`CK-Block` -> DOIR `B-Result`) and value-producing `if`/`else` (`CK-If` -> DOIR `B-If`).
+  - Blocks as first-class expressions (`CK-Block` -> DOIR `B-Result`), implicit tail-expression return from function bodies (`CK-TailReturn`), and value-producing `if`/`else` (`CK-If` -> DOIR `B-If`).
   - Dual-mode expression loops: DOIR `B-Loop` value collection (`CK-LoopCollect` for both comptime `T[N]` and dynamic heap `T*`) and `break expr;` + `else expr` (`CK-LoopBreak`), with `CK-LoopMix` diagnostics.
   - Lexical LIFO `defer` (`CK-Defer` -> DOIR `B-Defer` `std.defer`), enforcing `CK-DeferJump` and `CK-DeferEscape` across `return`, `break`, `continue`, and `goto`.
 - **Verification:**

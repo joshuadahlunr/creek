@@ -75,10 +75,20 @@ Creek targets DOIR's `std` contract and ABI rules directly inside the shared ECR
 
 ### 5.1 Expression Blocks and Expression `if`
 
-- **[CK-Block] Trailing-Expression Blocks (`B-Result`):**
-  A compound block `{ item_1 ... item_n tail_expr }` whose final element is an expression without a trailing `;` evaluates to the value and type of `tail_expr`, lowering directly to DOIR `std.block_result`.
-  A block ending with `;`, a declaration, or a void statement evaluates to `void` (`std.nothing`).
-  In an initializer (`int x = { ... }`), C23 braced initializers (`{}`, `{ 1, 2 }`, `{ .a = 1 }`) take precedence over block expressions whenever the body is a valid initializer list.
+- **[CK-Block] Blocks Are Expressions (`B-Result`):**
+  Every compound block `{ item_1 ... item_n tail_expr }` is an expression usable in any expression position (initializers, assignments, `return` values, function arguments, unary/binary/ternary operands such as `{ int a = 1; a } + { int b = 2; b }`, postfix member/index/call receivers such as `{ struct Pair p = { 1, 2 }; p }.first`, and nested blocks).
+  - When the final element of a block is an expression without a trailing `;`, the block automatically yields the value and type of `tail_expr`, lowering directly to DOIR `std.block_result`.
+  - When a block is empty or ends with `;`, a declaration, or a `void` statement, it yields `void` (`std.nothing`).
+  - Any `defer` registered inside a block runs in LIFO order **after** `tail_expr` is evaluated into the block's result temporary and **before** the value is handed to the enclosing expression (`B-Defer` + `B-Result`).
+  - **Strict C23 compatibility boundaries:**
+    - In an initializer (`T x = { ... };`), a C23 braced initializer (`{}`, `{ 1, 2 }`, `{ .a = 1 }`) takes precedence when the braces close the initializer directly (followed by `,`, `;`, or `}`); if followed by an operator (such as `int x = { 1 } + 2;`) or containing statements/declarations (`int x = { int t = 1; t + 2 };`), it parses as a block expression.
+    - At the start of a statement (not as a block's final tail expression), a standalone `{ ... }` block terminates that statement at `}` so strict C23 code such as `{ setup(); } *p = 42;` never misparses `*p` as multiplication.
+- **[CK-TailReturn] Implicit Tail Return from Functions:**
+  In Creek mode, a function body is itself an expression block (`CK-Block`): its final expression without a trailing `;` is automatically returned as the function's result (lowering to DOIR `std.return`, with any active function-scope `defer` statements unwinding after evaluating the tail expression and before returning).
+  - Works identically for runtime functions (`int add(int a, int b) { a + b }`), expression-`if`/nested-block tails (`int abs_val(int x) { if (x < 0) { -x } else { x } }`), and `comptime` / `type`-returning functions (`comptime type Vec(comptime type T) { struct { T *data; size_t len; } }`).
+  - Explicit `return expr;` continues to work anywhere inside a function or nested expression block (`B-Return`).
+  - Appending `;` suppresses the tail value (yielding `void`); falling off the end of a non-`void` function without a tail expression or `return` is a compile-time error in Creek mode (except `main`, which retains C23's implicit `return 0;`).
+  - In strict C23 mode (`.c` / `--std=c23`), standard C23 return rules apply unchanged.
 - **[CK-If] Value-Producing `if` (`B-If`):**
   `if (cond) then_branch else else_branch` is valid in any expression position and lowers directly to DOIR `std.if`.
   - When used for a non-void value, the `else` branch is required (unless one branch diverges via `return`, `break`, `continue`, `goto`, or `[[noreturn]]`).

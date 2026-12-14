@@ -74,7 +74,11 @@ ACCEPT_TRANSLATION_UNITS = [
 	(
 		"creek_expression_blocks_and_if",
 		"""
-		int choose(int flag, int left, int right) {
+		struct Box { int value; };
+		int combine(int a, int b) {
+			a + b
+		}
+		int choose(int flag, int left, int right, int *out_ptr) {
 			int direct = if (flag) left else right;
 			int blocked = if (flag > 1) {
 				int doubled = left * 2;
@@ -86,7 +90,50 @@ ACCEPT_TRANSLATION_UNITS = [
 				int step = direct + blocked;
 				step * 3
 			};
-			return local;
+			int added = { int a = 1; a } + { int b = 2; b };
+			int scalar_block_add = { 1 } + 2;
+			int arg_blocks = combine({ int x = 1; x + 2 }, { int y = 3; y * 4 });
+			int field_from_block = { struct Box b = { .value = 9 }; b }.value;
+			{
+				int temp = local;
+				(void)temp;
+			}
+			*out_ptr = added + scalar_block_add;
+			{
+				int nested = arg_blocks + field_from_block;
+				nested + 1
+			}
+		}
+		""",
+	),
+	(
+		"creek_implicit_tail_returns",
+		"""
+		void close_fd(int fd);
+		int read_value(int fd);
+
+		int add(int a, int b) {
+			a + b
+		}
+
+		int abs_val(int x) {
+			if (x < 0) {
+				-x
+			} else {
+				x
+			}
+		}
+
+		int read_and_close(int fd) {
+			defer close_fd(fd);
+			read_value(fd)
+		}
+
+		comptime type Slice(comptime type Element) {
+			struct {
+				Element *data;
+				unsigned long length;
+			}
 		}
 		""",
 	),
@@ -329,6 +376,12 @@ def run_suite(parser, cases, expect_match):
 	return failures
 
 
+def count_rule(node, rule_name):
+	"""Returns how many nodes in `node`'s subtree have rule name `rule_name`."""
+	here = 1 if node.name == rule_name else 0
+	return here + sum(count_rule(child, rule_name) for child in node.nodes)
+
+
 def check_ast_shapes(parser):
 	"""Verifies key Creek constructs parse into their intended grammar rules and returns the failure count."""
 	checks = [
@@ -340,6 +393,8 @@ def check_ast_shapes(parser):
 		("int f(int c) { return if (c) 1 else 2; }", "if_expression"),
 		("int f(void) { return for (;;) { break 1; }; }", "loop_expression"),
 		("comptime type Vec(comptime type T) { return struct { T *p; }; }", "function_definition"),
+		("int f(void) { { int a = 1; a } + { int b = 2; b } }", "tail_expression"),
+		("int f(void) { int x = { 1 } + 2; x }", "block_expression"),
 	]
 	failures = 0
 	for source, expected_rule in checks:
@@ -349,6 +404,24 @@ def check_ast_shapes(parser):
 			failures += 1
 		else:
 			print(f"  ok shape {expected_rule}")
+
+	# Verify `{ int a = 1; a } + { int b = 2; b }` as a block's tail expression holds two inner block_expressions inside one tail_expression.
+	sum_tree = creek_grammar.parse_text(parser, "int f(void) { { int a = 1; a } + { int b = 2; b } }")
+	tail = sum_tree.child("external_declaration") if sum_tree is not None else None
+	if sum_tree is None or count_rule(sum_tree, "block_expression") != 3 or count_rule(sum_tree, "tail_expression") != 3 or tail is None:
+		print("FAIL shape block_expression_sum_tail", file=sys.stderr)
+		failures += 1
+	else:
+		print("  ok shape block_expression_sum_tail")
+
+	# Verify strict C23 `{ setup(); } *p = 42;` parses as two separate block_items (not multiplication).
+	c23_tree = creek_grammar.parse_text(parser, "void f(int *p) { { int s = 1; (void)s; } *p = 42; }")
+	if c23_tree is None or count_rule(c23_tree, "block_item") < 4:
+		print("FAIL shape c23_block_followed_by_deref", file=sys.stderr)
+		failures += 1
+	else:
+		print("  ok shape c23_block_followed_by_deref")
+
 	return failures
 
 
@@ -369,7 +442,7 @@ def main():
 	if failures:
 		print(f"\n{failures} grammar case(s) failed.", file=sys.stderr)
 		return 1
-	total = len(ACCEPT_TRANSLATION_UNITS) + len(REJECT_TRANSLATION_UNITS) + len(ACCEPT_PREPROCESSING) + 8
+	total = len(ACCEPT_TRANSLATION_UNITS) + len(REJECT_TRANSLATION_UNITS) + len(ACCEPT_PREPROCESSING) + 12
 	print(f"\nAll {total} grammar cases passed.")
 	return 0
 

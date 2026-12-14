@@ -7,7 +7,7 @@ Creek is a strict **ISO C23** (`ISO/IEC 9899:2024`) superset compiler frontend w
 - **Strict ISO C23 superset:** Plain `.c` and `.h` files compile unchanged under C23 rules.
   Creek files (`.ck`, headers `.hk`) enable Creek extensions by default, and strict C23 files can still opt in or use underscore-reserved aliases (`_Defer`, `_Comptime`, `_Doir`, `_Namespace`, `_Using`).
 - **DOIR extensions surfaced cleanly in C syntax:**
-  - **Expression blocks & `if`:** Trailing-expression blocks (`{ ... expr }`) and value-producing `if (cond) ... else ...` lowered to DOIR `B-Result` and `B-If`.
+  - **Blocks as expressions, implicit tail return, & expression `if`:** Any `{ ... expr }` block is a first-class expression yielding its final expression without `;` (usable in operands, calls, postfix `.field`, initializers, and function bodies, where the last expression is automatically returned), alongside value-producing `if (cond) ... else ...`, lowered to DOIR `B-Result` and `B-If`.
   - **Expression loops:** Both DOIR `B-Loop` value collection (per-iteration values collected into `T[N]` or a heap buffer `T*`) and single-value exit via `break expr;` + `else expr`.
   - **Lexical `defer`:** Scope-bound LIFO `defer stmt;` and `defer { ... }` lowered directly to DOIR `B-Defer` (`std.defer`).
   - **Full DOIR `comptime`:** `comptime` variables, blocks, parameters, functions, `comptime if` branch splicing (`C-Splice`), `comptime for`/`while`, and first-class `type` values/generics evaluated in-process by DOIR's comptime engine.
