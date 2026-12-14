@@ -1,0 +1,10 @@
+.dub/
+dub.selections.json
+*.o
+*.obj
+*.lst
+*.a
+*.lib
+bin/
+__pycache__/
+*.pyc

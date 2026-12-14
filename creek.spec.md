@@ -1,0 +1,171 @@
+# Creek Language Specification
+
+> **Guiding Principle:** Creek is a strict **ISO C23** (`ISO/IEC 9899:2024`) superset that surfaces DOIR's strongest structural, compile-time, and namespace capabilities cleanly in C syntax while lowering in place inside a single shared `libECRS` store.
+
+---
+
+## 1. Dialect Model and C23 Compatibility
+
+- **[C-Superset] Strict ISO C23 Superset:**
+  Every strictly conforming ISO/IEC 9899:2024 (C23) translation unit compiles with identical semantics under Creek's C23 mode without requiring source modifications.
+- **[C-Dialect] File Extension and Mode Selection:**
+  - `.c` and `.h` files default to **strict C23 mode** (`--std=c23`).
+  - `.ck` and `.hk` files default to **Creek mode** (`--std=creek`).
+  - Passing `--std=creek` enables Creek keywords in `.c`/`.h` files; passing `--std=c23` restricts `.ck`/`.hk` files to strict C23 keywords.
+  - Predefined macros: Creek defines `__STDC_VERSION__` as `202311L` in both modes, and defines `__CREEK__` to the compiler version in Creek mode (and `__CREEK_EXTENSIONS__` when underscore aliases are active).
+
+### Keyword Partition
+
+| Category | Keywords | Availability |
+| --- | --- | --- |
+| C23 standard | `alignas`, `alignof`, `auto`, `bool`, `break`, `case`, `char`, `const`, `constexpr`, `continue`, `default`, `do`, `double`, `else`, `enum`, `extern`, `false`, `float`, `for`, `goto`, `if`, `inline`, `int`, `long`, `nullptr`, `register`, `restrict`, `return`, `short`, `signed`, `sizeof`, `static`, `static_assert`, `struct`, `switch`, `thread_local`, `true`, `typedef`, `typeof`, `typeof_unqual`, `union`, `unsigned`, `void`, `volatile`, `while` | Always reserved |
+| C23 underscore | `_Alignas`, `_Alignof`, `_Atomic`, `_BitInt`, `_Bool`, `_Complex`, `_Decimal32`, `_Decimal64`, `_Decimal128`, `_Generic`, `_Imaginary`, `_Noreturn`, `_Static_assert`, `_Thread_local` | Always reserved |
+| Creek extensions | `comptime`, `defer`, `doir`, `import`, `namespace`, `type`, `using` | Reserved in Creek mode (`.ck`/`.hk`, `--std=creek`); ordinary identifiers in strict C23 mode |
+| Creek safe aliases | `_Comptime`, `_Defer`, `_Doir`, `_Import`, `_Namespace`, `_Type`, `_Using` | Always reserved (ISO C reserves leading `_` + uppercase for implementations), allowing Creek extensions in strict `.c`/`.h` files |
+| Contextual | `as` | Recognized only immediately after `import "..."`; remains an ordinary identifier everywhere else |
+
+---
+
+## 2. Built-in C23 Preprocessor
+
+- **[PP-C23] Full C23 Translation Phases 1–4:**
+  Creek implements a native `-betterC` D C23 preprocessor supporting physical line splicing (`\` + newline), comment stripping, tokenization, `#include <...>` / `#include "..."`, C23 `#embed`, object-like and function-like `#define` (including variadic `...`, `__VA_ARGS__`, and C23 `__VA_OPT__`), `#` stringification, `##` token pasting, `#undef`, `#if` / `#ifdef` / `#ifndef` / `#elif` / `#elifdef` / `#elifndef` / `#else` / `#endif`, `#line`, `#error`, C23 `#warning`, `#pragma`, and `#pragma once`.
+  An external host preprocessor (`cc -E`) is never required for normal compilation and is used only as a differential test oracle or explicit opt-in diagnostic fallback.
+- **[PP-Origin] Macro-Expansion Provenance in ECRS:**
+  Every preprocessed token carries a source-origin handle in the shared ECRS store recording its spelling location, macro-expansion parent, and `#include` stack.
+  Diagnostics emitted through `libdiagnose` render the primary error span alongside the macro call site and definition spans.
+- **[PP-Limits] Bounded Expansion:**
+  Include nesting depth, macro expansion depth, and expanded token counts are bounded by named limits enforced with explicit diagnostics rather than stack overflow or unbounded allocation.
+
+---
+
+## 3. Canonical Grammar and Context-Sensitive Disambiguation
+
+- **[SYN-PEG] Reference Grammar (`creek.peg`):**
+  [creek.peg](creek.peg) is the executable PEG specification for both Phase-4 preprocessing (`preprocessing_file`) and Phase-7 translation units (`translation_unit`), validated via `tools/creek_grammar.py` and `tests/grammar_test.py`.
+  The hand-written `-betterC` D parser must match `creek.peg` on every unambiguous input, verified continuously by a differential test harness.
+- **[SYN-Typedef] C Context-Sensitive Disambiguation Points:**
+  Because C's grammar depends on whether an identifier names a type in the active lexical scope, the D parser consults the ECRS symbol table at four points that pure PEG approximates by ordered choice:
+  1. `T * x;` inside a block: declaration of pointer `x` when `T` resolves to a type (or comptime type constructor), otherwise multiplication expression `T * x`.
+  2. `T (x);` inside a block: declaration of `x` with parenthesized declarator when `T` is a type, otherwise function call `T(x)`.
+  3. `(T) - x`, `(T) + x`, `(T) * x`, `(T) & x`: cast of unary expression when `T` is a type name, otherwise binary operator applied to parenthesized expression `(T)`.
+  4. `f(T, x)`: passing a type argument to a Creek `comptime type` parameter when `T` resolves to a type in scope.
+  In all other positions, Creek's extension syntax (`namespace a::b`, `::`, `defer`, `comptime`, `doir { ... }`, `if (...) ... else ...`, `for (...) { ... }`) is syntactically unambiguous.
+
+---
+
+## 4. ISO C23 Semantics and Lowering to DOIR
+
+Creek targets DOIR's `std` contract and ABI rules directly inside the shared ECRS store:
+
+- **Scalar and extended numeric types:** Standard C23 integer widths (`bool`, `char`, `short`, `int`, `long`, `long long`, signed/unsigned) lower to DOIR `std.u1`, `std.i8`–`std.i64`, `std.u8`–`std.u64` according to the active DOIR target data model (LP64 on Linux x86-64).
+  IEEE-754 `float` and `double` lower to `std.f32` and `std.f64`; `long double`, `_BitInt(N)`, `_Complex`, and `_Decimal*` lower onto DOIR's extended/optional numeric types or target-legalized lowering passes.
+- **Aggregates, enums, bitfields, and alignment:**
+  `struct` and `union` lower to DOIR aggregate types (`std.types.union`, `std.types.packed` for `[[gnu::packed]]`); `enum E : T` lowers to its underlying integer type `T` (or ABI-selected integer type when omitted).
+  Bitfields lower to shift/mask operations over backing integer storage units following the target psABI.
+  `alignas(N)` / `_Alignas(N)` attaches DOIR explicit alignment constraints to types, stack slots, and static slots.
+- **Memory, concurrency, and TLS:**
+  Local addressable variables lower to `std.stack.allocate`; VLAs lower to aligned dynamic stack allocations (`std.stack.push`/`pop`); `volatile` lowers to `std.pointers.load_volatile`/`store_volatile`; `_Atomic` lowers to `std.atomics.*`; `thread_local` lowers to `std.static.allocate_thread_local`; file-scope and `static` objects lower to DOIR `.rodata`/`.data`/`.bss` static slots with full static data relocations.
+- **C23 language features:**
+  `nullptr` (`nullptr_t`), `constexpr` objects (lowered to comptime-validated read-only values), `auto` single-declarator type deduction, `typeof` / `typeof_unqual`, `[[attributes]]` (`nodiscard`, `deprecated`, `fallthrough`, `maybe_unused`, `noreturn`, `unsequenced`, `reproducible`, plus vendor/Creek attributes), empty `{}` zero-initializers, `_Generic` compile-time type dispatch, unnamed function parameters, `int f(...)` parameterless variadics, labels before declarations and at block end, and message-optional `static_assert(cond)` are all first-class C23 semantics.
+
+---
+
+## 5. Creek Language Extensions
+
+### 5.1 Expression Blocks and Expression `if`
+
+- **[CK-Block] Trailing-Expression Blocks (`B-Result`):**
+  A compound block `{ item_1 ... item_n tail_expr }` whose final element is an expression without a trailing `;` evaluates to the value and type of `tail_expr`, lowering directly to DOIR `std.block_result`.
+  A block ending with `;`, a declaration, or a void statement evaluates to `void` (`std.nothing`).
+  In an initializer (`int x = { ... }`), C23 braced initializers (`{}`, `{ 1, 2 }`, `{ .a = 1 }`) take precedence over block expressions whenever the body is a valid initializer list.
+- **[CK-If] Value-Producing `if` (`B-If`):**
+  `if (cond) then_branch else else_branch` is valid in any expression position and lowers directly to DOIR `std.if`.
+  - When used for a non-void value, the `else` branch is required (unless one branch diverges via `return`, `break`, `continue`, `goto`, or `[[noreturn]]`).
+  - Both branches must have compatible types under C23 usual arithmetic / composite pointer conversions (or unify to the destination type when one branch diverges).
+  - An `if` without `else` in expression position has type `void`.
+
+### 5.2 Expression Loops
+
+Creek supports both DOIR value-collecting loops and single-value exit loops, distinguished unambiguously by how the loop produces its value:
+
+- **[CK-LoopCollect] Value-Collecting Loops (`B-Loop`):**
+  When a `for` or `while` expression's body block yields a non-void value of type `T` (via trailing expression) and contains no value-bearing `break expr;` targeting that loop, the loop lowers directly to DOIR's value-collecting `std.for` / `std.while` (`B-Loop`):
+  - **Fixed array destination (`T dst[N] = for (...) { expr };`):** valid when the trip count is comptime-known and equals `N`; produces an inline `T[N]` aggregate with zero heap allocation.
+  - **Dynamic pointer destination (`T *dst = for (...) { expr };`):** grows a heap buffer as iterations run, with element count readable via DOIR's `std.loop_size(dst)` and releasable via `std.free_loop_result(dst)`.
+- **[CK-LoopBreak] Single-Value Loop Exit (`break expr;` and `else expr`):**
+  A `for`, `while`, or `do ... while` expression whose body exits with `break expr;` yields the unified type of every `break expr;` targeting that loop and its optional `else fallback_expr`:
+  - If the loop terminates naturally (condition becomes false), `else fallback_expr` is evaluated and becomes the loop's value.
+  - Unless the loop is unconditionally non-terminating (`for (;;)` or `while (true)` with no natural exit), a non-void `break expr;` loop requires an `else` clause.
+  - Plain `break;` without an expression yields `void`.
+- **[CK-LoopMix] Mutual Exclusion:**
+  A single loop cannot simultaneously yield a non-void trailing body value (`CK-LoopCollect`) and execute a value-bearing `break expr;` (`CK-LoopBreak`); violating this is a compile-time diagnostic.
+
+### 5.3 Lexical `defer`
+
+- **[CK-Defer] Block-Scoped Cleanup (`B-Defer`):**
+  `defer stmt;` and `defer { ... }` (or `_Defer` in strict C23 mode) register a cleanup action bound to the enclosing lexical block scope and lower directly to DOIR `std.defer` (`lower_defers`).
+  - Active defers in exited scopes execute in strict reverse registration order (LIFO) before every scope exit: normal block end, `return`, `break`, `continue`, or `goto` leaving the scope.
+  - For `return expr;`, `expr` is evaluated first into the return temporary, then all active defers run, then the function returns that value.
+  - A `defer` inside an unreached branch never runs; a `defer` inside a loop body runs at the end of each iteration.
+- **[CK-DeferJump] No Jumping Past Initialization of `defer`:**
+  Jumping into a block past a `defer` registration via `goto` or `switch` is a compile-time error.
+- **[CK-DeferEscape] No Non-Local Exit Out of `defer`:**
+  `return`, `break`, `continue`, or `goto` targeting a label outside the `defer` body is a compile-time error.
+
+### 5.4 Full DOIR `comptime` and First-Class `type`
+
+- **[CK-Comptime] Compile-Time Evaluation (`C-Interpret`, `H-Det`):**
+  - `comptime` (or `_Comptime`) may qualify variables (`comptime int N = fib(8);`), function parameters (`T max(comptime type T, T a, T b)`), and functions (`comptime int fib(int n)`).
+  - `comptime { ... }` and `comptime expr` force compile-time evaluation of an expression or block via DOIR's in-process comptime evaluator (native x64 JIT / Mizu).
+  - Any `comptime` value of suitable scalar type is valid wherever C23 requires an integer or arithmetic constant expression (array bounds, `_BitInt(N)`, `alignas`, bitfield widths, enum values, `case` labels, and `static_assert`).
+  - Pure ordinary functions called inside a `comptime` context may also be evaluated at compile time following DOIR's `C-Call` / `C-Interpret` rules.
+- **[CK-Splice] Compile-Time Branching and Unrolling (`C-Splice`):**
+  - `comptime if (cond) { ... } else { ... }` is valid at top level, inside namespaces, inside `struct`/`union` member lists, inside statements, and in expression position.
+  - `cond` must evaluate at compile time; only the selected branch is semantically checked and lowered to DOIR (the untaken branch is parsed for syntactic validity and discarded).
+  - `comptime for (...) { ... }` and `comptime while (...) { ... }` iterate at compile time, instantiating/unrolling their body per iteration.
+- **[CK-Type] First-Class `type` Values and Generics:**
+  - `type` (or `_Type`) is a comptime-only type whose values are Creek/DOIR types (`comptime type IntPtr = type(int *);`).
+  - Anonymous `struct { ... }`, `union { ... }`, and `enum { ... }` definitions may appear as `type` values (for example, returned by a type-constructor function `comptime type Vec(comptime type T) { return struct { T *data; size_t len; }; }`).
+  - Functions taking one or more `comptime` parameters (including `comptime type` parameters) specialize deterministically per unique tuple of comptime argument values, reusing DOIR's structural type identity (`S-Struct`) and memoization.
+
+### 5.5 Namespaces and `using`
+
+- **[CK-Namespace] Namespaces (`R-Merge`):**
+  - `namespace a::b { ... }` (or `_Namespace`) introduces or re-opens nested namespaces, mapping directly onto DOIR `namespace` entities.
+  - Re-opening the same namespace across one or more headers/files merges its declarations just like DOIR `R-Merge`.
+  - `namespace alias = a::b;` defines a namespace alias.
+  - Qualified lookup `a::b::symbol` traverses namespaces from the current scope outward; leading `::symbol` resolves from the global translation-unit root.
+- **[CK-Using] `using` Declarations and Directives:**
+  - `using a::b::symbol;` binds `symbol` as a lexical alias in the current scope.
+  - `using namespace a::b;` makes every exported/visible declaration in `a::b` reachable by unqualified lookup in the current scope, diagnosing ambiguous collisions.
+  - `using Alias = TypeName;` defines a type alias equivalent to `typedef` with cleaner left-to-right syntax.
+- **[CK-Linkage] Namespace Linkage and C ABI Interop:**
+  - Declarations at global (file) scope retain unmangled C ABI symbol names (`foo` links as `foo`).
+  - External-linkage declarations inside a namespace `a::b` emit deterministic qualified linker names (defaulting to a canonical Creek prefix scheme such as `a__b__sym`, overridable via `[[creek::link_name("...")]]` or `[[creek::unmangled]]`).
+  - `static` declarations inside a namespace remain internal (`STB_LOCAL`) to the translation unit.
+
+### 5.6 DOIR Module Interop and Inline `doir` Blocks
+
+- **[CK-Import] Importing DOIR Modules (`I-Import`):**
+  `import "path/to/module.doir" as ns;` (or `_Import`) loads a DOIR module through DOIR's in-process import pipeline and binds its exported DOIR namespace as Creek namespace `ns` (accessed as `ns::item`).
+  Omitting `as ns` derives the namespace identifier from the module stem.
+- **[CK-Doir] Inline `doir { ... }` Blocks:**
+  `doir { ... }` (or `_Doir`) embeds raw DOIR declarations or statements directly inside a Creek translation unit, namespace, or function body.
+  Its body is parsed directly by `doir.core.parse` into the enclosing scope of the shared ECRS store, allowing Creek code to access DOIR symbols declared inside the block and vice versa.
+
+---
+
+## 6. Single Shared `libECRS` Store Architecture
+
+- **[CK-Store] Monolithic Shared Entity Store:**
+  Creek does not maintain a separate heap-allocated pointer AST or serialize intermediate `.doir` text to invoke DOIR as a subprocess.
+  Instead, a single `ecrs.context.Context` holds:
+  1. **Preprocessor and source origin components** (`creek.components.source`).
+  2. **Creek syntax, scope, namespace, and C23 type components** (`creek.components.ast`, `creek.components.types`, `creek.components.symbols`).
+  3. **Lowered DOIR IR components** (`doir.core.components.*`, `doir.components.*`), constructed in place through `doir.core.builders`.
+- **[CK-MidComptime] Mid-Frontend Comptime Queries:**
+  Because Creek and DOIR share one store, Creek lowers a `comptime` declaration or expression in place and invokes DOIR's evaluator directly to obtain concrete integer/aggregate/type results needed for C23 array bounds, `sizeof`, `comptime if`, and generic instantiation.
+- **[CK-Output] Unified Code Generation and Inspection:**
+  Once lowering completes, DOIR's own backend pipeline (`doir.build`) emits native executables, `.o` relocatable objects, `.so` shared libraries, Mizu bytecode, portable C11, or JIT execution.
+  `--emit-doir` prints the lowered DOIR entities directly from the shared store using `doir.printer`.

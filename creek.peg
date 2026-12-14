@@ -1,0 +1,853 @@
+# Creek PEG grammar: ISO/IEC 9899:2024 (C23) superset with DOIR extensions.
+#
+# Start rule: `translation_unit` (Phase-7 post-preprocessing C23 + Creek source).
+# Alternate start rule: `preprocessing_file` (Phase-4 C23 preprocessing directives and tokens).
+#
+# Context-sensitivity note:
+#   C's classic typedef-name ambiguities (`T * x;` vs multiplication, `(T) - x` vs subtraction,
+#   `T (x);` vs call) require a scope-aware type table during semantic parsing.
+#   In this pure context-free PEG, `TypedefOrTypeCall` matches any non-keyword qualified name
+#   and ordered choice favors declarations and casts where syntactically well-formed; the `-betterC`
+#   D parser consults the ECRS scope table at those exact decision points (see `creek.spec.md` §3).
+#
+# Loaded by `tools/creek_grammar.py` using `pe>=0.6` with `pe.MEMOIZE`.
+
+# =============================================================================
+# Phase 7: Translation Unit and Top-Level Declarations
+# =============================================================================
+
+translation_unit <- _ external_declaration* !.
+
+external_declaration <-
+	import_declaration
+	/ namespace_declaration
+	/ using_declaration
+	/ doir_block
+	/ comptime_top_item
+	/ static_assert_declaration
+	/ function_definition
+	/ declaration
+	/ empty_declaration
+
+empty_declaration <- ';' _
+
+# --- Creek top-level extensions ----------------------------------------------
+
+import_declaration <-
+	kw_import string_literal+ (kw_as Identifier)? ';' _
+
+namespace_declaration <-
+	kw_namespace Identifier '=' _ qualified_identifier ';' _
+	/ kw_namespace qualified_identifier '{' _ external_declaration* '}' _
+
+using_declaration <-
+	kw_using kw_namespace qualified_identifier ';' _
+	/ kw_using Identifier '=' _ type_name ';' _
+	/ kw_using qualified_identifier ';' _
+
+doir_block <-
+	kw_doir matching_braces _
+
+matching_braces <-
+	'{' enforested_content* '}'
+
+enforested_content <-
+	matching_braces
+	/ StringLiteralRaw
+	/ CharLiteralRaw
+	/ LineComment
+	/ LongComment
+	/ ![{}] .
+
+comptime_top_item <-
+	kw_comptime comptime_if_top
+	/ kw_comptime comptime_loop_top
+	/ kw_comptime block_expression
+
+comptime_if_top <-
+	kw_if '(' _ expression ')' _ '{' _ external_declaration* '}' _
+	(kw_else (comptime_if_top / '{' _ external_declaration* '}' _))?
+
+comptime_loop_top <-
+	(kw_for '(' _ for_header ')' _ / kw_while '(' _ expression ')' _)
+	'{' _ external_declaration* '}' _
+
+# =============================================================================
+# Declarations (C23 §6.7 + Creek extensions)
+# =============================================================================
+
+function_definition <-
+	attribute_specifier_seq? declaration_specifiers declarator attribute_specifier_seq? block_expression
+
+declaration <-
+	static_assert_declaration
+	/ attribute_specifier_seq declaration_specifiers init_declarator_list ';' _
+	/ declaration_specifiers init_declarator_list? ';' _
+	/ attribute_specifier_seq ';' _
+
+declaration_specifiers <-
+	concrete_declaration_specifiers
+	/ typedef_declaration_specifiers
+	/ inferred_declaration_specifiers
+
+concrete_declaration_specifiers <-
+	non_type_declaration_specifier* concrete_type_specifier (non_type_declaration_specifier / concrete_type_specifier)*
+
+typedef_declaration_specifiers <-
+	non_type_declaration_specifier* typedef_or_type_call non_type_declaration_specifier*
+
+inferred_declaration_specifiers <-
+	non_type_declaration_specifier+
+
+non_type_declaration_specifier <-
+	storage_class_specifier
+	/ type_qualifier
+	/ function_specifier
+	/ alignment_specifier
+
+init_declarator_list <-
+	init_declarator (',' _ init_declarator)*
+
+init_declarator <-
+	declarator ('=' _ initializer)?
+
+storage_class_specifier <-
+	kw_auto
+	/ kw_comptime
+	/ kw_constexpr
+	/ kw_extern
+	/ kw_register
+	/ kw_static
+	/ kw_thread_local
+	/ kw_typedef
+
+type_specifier_qualifier <-
+	type_qualifier
+	/ alignment_specifier
+	/ concrete_type_specifier
+	/ typedef_or_type_call
+
+# Built-in, composite, or keyword-introduced type specifiers (never a bare typedef name).
+concrete_type_specifier <-
+	kw_void
+	/ kw_char
+	/ kw_short
+	/ kw_int
+	/ kw_long
+	/ kw_float
+	/ kw_double
+	/ kw_signed
+	/ kw_unsigned
+	/ kw_bool
+	/ kw_complex
+	/ kw_imaginary
+	/ kw_decimal32
+	/ kw_decimal64
+	/ kw_decimal128
+	/ kw_type
+	/ bitint_specifier
+	/ atomic_type_specifier
+	/ struct_or_union_specifier
+	/ enum_specifier
+	/ typeof_specifier
+
+bitint_specifier <-
+	kw_bitint '(' _ constant_expression ')' _
+
+atomic_type_specifier <-
+	kw_atomic '(' _ type_name ')' _
+
+typeof_specifier <-
+	(kw_typeof_unqual / kw_typeof) '(' _ (type_name / expression) ')' _
+
+# A typedef name or Creek comptime type constructor call such as `Vec(int)` or `ns::Slice(u8)`.
+# A bare typedef name is never followed immediately by `=`, preventing `auto x = 1` from consuming `x`.
+typedef_or_type_call <-
+	qualified_identifier '(' _ type_call_argument_list? ')' _
+	/ qualified_identifier &(
+		'*'
+		/ '(' _ ('*' / Identifier)
+		/ Identifier
+		/ '[['
+		/ kw_const / kw_restrict / kw_volatile / kw_atomic
+		/ kw_auto / kw_comptime / kw_constexpr / kw_extern / kw_register / kw_static / kw_thread_local / kw_typedef
+		/ kw_inline / kw_noreturn / kw_alignas
+		/ ')' / ',' / ';' / ':' / '[' / '{'
+	)
+
+type_call_argument_list <-
+	type_call_argument (',' _ type_call_argument)*
+
+type_call_argument <-
+	type_name &(',' / ')')
+	/ assignment_expression
+
+# --- Structs, unions, and enums (C23 §6.7.2) ---------------------------------
+
+struct_or_union_specifier <-
+	struct_or_union attribute_specifier_seq? (
+		qualified_identifier? '{' _ member_declaration* '}' _
+		/ qualified_identifier
+	)
+
+struct_or_union <-
+	kw_struct / kw_union
+
+member_declaration <-
+	static_assert_declaration
+	/ comptime_member_item
+	/ attribute_specifier_seq? specifier_qualifier_list member_declarator_list? ';' _
+
+comptime_member_item <-
+	kw_comptime kw_if '(' _ expression ')' _ '{' _ member_declaration* '}' _
+	(kw_else (comptime_member_item / '{' _ member_declaration* '}' _))?
+
+specifier_qualifier_list <-
+	(
+		non_type_qualifier_specifier* concrete_type_specifier (non_type_qualifier_specifier / concrete_type_specifier)*
+		/ non_type_qualifier_specifier* typedef_or_type_call non_type_qualifier_specifier*
+	) attribute_specifier_seq?
+
+non_type_qualifier_specifier <-
+	type_qualifier
+	/ alignment_specifier
+
+member_declarator_list <-
+	member_declarator (',' _ member_declarator)*
+
+member_declarator <-
+	declarator? ':' !':' _ constant_expression
+	/ declarator
+
+enum_specifier <-
+	kw_enum attribute_specifier_seq? (
+		qualified_identifier? enum_type_specifier? '{' _ enumerator_list (',' _)? '}' _
+		/ qualified_identifier enum_type_specifier?
+	)
+
+enum_type_specifier <-
+	':' !':' _ specifier_qualifier_list
+
+enumerator_list <-
+	enumerator (',' _ enumerator)*
+
+enumerator <-
+	Identifier attribute_specifier_seq? ('=' _ constant_expression)?
+
+# --- Qualifiers, function specifiers, alignment, static_assert ---------------
+
+type_qualifier <-
+	kw_const
+	/ kw_restrict
+	/ kw_volatile
+	/ kw_atomic !'('
+
+function_specifier <-
+	kw_inline
+	/ kw_noreturn
+
+alignment_specifier <-
+	kw_alignas '(' _ (type_name / constant_expression) ')' _
+
+static_assert_declaration <-
+	kw_static_assert '(' _ constant_expression (',' _ string_literal+)? ')' _ ';' _
+
+# --- Declarators and type names (C23 §6.7.6–6.7.7) ---------------------------
+
+declarator <-
+	pointer? direct_declarator
+
+direct_declarator <-
+	(
+		'(' _ declarator ')' _
+		/ qualified_identifier attribute_specifier_seq?
+	) declarator_suffix*
+
+declarator_suffix <-
+	array_declarator_suffix attribute_specifier_seq?
+	/ function_declarator_suffix attribute_specifier_seq?
+
+array_declarator_suffix <-
+	'[' _ (
+		kw_static type_qualifier_list? assignment_expression
+		/ type_qualifier_list kw_static assignment_expression
+		/ type_qualifier_list? '*' _
+		/ type_qualifier_list? assignment_expression?
+	) ']' _
+
+function_declarator_suffix <-
+	'(' _ parameter_type_list? ')' _
+
+pointer <-
+	('*' _ attribute_specifier_seq? type_qualifier_list?)+
+
+type_qualifier_list <-
+	type_qualifier+
+
+parameter_type_list <-
+	parameter_list (',' _ '...' _)?
+	/ '...' _
+
+parameter_list <-
+	parameter_declaration (',' _ parameter_declaration)*
+
+parameter_declaration <-
+	attribute_specifier_seq? declaration_specifiers (declarator / abstract_declarator)?
+
+type_name <-
+	specifier_qualifier_list abstract_declarator?
+
+abstract_declarator <-
+	pointer direct_abstract_declarator?
+	/ direct_abstract_declarator
+
+direct_abstract_declarator <-
+	(
+		'(' _ abstract_declarator ')' _
+		/ array_declarator_suffix attribute_specifier_seq?
+		/ function_declarator_suffix attribute_specifier_seq?
+	) declarator_suffix*
+
+# --- Initializers (C23 §6.7.10) ----------------------------------------------
+
+initializer <-
+	braced_initializer
+	/ assignment_expression
+
+braced_initializer <-
+	'{' _ '}' _
+	/ '{' _ initializer_list (',' _)? '}' _
+
+initializer_list <-
+	designation? initializer (',' _ designation? initializer)*
+
+designation <-
+	designator+ '=' _
+
+designator <-
+	'[' _ constant_expression ']' _
+	/ '.' !'.' _ Identifier
+
+# --- C23 Attributes (C23 §6.7.12) --------------------------------------------
+
+attribute_specifier_seq <-
+	attribute_specifier+
+
+attribute_specifier <-
+	'[[' _ attribute_list? ']]' _
+
+attribute_list <-
+	attribute? (',' _ attribute?)*
+
+attribute <-
+	attribute_token attribute_argument_clause?
+
+attribute_token <-
+	Identifier '::' _ Identifier
+	/ Identifier
+
+attribute_argument_clause <-
+	'(' _ balanced_token_sequence? ')' _
+
+balanced_token_sequence <-
+	balanced_token+
+
+balanced_token <-
+	'(' _ balanced_token_sequence? ')' _
+	/ '[' _ balanced_token_sequence? ']' _
+	/ '{' _ balanced_token_sequence? '}' _
+	/ !(')' / ']' / '}') (StringLiteralRaw / CharLiteralRaw / (![()\[\]{} \t\r\n\v\f] .)+) _
+
+# =============================================================================
+# Statements and Blocks (C23 §6.8 + Creek extensions)
+# =============================================================================
+
+# A block may end with an optional trailing expression without `;` (`B-Result`),
+# yielding that expression's value in expression position or `void` when absent.
+block_expression <-
+	'{' _ block_item* tail_expression? '}' _
+
+block_item <-
+	labeled_item
+	/ defer_statement
+	/ doir_block
+	/ import_declaration
+	/ namespace_declaration
+	/ using_declaration
+	/ comptime_statement
+	/ unlabeled_statement
+	/ declaration
+
+labeled_item <-
+	label (declaration / unlabeled_statement)?
+
+label <-
+	attribute_specifier_seq? (
+		kw_case constant_expression ':' !':' _
+		/ kw_default ':' !':' _
+		/ Identifier ':' !':' _
+	)
+
+statement <-
+	labeled_item
+	/ defer_statement
+	/ doir_block
+	/ comptime_statement
+	/ unlabeled_statement
+
+unlabeled_statement <-
+	attribute_specifier_seq? primary_block_statement
+	/ attribute_specifier_seq? jump_statement
+	/ expression_statement
+
+primary_block_statement <-
+	block_expression
+	/ selection_statement
+	/ iteration_statement
+
+defer_statement <-
+	kw_defer (block_expression / statement)
+
+comptime_statement <-
+	kw_comptime (
+		selection_statement
+		/ iteration_statement
+		/ block_expression
+	)
+
+expression_statement <-
+	attribute_specifier_seq? expression? ';' _
+
+selection_statement <-
+	kw_if '(' _ expression ')' _ statement (kw_else statement)?
+	/ kw_switch '(' _ expression ')' _ statement
+
+iteration_statement <-
+	kw_while '(' _ expression ')' _ statement (kw_else statement)?
+	/ kw_do statement kw_while '(' _ expression ')' _ (kw_else statement / ';' _)
+	/ kw_for '(' _ for_header ')' _ statement (kw_else statement)?
+
+for_header <-
+	for_init expression? ';' _ expression?
+
+for_init <-
+	declaration
+	/ expression? ';' _
+
+jump_statement <-
+	kw_goto Identifier ';' _
+	/ kw_continue ';' _
+	/ kw_break expression? ';' _
+	/ kw_return expression? ';' _
+
+tail_expression <-
+	expression &'}'
+
+# =============================================================================
+# Expressions (C23 §6.5 + Creek expression extensions)
+# =============================================================================
+
+expression <-
+	assignment_expression (',' _ assignment_expression)*
+
+assignment_expression <-
+	unary_expression assignment_operator assignment_expression
+	/ conditional_expression
+
+assignment_operator <-
+	('*=' / '/=' / '%=' / '+=' / '-=' / '<<=' / '>>=' / '&=' / '^=' / '|=' / '=' !'=') _
+
+conditional_expression <-
+	logical_or_expression ('?' _ expression ':' !':' _ conditional_expression)?
+
+constant_expression <-
+	conditional_expression
+
+logical_or_expression <-
+	logical_and_expression ('||' _ logical_and_expression)*
+
+logical_and_expression <-
+	inclusive_or_expression ('&&' _ inclusive_or_expression)*
+
+inclusive_or_expression <-
+	exclusive_or_expression ('|' !('|' / '=') _ exclusive_or_expression)*
+
+exclusive_or_expression <-
+	and_expression ('^' !'=' _ and_expression)*
+
+and_expression <-
+	equality_expression ('&' !('&' / '=') _ equality_expression)*
+
+equality_expression <-
+	relational_expression (('==' / '!=') _ relational_expression)*
+
+relational_expression <-
+	shift_expression (('<=' / '>=' / '<' !'<' / '>' !'>') _ shift_expression)*
+
+shift_expression <-
+	additive_expression (('<<' !'=' / '>>' !'=') _ additive_expression)*
+
+additive_expression <-
+	multiplicative_expression (('+' !('+' / '=') / '-' !('-' / '=' / '>')) _ multiplicative_expression)*
+
+multiplicative_expression <-
+	cast_expression (('*' !'=' / '/' !'=' / '%' !'=') _ cast_expression)*
+
+cast_expression <-
+	!compound_literal '(' _ type_name ')' _ cast_expression
+	/ unary_expression
+
+unary_expression <-
+	('++' / '--') _ unary_expression
+	/ kw_sizeof '(' _ type_name ')' _
+	/ kw_sizeof unary_expression
+	/ kw_alignof '(' _ type_name ')' _
+	/ kw_comptime !('if' !IdentContinue / 'for' !IdentContinue / 'while' !IdentContinue / 'do' !IdentContinue) (block_expression / unary_expression)
+	/ unary_operator cast_expression
+	/ postfix_expression
+
+unary_operator <-
+	('&' !('&' / '=') / '*' !'=' / '+' !('+' / '=') / '-' !('-' / '=' / '>') / '~' / '!' !'=') _
+
+postfix_expression <-
+	(compound_literal / primary_expression) postfix_suffix*
+
+compound_literal <-
+	'(' _ storage_class_specifier* type_name ')' _ braced_initializer
+
+postfix_suffix <-
+	'[' _ expression ']' _
+	/ '(' _ argument_expression_list? ')' _
+	/ '.' !'.' _ Identifier
+	/ '->' _ Identifier
+	/ ('++' / '--') _
+
+argument_expression_list <-
+	argument_expression (',' _ argument_expression)*
+
+# Creek generic/comptime calls (`max(int, a, b)`, `Vec(const char *)`) may pass type arguments.
+argument_expression <-
+	type_argument &(',' / ')')
+	/ assignment_expression
+
+type_argument <-
+	kw_type '(' _ type_name ')' _
+	/ concrete_type_name
+
+# A type name guaranteed to start with a C23/Creek type keyword (never ambiguous with value expressions).
+concrete_type_name <-
+	non_type_qualifier_specifier* concrete_type_specifier (non_type_qualifier_specifier / concrete_type_specifier)* attribute_specifier_seq? abstract_declarator?
+
+primary_expression <-
+	generic_selection
+	/ if_expression
+	/ loop_expression
+	/ type_expression
+	/ block_expression
+	/ constant
+	/ string_literal+
+	/ qualified_identifier
+	/ '(' _ expression ')' _
+
+# --- Creek expression extensions ---------------------------------------------
+
+if_expression <-
+	kw_comptime? kw_if '(' _ expression ')' _ branch_expression (kw_else branch_expression)?
+
+branch_expression <-
+	block_expression
+	/ assignment_expression
+
+loop_expression <-
+	kw_comptime? kw_while '(' _ expression ')' _ block_expression (kw_else branch_expression)?
+	/ kw_comptime? kw_for '(' _ for_header ')' _ block_expression (kw_else branch_expression)?
+	/ kw_comptime? kw_do block_expression kw_while '(' _ expression ')' _ (kw_else branch_expression)?
+
+type_expression <-
+	kw_type '(' _ type_name ')' _
+	/ struct_or_union_specifier
+	/ enum_specifier
+
+# --- C23 _Generic (C23 §6.5.1.1) ---------------------------------------------
+
+generic_selection <-
+	kw_generic '(' _ assignment_expression ',' _ generic_assoc_list ')' _
+
+generic_assoc_list <-
+	generic_association (',' _ generic_association)*
+
+generic_association <-
+	kw_default ':' !':' _ assignment_expression
+	/ type_name ':' !':' _ assignment_expression
+
+# =============================================================================
+# Phase 4: C23 Preprocessing Grammar (alternate start rule `preprocessing_file`)
+# =============================================================================
+
+preprocessing_file <-
+	pp_group? !.
+
+pp_group <-
+	pp_group_part+
+
+pp_group_part <-
+	pp_if_section
+	/ pp_control_line
+	/ pp_hash_empty
+	/ pp_text_line
+
+pp_if_section <-
+	pp_if_group pp_elif_group* pp_else_group? pp_endif_line
+
+pp_if_group <-
+	pp_ws '#' pp_ws ('ifdef' / 'ifndef' / 'if') !IdentContinue pp_rest_of_line pp_group?
+
+pp_elif_group <-
+	pp_ws '#' pp_ws ('elifdef' / 'elifndef' / 'elif') !IdentContinue pp_rest_of_line pp_group?
+
+pp_else_group <-
+	pp_ws '#' pp_ws 'else' !IdentContinue pp_rest_of_line pp_group?
+
+pp_endif_line <-
+	pp_ws '#' pp_ws 'endif' !IdentContinue pp_rest_of_line
+
+pp_control_line <-
+	pp_ws '#' pp_ws (
+		'include' !IdentContinue pp_ws pp_header_name pp_rest_of_line
+		/ 'embed' !IdentContinue pp_ws pp_header_name pp_rest_of_line
+		/ 'define' !IdentContinue pp_ws RawIdentifier '(' pp_define_params? ')' pp_rest_of_line
+		/ 'define' !IdentContinue pp_ws RawIdentifier pp_rest_of_line
+		/ 'undef' !IdentContinue pp_ws RawIdentifier pp_rest_of_line
+		/ 'line' !IdentContinue pp_rest_of_line
+		/ 'error' !IdentContinue pp_rest_of_line
+		/ 'warning' !IdentContinue pp_rest_of_line
+		/ 'pragma' !IdentContinue pp_rest_of_line
+	)
+
+pp_header_name <-
+	'<' (!('>' / '\n' / '\r') .)+ '>'
+	/ '"' (!('"' / '\n' / '\r') .)+ '"'
+	/ pp_rest_of_line_nonempty
+
+pp_define_params <-
+	pp_ws '...' pp_ws
+	/ pp_ws RawIdentifier (pp_ws ',' pp_ws RawIdentifier)* (pp_ws ',' pp_ws '...')? pp_ws
+
+pp_hash_empty <-
+	pp_ws '#' pp_ws pp_newline
+
+pp_text_line <-
+	!(pp_ws '#') (!('\n' / '\r') (pp_line_splice / .))* pp_newline_or_eof
+
+pp_rest_of_line <-
+	(!('\n' / '\r') (pp_line_splice / .))* pp_newline_or_eof
+
+pp_rest_of_line_nonempty <-
+	(!('\n' / '\r') (pp_line_splice / .))+
+
+pp_line_splice <-
+	'\\' ('\r\n' / '\n' / '\r')
+
+pp_newline <-
+	'\r\n' / '\n' / '\r'
+
+pp_newline_or_eof <-
+	'\r\n' / '\n' / '\r' / !.
+
+pp_ws <-
+	([ \t\v\f] / pp_line_splice / LongComment)*
+
+# =============================================================================
+# Lexical Rules: Identifiers, Keywords, Constants, Whitespace (C23 §6.4)
+# =============================================================================
+
+qualified_identifier <-
+	('::' _)? Identifier ('::' _ Identifier)*
+
+Identifier <-
+	!Keywords RawIdentifier _
+
+RawIdentifier <-
+	IdentStart IdentContinue*
+
+IdentStart <-
+	[A-Za-z_] / UniversalCharacterName / [\x80-\uFFFF]
+
+IdentContinue <-
+	[A-Za-z0-9_] / UniversalCharacterName / [\x80-\uFFFF]
+
+UniversalCharacterName <-
+	'\\u' HexDigit HexDigit HexDigit HexDigit
+	/ '\\U' HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit
+
+# --- Constants & Literals ----------------------------------------------------
+
+constant <-
+	floating_constant
+	/ integer_constant
+	/ character_constant
+	/ predefined_constant
+
+predefined_constant <-
+	(kw_true / kw_false / kw_nullptr)
+
+floating_constant <-
+	(HexFloatingConstant / DecFloatingConstant) FloatSuffix? _
+
+HexFloatingConstant <-
+	'0' [xX] (HexDigits? '.' HexDigits / HexDigits '.'?) [pP] [-+]? DecDigits
+
+DecFloatingConstant <-
+	(DecDigits? '.' DecDigits / DecDigits '.') ([eE] [-+]? DecDigits)?
+	/ DecDigits [eE] [-+]? DecDigits
+
+FloatSuffix <-
+	[dD][fFdDlL] / [fFlL]
+
+integer_constant <-
+	(HexIntegerConstant / BinIntegerConstant / OctIntegerConstant / DecIntegerConstant) IntSuffix? _
+
+HexIntegerConstant <-
+	'0' [xX] HexDigits
+
+BinIntegerConstant <-
+	'0' [bB] BinDigits
+
+OctIntegerConstant <-
+	'0' ('\''? [0-7])*
+
+DecIntegerConstant <-
+	[1-9] ('\''? [0-9])*
+
+HexDigits <-
+	HexDigit ('\''? HexDigit)*
+
+BinDigits <-
+	[01] ('\''? [01])*
+
+DecDigits <-
+	[0-9] ('\''? [0-9])*
+
+HexDigit <-
+	[0-9a-fA-F]
+
+IntSuffix <-
+	[uU] ([wW][bB] / 'll' / 'LL' / [lL])
+	/ ([wW][bB] / 'll' / 'LL' / [lL]) [uU]?
+	/ [uU]
+
+character_constant <-
+	CharLiteralRaw _
+
+CharLiteralRaw <-
+	EncodingPrefix? '\'' (!['\\\r\n] . / EscapeSequence)+ '\''
+
+string_literal <-
+	StringLiteralRaw _
+
+StringLiteralRaw <-
+	EncodingPrefix? '"' (!["\\\r\n] . / EscapeSequence)* '"'
+
+EncodingPrefix <-
+	'u8' / 'u' / 'U' / 'L'
+
+EscapeSequence <-
+	'\\' ['"?\\abfnrtv]
+	/ '\\' [0-7] [0-7]? [0-7]?
+	/ '\\x' HexDigit+
+	/ UniversalCharacterName
+
+# --- Keywords (C23 §6.4.1 + Creek extensions & underscore aliases) -----------
+
+Keywords <- (
+	# C23 standard keywords
+	'alignas' / 'alignof' / 'auto' / 'bool' / 'break' / 'case' / 'char'
+	/ 'const' / 'constexpr' / 'continue' / 'default' / 'do' / 'double'
+	/ 'else' / 'enum' / 'extern' / 'false' / 'float' / 'for' / 'goto'
+	/ 'if' / 'inline' / 'int' / 'long' / 'nullptr' / 'register' / 'restrict'
+	/ 'return' / 'short' / 'signed' / 'sizeof' / 'static_assert' / 'static'
+	/ 'struct' / 'switch' / 'thread_local' / 'true' / 'typeof_unqual'
+	/ 'typeof' / 'typedef' / 'union' / 'unsigned' / 'void' / 'volatile' / 'while'
+	# C23 underscore keywords
+	/ '_Alignas' / '_Alignof' / '_Atomic' / '_BitInt' / '_Bool' / '_Complex'
+	/ '_Decimal128' / '_Decimal32' / '_Decimal64' / '_Generic' / '_Imaginary'
+	/ '_Noreturn' / '_Static_assert' / '_Thread_local'
+	# Creek extension keywords & strict-C23 underscore aliases
+	/ 'comptime' / '_Comptime'
+	/ 'defer' / '_Defer'
+	/ 'doir' / '_Doir'
+	/ 'import' / '_Import'
+	/ 'namespace' / '_Namespace'
+	/ 'type' / '_Type'
+	/ 'using' / '_Using'
+	# Note: `as` is contextual (only after `import "..."`) so it stays a valid C identifier.
+) !IdentContinue
+
+kw_alignas <- ('alignas' / '_Alignas') !IdentContinue _
+kw_alignof <- ('alignof' / '_Alignof') !IdentContinue _
+kw_as <- 'as' !IdentContinue _
+kw_atomic <- '_Atomic' !IdentContinue _
+kw_auto <- 'auto' !IdentContinue _
+kw_bitint <- '_BitInt' !IdentContinue _
+kw_bool <- ('bool' / '_Bool') !IdentContinue _
+kw_break <- 'break' !IdentContinue _
+kw_case <- 'case' !IdentContinue _
+kw_char <- 'char' !IdentContinue _
+kw_complex <- '_Complex' !IdentContinue _
+kw_comptime <- ('comptime' / '_Comptime') !IdentContinue _
+kw_const <- 'const' !IdentContinue _
+kw_constexpr <- 'constexpr' !IdentContinue _
+kw_continue <- 'continue' !IdentContinue _
+kw_decimal128 <- '_Decimal128' !IdentContinue _
+kw_decimal32 <- '_Decimal32' !IdentContinue _
+kw_decimal64 <- '_Decimal64' !IdentContinue _
+kw_default <- 'default' !IdentContinue _
+kw_defer <- ('defer' / '_Defer') !IdentContinue _
+kw_do <- 'do' !IdentContinue _
+kw_doir <- ('doir' / '_Doir') !IdentContinue _
+kw_double <- 'double' !IdentContinue _
+kw_else <- 'else' !IdentContinue _
+kw_enum <- 'enum' !IdentContinue _
+kw_extern <- 'extern' !IdentContinue _
+kw_false <- 'false' !IdentContinue _
+kw_float <- 'float' !IdentContinue _
+kw_for <- 'for' !IdentContinue _
+kw_generic <- '_Generic' !IdentContinue _
+kw_goto <- 'goto' !IdentContinue _
+kw_if <- 'if' !IdentContinue _
+kw_imaginary <- '_Imaginary' !IdentContinue _
+kw_import <- ('import' / '_Import') !IdentContinue _
+kw_inline <- 'inline' !IdentContinue _
+kw_int <- 'int' !IdentContinue _
+kw_long <- 'long' !IdentContinue _
+kw_namespace <- ('namespace' / '_Namespace') !IdentContinue _
+kw_noreturn <- '_Noreturn' !IdentContinue _
+kw_nullptr <- 'nullptr' !IdentContinue _
+kw_register <- 'register' !IdentContinue _
+kw_restrict <- 'restrict' !IdentContinue _
+kw_return <- 'return' !IdentContinue _
+kw_short <- 'short' !IdentContinue _
+kw_signed <- 'signed' !IdentContinue _
+kw_sizeof <- 'sizeof' !IdentContinue _
+kw_static <- 'static' !IdentContinue _
+kw_static_assert <- ('static_assert' / '_Static_assert') !IdentContinue _
+kw_struct <- 'struct' !IdentContinue _
+kw_switch <- 'switch' !IdentContinue _
+kw_thread_local <- ('thread_local' / '_Thread_local') !IdentContinue _
+kw_true <- 'true' !IdentContinue _
+kw_type <- ('type' / '_Type') !IdentContinue _
+kw_typedef <- 'typedef' !IdentContinue _
+kw_typeof <- 'typeof' !IdentContinue _
+kw_typeof_unqual <- 'typeof_unqual' !IdentContinue _
+kw_union <- 'union' !IdentContinue _
+kw_unsigned <- 'unsigned' !IdentContinue _
+kw_using <- ('using' / '_Using') !IdentContinue _
+kw_void <- 'void' !IdentContinue _
+kw_volatile <- 'volatile' !IdentContinue _
+kw_while <- 'while' !IdentContinue _
+
+# --- Whitespace and Comments -------------------------------------------------
+
+_ <- ([ \t\r\n\v\f] / pp_line_splice / LongComment / LineComment)*
+LongComment <- '/*' (!'*/' .)* '*/'
+LineComment <- '//' (!('\n' / '\r') .)*
