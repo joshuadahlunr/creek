@@ -11,8 +11,8 @@ Creek is a single-binary compiler frontend (`bin/creek`, library package `creek`
   Creek extensions (`defer`, `comptime`, expression `if`/loops, namespaces, `.doir` imports, and `doir { ... }` blocks) are enabled by default in `.ck` files (and `.hk` headers), opt-in for `.c` files, and accessible via underscore-reserved aliases (`_Defer`, `_Comptime`, `_Doir`, `_Namespace`, `_Using`) in strict C23 mode.
 - **Built-in C23 preprocessor:** Creek implements its own C23 preprocessor (`#include`, `#define`, `#if`, `#elifdef`, `#elifndef`, `#embed`, `#pragma`, `#warning`, `#error`) with macro-expansion chains attached to `libdiagnose` locations.
   An external preprocessor (`cc -E`) is used only as a differential test oracle or explicit opt-in fallback.
-- **Single shared `libECRS` store:** Creek's preprocessor origin spans, AST components, C types, namespaces, and symbol bindings are stored as plain-data components directly inside the same `ecrs.context.Context` used by `doir` and `doir-core`.
-  Lowering emits DOIR IR in place through `doir.core.builders`, so Creek can query DOIR's comptime evaluator mid-frontend without cross-store marshalling and reuse `doir.printer` for `--emit-doir`.
+- **Single shared `libECRS` store and `doir/creek.doir` lowering library:** Creek's preprocessor origin spans, AST components, C types, namespaces, and symbol bindings are stored as plain-data components directly inside the same `ecrs.context.Context` used by `doir` and `doir-core`.
+  Rather than hardcoding C23-to-`std` lowering in D, the frontend emits thin calls to [doir/creek.doir](doir/creek.doir) (`creek.*`) in place through `doir.core.builders`, letting DOIR's tower lower `creek` -> `std` -> target automatically while enabling mid-frontend comptime queries and `--emit-doir` via `doir.printer`.
 - **Canonical PEG grammar:** `creek.peg` is the executable reference grammar for C23 + Creek syntax, loaded by `tools/creek_grammar.py` via `pe>=0.6` and tested by `tests/grammar_test.py`.
   Keep `creek.peg` and the hand-written `-betterC` D parser in lockstep (verified by differential parser tests once the D parser lands).
 
@@ -42,7 +42,7 @@ Creek is a single-binary compiler frontend (`bin/creek`, library package `creek`
 
 `libfp` is the bottom of the stack; `bc-threads` builds on it; `libdiagnose`, `libECRS`, `Mizu`, and `bc-fetch` on those; `DOIRcore` and `DOIR` on all of them; `creek` sits directly above `DOIR`.
 
-- Put reusable containers, string/UTF-8 utilities, and OS abstractions in `libfp`, diagnostic rendering in `libdiagnose`, and DOIR IR/backend fixes in `DOIR` rather than duplicating them in `creek`.
+- Put reusable containers, string/UTF-8 utilities, and OS abstractions in `libfp`, diagnostic rendering in `libdiagnose`, C23/Creek-to-`std` lowering logic in `doir/creek.doir`, and core DOIR IR/backend fixes in `DOIR` rather than duplicating them in `creek`'s D code.
 - Never import `core.sys.*` or `core.stdc.*` or call OS APIs directly; reach the OS and C runtime through `libfp`.
 - Keep all Creek AST/type/scope components plain-data ECRS structs using `ecrs.registry.EntityId` rather than raw pointers, with `getForWriting` / `findForWriting` / `setComponent` for every mutation (`ECRS-Write` is enabled in `tools/lint.py`).
 - Bound every recursion and loop over untrusted source input (macro expansion depth, include depth, expression/declarator nesting, comptime evaluation steps) with named limits and report diagnostics through `libdiagnose` instead of aborting or overflowing the stack.

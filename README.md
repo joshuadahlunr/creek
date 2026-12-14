@@ -14,14 +14,15 @@ Creek is a strict **ISO C23** (`ISO/IEC 9899:2024`) superset compiler frontend w
   - **Namespaces:** `namespace a::b { ... }`, `a::b::symbol`, `using a::b::symbol;`, `using namespace a::b;`, and namespace aliases mapped directly to DOIR `namespace` entities.
   - **DOIR interop:** `import "path.doir" as ns;` and inline `doir { ... }` blocks sharing the same ECRS store.
 - **Built-in C23 preprocessor:** Native `#include`, `#define`, `#if`/`#elifdef`/`#elifndef`, `#embed`, and macro expansion with full `libdiagnose` call-site traces.
-- **Single shared `libECRS` store:** Links DOIR in-process and attaches Creek frontend components directly inside DOIR's `ecrs.context.Context`, lowering in place through `doir.core.builders`.
+- **Small `.doir` lowering library (`doir/creek.doir`):** Creek keeps its `-betterC` D emitter thin by emitting direct calls to a compact DOIR library (`creek.*`) inside DOIR's shared `libECRS` store via `doir.core.builders`; DOIR's tower then lowers `creek` -> `std` -> target automatically.
 
 ## File Map
 
 | Path | Role |
 | --- | --- |
 | [creek.peg](creek.peg) | Canonical PEG grammar for C23 + Creek extensions. |
-| [creek.spec.md](creek.spec.md) | Language specification: C23 baseline, Creek extensions, comptime, namespaces, and ECRS lowering rules. |
+| [creek.spec.md](creek.spec.md) | Language specification: C23 baseline, Creek extensions, comptime, namespaces, and `creek.doir` ECRS lowering rules. |
+| [doir/creek.doir](doir/creek.doir) | Small DOIR lowering library mapping Creek/C23 constructs (`creek.*`) onto DOIR `std.*`. |
 | [roadmap.md](roadmap.md) | Phased implementation plan from preprocessor and parser through full C23 + Creek self-hosting milestones. |
 | [source/main.d](source/main.d) | CLI entrypoint (`bin/creek`). |
 | [source/creek/driver.d](source/creek/driver.d) | Source dialect selection and top-level driver types. |

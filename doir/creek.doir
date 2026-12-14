@@ -1,0 +1,11 @@
+// Creek-to-std DOIR lowering library (`CK-Library`, `creek.spec.md` §6).
+// The Creek parser/emitter emits calls into `creek.*` inside the shared ECRS store,
+// and DOIR's tower lowers `creek` onto `std` and then onto the active target backend.
+// Populated incrementally starting in `roadmap.md` Phase 4 (types, operators, memory, control flow).
+
+creek : namespace = {
+	types : namespace = {}
+	ops : namespace = {}
+	control : namespace = {}
+	memory : namespace = {}
+}

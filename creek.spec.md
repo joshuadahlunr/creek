@@ -54,20 +54,21 @@
 
 ---
 
-## 4. ISO C23 Semantics and Lowering to DOIR
+## 4. ISO C23 Semantics and Lowering Through `creek.doir`
 
-Creek targets DOIR's `std` contract and ABI rules directly inside the shared ECRS store:
+Rather than duplicating C23 lowering mechanics across the D frontend, Creek emits calls to a small DOIR library (`doir/creek.doir`, namespace `creek`) inside the shared ECRS store, and DOIR's tower lowers `creek.*` onto `std.*` and the active target backend (`L-Tower`, `L-Lower`):
 
-- **Scalar and extended numeric types:** Standard C23 integer widths (`bool`, `char`, `short`, `int`, `long`, `long long`, signed/unsigned) lower to DOIR `std.u1`, `std.i8`–`std.i64`, `std.u8`–`std.u64` according to the active DOIR target data model (LP64 on Linux x86-64).
-  IEEE-754 `float` and `double` lower to `std.f32` and `std.f64`; `long double`, `_BitInt(N)`, `_Complex`, and `_Decimal*` lower onto DOIR's extended/optional numeric types or target-legalized lowering passes.
+- **Target-aware scalar and extended numeric types (`creek.types.*`):** Standard C23 integer widths (`bool`, `char`, `short`, `int`, `long`, `long long`, signed/unsigned) are defined as target-parameterized comptime aliases in `doir/creek.doir` over DOIR `std.u1`, `std.i8`–`std.i64`, and `std.u8`–`std.u64` (LP64 on Linux x86-64).
+  IEEE-754 `float` and `double` map to `std.f32` and `std.f64`; `long double`, `_BitInt(N)`, `_Complex`, and `_Decimal*` map onto DOIR's extended/optional numeric types or target-legalized helpers in `creek.doir`.
+- **C23 operators, promotions, and conversions (`creek.ops.*`):** Integer promotion, usual arithmetic conversions, scaled pointer arithmetic, short-circuit `&&`/`||` and ternary `?:` (via DOIR `block` arguments, `B-Inline`), pre/post `++`/`--`, compound assignments, and explicit/implicit casts are implemented as small `always_inline` DOIR functions in `doir/creek.doir` that lower directly to `std` primitives.
 - **Aggregates, enums, bitfields, and alignment:**
   `struct` and `union` lower to DOIR aggregate types (`std.types.union`, `std.types.packed` for `[[gnu::packed]]`); `enum E : T` lowers to its underlying integer type `T` (or ABI-selected integer type when omitted).
-  Bitfields lower to shift/mask operations over backing integer storage units following the target psABI.
+  Bitfield accesses emit calls to `creek.bitfield_load` / `creek.bitfield_store`, which lower in `doir/creek.doir` to shift/mask operations over backing integer storage units following the target psABI.
   `alignas(N)` / `_Alignas(N)` attaches DOIR explicit alignment constraints to types, stack slots, and static slots.
 - **Memory, concurrency, and TLS:**
-  Local addressable variables lower to `std.stack.allocate`; VLAs lower to aligned dynamic stack allocations (`std.stack.push`/`pop`); `volatile` lowers to `std.pointers.load_volatile`/`store_volatile`; `_Atomic` lowers to `std.atomics.*`; `thread_local` lowers to `std.static.allocate_thread_local`; file-scope and `static` objects lower to DOIR `.rodata`/`.data`/`.bss` static slots with full static data relocations.
+  Local addressable variables emit `creek.local` (`std.stack.allocate`); VLAs emit `creek.vla_push` / `creek.vla_pop` (aligned `std.stack.push`/`pop`); `volatile` emits `creek.load_volatile` / `creek.store_volatile` (`std.pointers.load_volatile`/`store_volatile`); `_Atomic` emits `creek.atomic_*` (`std.atomics.*`); `thread_local` maps to `std.static.allocate_thread_local`; file-scope and `static` objects map to DOIR `.rodata`/`.data`/`.bss` static slots with full static data relocations.
 - **C23 language features:**
-  `nullptr` (`nullptr_t`), `constexpr` objects (lowered to comptime-validated read-only values), `auto` single-declarator type deduction, `typeof` / `typeof_unqual`, `[[attributes]]` (`nodiscard`, `deprecated`, `fallthrough`, `maybe_unused`, `noreturn`, `unsequenced`, `reproducible`, plus vendor/Creek attributes), empty `{}` zero-initializers, `_Generic` compile-time type dispatch, unnamed function parameters, `int f(...)` parameterless variadics, labels before declarations and at block end, and message-optional `static_assert(cond)` are all first-class C23 semantics.
+  `nullptr` (`creek.types.nullptr_t`), `constexpr` objects (comptime-validated read-only values), `auto` single-declarator type deduction, `typeof` / `typeof_unqual`, `[[attributes]]` (`nodiscard`, `deprecated`, `fallthrough`, `maybe_unused`, `noreturn`, `unsequenced`, `reproducible`, plus vendor/Creek attributes), empty `{}` zero-initializers (`creek.zero_init`), `_Generic` compile-time type dispatch (`creek.generic_select`), unnamed function parameters, `int f(...)` parameterless variadics, labels before declarations and at block end, and message-optional `static_assert(cond)` (`creek.static_assert` -> `std.assert`) are all first-class C23 semantics.
 
 ---
 
@@ -166,16 +167,21 @@ Creek supports both DOIR value-collecting loops and single-value exit loops, dis
 
 ---
 
-## 6. Single Shared `libECRS` Store Architecture
+## 6. Single Shared `libECRS` Store and `creek.doir` Lowering Tower
 
+- **[CK-Library] The `doir/creek.doir` Lowering Library (`L-Tower`, `L-Lower`):**
+  Creek keeps its `-betterC` D compiler surface small by defining a compact DOIR library in [doir/creek.doir](doir/creek.doir) that maps C23 and Creek constructs onto DOIR `std`:
+  - The Creek parser/emitter translates parsed C23 and Creek constructs directly into calls to `creek.*` (operators, promotions, short-circuit `&&`/`||`/`?:`, pre/post inc/dec, bitfields, VLAs, expression blocks/ifs/loops, `break expr;` + `else expr`, `switch`, `defer`, `static_assert`, and `comptime` helpers) inside the shared ECRS store through `doir.core.builders`.
+  - `doir/creek.doir` defines those constructs as thin `always_inline` / `always_comptime` DOIR functions (and `compiler.levels.bind_pass` passes where structural rewriting is needed) sitting cleanly above `std`, so DOIR's own tower lowers `creek` -> `std` -> target architecture/ABI/OS/format automatically.
+  - Keeping C23 data-model and lowering rules in `doir/creek.doir` makes `--emit-doir` readable at both the pre-lowering `creek.*` level and the lowered `std.*` level, isolates target-dependent C23 rules inside DOIR comptime code, and makes Creek naturally composable with DOIR's future `I-Language` (`bind_frontend`) model.
 - **[CK-Store] Monolithic Shared Entity Store:**
   Creek does not maintain a separate heap-allocated pointer AST or serialize intermediate `.doir` text to invoke DOIR as a subprocess.
   Instead, a single `ecrs.context.Context` holds:
   1. **Preprocessor and source origin components** (`creek.components.source`).
   2. **Creek syntax, scope, namespace, and C23 type components** (`creek.components.ast`, `creek.components.types`, `creek.components.symbols`).
-  3. **Lowered DOIR IR components** (`doir.core.components.*`, `doir.components.*`), constructed in place through `doir.core.builders`.
+  3. **Emitted `creek.*` calls and lowered DOIR `std.*` IR components** (`doir.core.components.*`, `doir.components.*`), constructed in place through `doir.core.builders` against the loaded `doir/creek.doir` library.
 - **[CK-MidComptime] Mid-Frontend Comptime Queries:**
-  Because Creek and DOIR share one store, Creek lowers a `comptime` declaration or expression in place and invokes DOIR's evaluator directly to obtain concrete integer/aggregate/type results needed for C23 array bounds, `sizeof`, `comptime if`, and generic instantiation.
+  Because Creek and DOIR share one store, Creek emits a `comptime` declaration or expression into the store against `doir/creek.doir` and invokes DOIR's evaluator directly to obtain concrete integer/aggregate/type results needed for C23 array bounds, `sizeof`, `comptime if`, and generic instantiation.
 - **[CK-Output] Unified Code Generation and Inspection:**
-  Once lowering completes, DOIR's own backend pipeline (`doir.build`) emits native executables, `.o` relocatable objects, `.so` shared libraries, Mizu bytecode, portable C11, or JIT execution.
-  `--emit-doir` prints the lowered DOIR entities directly from the shared store using `doir.printer`.
+  Once DOIR lowers the `creek` layer onto `std`, DOIR's own backend pipeline (`doir.build`) emits native executables, `.o` relocatable objects, `.so` shared libraries, Mizu bytecode, portable C11, or JIT execution.
+  `--emit-doir` prints either the high-level `creek.*` IR or the lowered `std.*` IR directly from the shared store using `doir.printer`.

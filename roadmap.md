@@ -54,25 +54,25 @@ This roadmap sequences Creek from the initial repository scaffold and PEG gramma
 
 ---
 
-## Phase 4: In-Place Lowering of Core C23 to DOIR
+## Phase 4: `doir/creek.doir` Lowering Library and Core C23 Emission
 
-- **Goal:** Compile real multi-file C23 programs end-to-end into native ELF64 executables, `.o` relocatable objects, Mizu bytecode, and `--emit-doir` output.
+- **Goal:** Build the small `doir/creek.doir` lowering library mapping C23 constructs onto DOIR `std`, emit `creek.*` calls from the frontend inside the shared ECRS store, and compile real multi-file C23 programs end-to-end into native ELF64 executables, `.o` relocatable objects, Mizu bytecode, and `--emit-doir` output.
 - **Deliverables:**
-  - `creek.lower.types`: Lowers C23 types, struct/union layouts, bitfield accessors, and explicit alignments into DOIR type entities via `doir.core.builders`.
-  - `creek.lower.expr` and `creek.lower.stmt`: Lowers C23 expressions, control flow (`if`, `switch`, `for`, `while`, `do`, `goto`, labels), stack locals, VLAs, static globals with data relocations, `volatile`, `_Atomic`, `thread_local`, and variadic calls (`va_list`) in place inside the shared ECRS store.
-  - `creek.driver`: Wires the lowered shared store into `doir.build` (AOT `.o`/`.so`/executable + JIT) and `doir.printer` (`--emit-doir`).
+  - `doir/creek.doir`: Small DOIR library defining target-aware C23 types (`creek.types.*`), `always_inline` C23 operator/promotion/conversion/pointer-arithmetic/short-circuit/inc-dec/bitfield/VLA/switch/atomic/volatile helpers, and lowering rules onto `std.*`.
+  - `creek.emit.types`, `creek.emit.expr`, and `creek.emit.stmt`: Thin in-place ECRS emitter that constructs DOIR declarations and calls into `creek.*` via `doir.core.builders`, delegating `creek` -> `std` -> target lowering to DOIR's tower.
+  - `creek.driver`: Loads `doir/creek.doir` into the shared store and wires it into `doir.build` (AOT `.o`/`.so`/executable + JIT) and `doir.printer` (`--emit-doir`).
 - **Verification:**
-  - End-to-end execution parity tests comparing `creek` native binaries against `gcc -std=c23` / `clang -std=c23`, plus mixed `.o` linking with system C code (`libc`).
+  - End-to-end execution parity tests comparing `creek` native binaries against `gcc -std=c23` / `clang -std=c23`, plus mixed `.o` linking with system C code (`libc`), and `--emit-doir` readability checks at both the `creek.*` and lowered `std.*` levels.
 
 ---
 
 ## Phase 5: Creek Control-Flow Extensions (`if`/Block/Loop Expressions and `defer`)
 
-- **Goal:** Full semantic checking and DOIR lowering for Creek's structured expression and cleanup extensions.
+- **Goal:** Extend `doir/creek.doir` and the thin ECRS emitter for Creek's structured expression and cleanup extensions.
 - **Deliverables:**
-  - Blocks as first-class expressions (`CK-Block` -> DOIR `B-Result`), implicit tail-expression return from function bodies (`CK-TailReturn`), and value-producing `if`/`else` (`CK-If` -> DOIR `B-If`).
-  - Dual-mode expression loops: DOIR `B-Loop` value collection (`CK-LoopCollect` for both comptime `T[N]` and dynamic heap `T*`) and `break expr;` + `else expr` (`CK-LoopBreak`), with `CK-LoopMix` diagnostics.
-  - Lexical LIFO `defer` (`CK-Defer` -> DOIR `B-Defer` `std.defer`), enforcing `CK-DeferJump` and `CK-DeferEscape` across `return`, `break`, `continue`, and `goto`.
+  - `doir/creek.doir` wrappers/passes for blocks as first-class expressions (`CK-Block` -> DOIR `B-Result`), implicit tail-expression return from function bodies (`CK-TailReturn`), and value-producing `if`/`else` (`CK-If` -> DOIR `B-If`).
+  - Dual-mode expression loops in `doir/creek.doir`: DOIR `B-Loop` value collection (`CK-LoopCollect` for both comptime `T[N]` and dynamic heap `T*`) and `break expr;` + `else expr` (`CK-LoopBreak`), with `CK-LoopMix` diagnostics.
+  - Lexical LIFO `defer` (`CK-Defer` -> `creek.defer` -> DOIR `B-Defer` `std.defer`), enforcing `CK-DeferJump` and `CK-DeferEscape` across `return`, `break`, `continue`, and `goto`.
 - **Verification:**
   - Execution tests covering nested `defer` unwinding across every terminator, `B-Loop` array vs heap collection, `break expr;` + `else` fallback, and rejection cases for `CK-LoopMix` / `CK-DeferJump` / `CK-DeferEscape`.
 
