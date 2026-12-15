@@ -1,30 +1,30 @@
 # AGENTS.md
 
-This file provides architectural rules and guidance for building **Creek**, a strict ISO C23 superset frontend with DOIR extensions built in `-betterC` D on top of DOIR, `libECRS`, `libdiagnose`, and `libfp`.
+This file provides architectural rules and guidance for building **Creek**, a strict ISO C23 superset frontend with DOIR extensions built in `-betterC` D on top of DOIR, `libparse`, `libECRS`, `libdiagnose`, and `libfp`.
 Read `STYLE.md` before writing or reviewing code, and consult `creek.spec.md` and `roadmap.md` before changing language syntax, semantics, or lowering.
 
 ## Core Mission & Architecture
 
-Creek is a single-binary compiler frontend (`bin/creek`, library package `creek`, modules `creek.*`) that links DOIR in-process and operates inside a **single shared `libECRS` store**:
+Creek is a single-binary compiler frontend (`bin/creek`, library package `creek`, modules `creek.*`) that links `libparse` and `DOIR` in-process and operates inside a **single shared `libECRS` store**:
 
 - **Strict C23 superset:** Standard `.c` and `.h` translation units compile under ISO/IEC 9899:2024 (C23) rules without breaking existing identifiers.
-  Creek extensions (`defer`, `comptime`, expression `if`/loops, namespaces, `.doir` imports, and `doir { ... }` blocks) are enabled by default in `.ck` files (and `.hk` headers), opt-in for `.c` files, and accessible via underscore-reserved aliases (`_Defer`, `_Comptime`, `_Doir`, `_Namespace`, `_Using`) in strict C23 mode.
-- **Built-in C23 preprocessor:** Creek implements its own C23 preprocessor (`#include`, `#define`, `#if`, `#elifdef`, `#elifndef`, `#embed`, `#pragma`, `#warning`, `#error`) with macro-expansion chains attached to `libdiagnose` locations.
-  An external preprocessor (`cc -E`) is used only as a differential test oracle or explicit opt-in fallback.
-- **Single shared `libECRS` store and `doir/creek.doir` lowering library:** Creek's preprocessor origin spans, AST components, C types, namespaces, and symbol bindings are stored as plain-data components directly inside the same `ecrs.context.Context` used by `doir` and `doir-core`.
-  Rather than hardcoding C23-to-`std` lowering in D, the frontend emits thin calls to [doir/creek.doir](doir/creek.doir) (`creek.*`) in place through `doir.core.builders`, letting DOIR's tower lower `creek` -> `std` -> target automatically while enabling mid-frontend comptime queries and `--emit-doir` via `doir.printer`.
-- **Canonical PEG grammar:** `creek.peg` is the executable reference grammar for C23 + Creek syntax, loaded by `tools/creek_grammar.py` via `pe>=0.6` and tested by `tests/grammar_test.py`.
-  Keep `creek.peg` and the hand-written `-betterC` D parser in lockstep (verified by differential parser tests once the D parser lands).
+  Creek extensions (`defer`, `comptime`, expression `if`/loops, namespaces, `.doir` and header `import`s, and `doir { ... }` blocks) are enabled by default in `.ck` files (and `.hk` headers), opt-in for `.c` files, and accessible via underscore-reserved aliases (`_Defer`, `_Comptime`, `_Doir`, `_Namespace`, `_Using`) in strict C23 mode.
+- **Built-in C23 preprocessor and header-to-DOIR-module promotion:** Creek implements its own C23 preprocessor (`#include`, `#include_next`, `#define`, `#if`, `#elifdef`, `#elifndef`, `#embed`, `#pragma`, `#warning`, `#error`) targeting real system headers (glibc `/usr/include`) with macro-expansion chains attached to `libdiagnose` locations.
+  Top-level include-guarded `#include`s opportunistically promote into DOIR modules (keyed by canonical path, target, dialect, and queried external macros) with automatic textual fallback for fragment headers, attaching `HeaderMacros` for `#include` replay and promoting eligible macros into `export`ed DOIR `comptime` constants, aliases, and polymorphic `always_inline` functions.
+- **Single shared `libECRS` store and `doir/creek.doir` lowering library:** Creek's preprocessor origin spans, `libparse` lossless CST entities (`parse.cst`), disambiguated scopes/types, promoted header modules, and emitted DOIR IR all live directly inside the same `ecrs.context.Context` used by `doir` and `doir-core`.
+  Rather than hardcoding C23-to-`std` lowering in D, the frontend emits thin calls to [doir/creek.doir](doir/creek.doir) (`creek.*`) in place through `doir.core.builders`, letting DOIR's tower lower `creek` -> `std` -> target automatically (emitting standalone ELF executables and `-c` `.o` files directly via `format.elf.doir` with zero external `cc`/`ld` dependency).
+- **Canonical `libparse` PEG grammar:** `creek.peg` is the single executable `libparse` PEG + Pratt grammar for C23 + Creek + GNU header syntax, loaded directly by `parse.peg` and executed by `parse.vm.parseInto`.
+  C's four `SYN-Typedef` ambiguities are resolved in a post-parse semantic pass over the ECRS CST so `libparse` remains context-free and incremental.
 
 ## Commands
 
 | Check | Command |
 | --- | --- |
 | Build compiler | `dub build --config=creek --compiler=ldc2` |
-| Unittests | `dub test --compiler=ldc2` |
+| Unittests & grammar corpus | `dub test --compiler=ldc2` |
 | Documentation examples | `python3 tools/doctest.py` |
 | Layering, naming, style | `python3 tools/lint.py` |
-| PEG grammar corpus | `uv run tests/grammar_test.py` |
+| End-to-end ELF & ABI suite | `python3 tests/creek_run.py` |
 
 `tools/lint.py` and `tools/doctest.py` enforce the mechanical rules from `STYLE.md` (imports, naming, assert messages, member functions and `private` members, `bool` and `out` parameters, test annotations and module order, packed conditionals, tab indentation, layering, 70-line functions, recursion bounds, comment formatting and length, Python docstrings and ordering, and public DDoc examples).
 `python3 tools/lint.py --review` also lists, without failing, findings that need a reader's judgment.

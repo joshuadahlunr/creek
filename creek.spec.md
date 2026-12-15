@@ -32,20 +32,34 @@
   Creek implements a native `-betterC` D C23 preprocessor supporting physical line splicing (`\` + newline), comment stripping, tokenization, `#include <...>` / `#include "..."`, C23 `#embed`, object-like and function-like `#define` (including variadic `...`, `__VA_ARGS__`, and C23 `__VA_OPT__`), `#` stringification, `##` token pasting, `#undef`, `#if` / `#ifdef` / `#ifndef` / `#elif` / `#elifdef` / `#elifndef` / `#else` / `#endif`, `#line`, `#error`, C23 `#warning`, `#pragma`, and `#pragma once`.
   An external host preprocessor (`cc -E`) is never required for normal compilation and is used only as a differential test oracle or explicit opt-in diagnostic fallback.
 - **[PP-Origin] Macro-Expansion Provenance in ECRS:**
-  Every preprocessed token carries a source-origin handle in the shared ECRS store recording its spelling location, macro-expansion parent, and `#include` stack.
+  Every preprocessed byte range carries a source-origin handle in the shared ECRS store recording its spelling location, macro-expansion parent, and `#include` stack.
   Diagnostics emitted through `libdiagnose` render the primary error span alongside the macro call site and definition spans.
+- **[PP-Headers] Opportunistic Header-to-DOIR-Module Promotion:**
+  Top-level `#include` directives (at file or namespace scope, outside braces or declarations) targeting include-guarded headers (`#pragma once` or classic `#ifndef GUARD / #define GUARD ... #endif`) are automatically promoted into reusable DOIR modules inside the shared ECRS store, keyed by `(canonical_path, target, dialect, queried_external_macros)`.
+  During candidate header preprocessing, Creek tracks the exact external macros the header queries (`#ifdef _GNU_SOURCE`, feature-test macros, etc.) so translation units sharing the same relevant configuration share one DOIR module entity without re-parsing.
+  Unguarded, non-top-level, or non-self-contained fragment headers (such as `<assert.h>`, X-macro tables, or internal libc `<bits/*>` fragments that rely on caller state) transparently fall back to textual `#include`.
+  Plain `#include` preserves flat transitive C visibility and deduplicates identical `extern` prototypes onto canonical DOIR entities (preventing `WF-Unique` collisions).
+  Promoted header modules start in-memory inside the shared ECRS store and serialize to two-tier `.bin.doir` caches (with an attached macro-export sidecar) under DOIR's `--module-root`.
+- **[PP-MacroPromote] Tiered Automatic Macro Promotion to Comptime:**
+  Every promoted header module attaches a `HeaderMacros` export table (replayed into `#include` callers so `#ifdef`, `#if`, `#undef`, and strict C23 expansion remain exact) and automatically promotes eligible public macros into first-class `export`ed DOIR declarations:
+  - **Tier 1 (Constant object-like macros):** Literals, constant arithmetic/bitwise expressions, casted constants, null/sentinel pointers, strings, and constant initializers promote to `export`ed DOIR `comptime` constants.
+  - **Tier 2 (Type, symbol, and accessor aliases):** Type-name macros promote to `export`ed DOIR `type` aliases, symbol aliases promote to DOIR aliases, and runtime accessors (such as `errno` or `MB_CUR_MAX`) promote to zero-arg `always_inline` DOIR accessors for `import` / `.doir` callers while `#include` preserves C lvalue expansion.
+  - **Tier 3 (Pure expression function-like macros):** Side-effect-free value macros (such as `S_ISDIR`, `BIT`, `ALIGN_UP`, `MIN`, `INT64_C`) promote to polymorphic `always_inline` DOIR functions taking `comptime type` parameters, evaluable at both compile time (`C-Call`) and runtime.
+  - **Tier 4 (Type-taking macros):** Function-like macros whose parameters appear strictly in `type_name` positions promote to DOIR functions taking `comptime T: type`.
+  - **Tier 5 (Textual/syntactic macros):** General `#`/`##` codegen, control-flow/grammar fragments, unquoted field-name macros (`offsetof`), and caller-scope captures remain in `HeaderMacros`.
+  - **Collision rule (`WF-Unique`):** When a macro shares a name with an exported C declaration in the same header (such as `stderr` or `strchr`), the C declaration keeps the DOIR module name and the macro remains in `HeaderMacros`.
 - **[PP-Limits] Bounded Expansion:**
   Include nesting depth, macro expansion depth, and expanded token counts are bounded by named limits enforced with explicit diagnostics rather than stack overflow or unbounded allocation.
 
 ---
 
-## 3. Canonical Grammar and Context-Sensitive Disambiguation
+## 3. Canonical `libparse` Grammar and Context-Sensitive Disambiguation
 
-- **[SYN-PEG] Reference Grammar (`creek.peg`):**
-  [creek.peg](creek.peg) is the executable PEG specification for both Phase-4 preprocessing (`preprocessing_file`) and Phase-7 translation units (`translation_unit`), validated via `tools/creek_grammar.py` and `tests/grammar_test.py`.
-  The hand-written `-betterC` D parser must match `creek.peg` on every unambiguous input, verified continuously by a differential test harness.
-- **[SYN-Typedef] C Context-Sensitive Disambiguation Points:**
-  Because C's grammar depends on whether an identifier names a type in the active lexical scope, the D parser consults the ECRS symbol table at four points that pure PEG approximates by ordered choice:
+- **[SYN-PEG] Single Canonical `libparse` Grammar (`creek.peg`):**
+  [creek.peg](creek.peg) is the single executable `libparse` PEG + Pratt grammar for C23 + Creek syntax (including GNU system-header syntax such as `__attribute__`, `__restrict`, `__extension__`, `__asm__` symbol renames, and `__builtin_va_list`), loaded directly at compile time via `parse.peg` and executed by `parse.vm.parseInto` directly into the shared `ecrs.context.Context` as a lossless ECRS CST (`parse.cst`).
+  Keeping `libparse` purely context-free preserves `libparse`'s incremental reparsing, cut/commit recovery, and typo repair without modifying `libparse`.
+- **[SYN-Typedef] Post-Parse C Context-Sensitive Disambiguation:**
+  Because C's grammar depends on whether an identifier names a type in the active lexical scope, `libparse` parses unambiguous structural nodes and a thin post-parse semantic pass over the ECRS CST consults the lexical symbol table to disambiguate C's four typedef-sensitive points:
   1. `T * x;` inside a block: declaration of pointer `x` when `T` resolves to a type (or comptime type constructor), otherwise multiplication expression `T * x`.
   2. `T (x);` inside a block: declaration of `x` with parenthesized declarator when `T` is a type, otherwise function call `T(x)`.
   3. `(T) - x`, `(T) + x`, `(T) * x`, `(T) & x`: cast of unary expression when `T` is a type name, otherwise binary operator applied to parenthesized expression `(T)`.
@@ -158,8 +172,9 @@ Creek supports both DOIR value-collecting loops and single-value exit loops, dis
 
 ### 5.6 DOIR Module Interop and Inline `doir` Blocks
 
-- **[CK-Import] Importing DOIR Modules (`I-Import`):**
+- **[CK-Import] Importing DOIR Modules and Promoted C Headers (`I-Import`):**
   `import "path/to/module.doir" as ns;` (or `_Import`) loads a DOIR module through DOIR's in-process import pipeline and binds its exported DOIR namespace as Creek namespace `ns` (accessed as `ns::item`).
+  `import <stdio.h> as c;` and `import "foo.h" as foo;` import the promoted DOIR module of a C/Creek header directly under the chosen namespace (exposing its C declarations and promoted Tier 1–4 comptime constants/functions without leaking textual C macros).
   Omitting `as ns` derives the namespace identifier from the module stem.
 - **[CK-Doir] Inline `doir { ... }` Blocks:**
   `doir { ... }` (or `_Doir`) embeds raw DOIR declarations or statements directly inside a Creek translation unit, namespace, or function body.
@@ -177,9 +192,9 @@ Creek supports both DOIR value-collecting loops and single-value exit loops, dis
 - **[CK-Store] Monolithic Shared Entity Store:**
   Creek does not maintain a separate heap-allocated pointer AST or serialize intermediate `.doir` text to invoke DOIR as a subprocess.
   Instead, a single `ecrs.context.Context` holds:
-  1. **Preprocessor and source origin components** (`creek.components.source`).
-  2. **Creek syntax, scope, namespace, and C23 type components** (`creek.components.ast`, `creek.components.types`, `creek.components.symbols`).
-  3. **Emitted `creek.*` calls and lowered DOIR `std.*` IR components** (`doir.core.components.*`, `doir.components.*`), constructed in place through `doir.core.builders` against the loaded `doir/creek.doir` library.
+  1. **Preprocessor origin and promoted header module components** (`creek.components.source`, `HeaderMacros`, cached header DOIR modules).
+  2. **`libparse` lossless CST entities** (`parse.cst.SyntaxNode`, `parse.cst.DocumentTokens`) and **disambiguated Creek scope/symbol/type components** (`creek.components.symbols`, `creek.components.types`).
+  3. **Emitted `creek.*` calls and lowered DOIR `std.*` IR components** (`doir.core.components.*`, `doir.components.*`), constructed in place through `doir.core.builders` against the loaded `doir/creek.doir` library and evaluated directly via `doir.build.openCommitted`.
 - **[CK-MidComptime] Mid-Frontend Comptime Queries:**
   Because Creek and DOIR share one store, Creek emits a `comptime` declaration or expression into the store against `doir/creek.doir` and invokes DOIR's evaluator directly to obtain concrete integer/aggregate/type results needed for C23 array bounds, `sizeof`, `comptime if`, and generic instantiation.
 - **[CK-Output] Unified Code Generation and Inspection:**

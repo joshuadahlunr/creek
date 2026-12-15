@@ -1,11 +1,91 @@
 // Creek-to-std DOIR lowering library (`CK-Library`, `creek.spec.md` §6).
-// The Creek parser/emitter emits calls into `creek.*` inside the shared ECRS store,
+// Creek emits thin calls into `creek.*` inside the shared ECRS store,
 // and DOIR's tower lowers `creek` onto `std` and then onto the active target backend.
-// Populated incrementally starting in `roadmap.md` Phase 4 (types, operators, memory, control flow).
 
 creek : namespace = {
-	types : namespace = {}
-	ops : namespace = {}
-	control : namespace = {}
-	memory : namespace = {}
+	export types : namespace = {
+		export c_void : alias = void
+		export c_bool : alias = std.numbers.u8
+		export c_char : alias = std.numbers.i8
+		export c_schar : alias = std.numbers.i8
+		export c_uchar : alias = std.numbers.u8
+		export c_short : alias = std.numbers.i16
+		export c_ushort : alias = std.numbers.u16
+		export c_int : alias = std.numbers.i32
+		export c_uint : alias = std.numbers.u32
+		export c_long : alias = std.numbers.i64
+		export c_ulong : alias = std.numbers.u64
+		export c_llong : alias = std.numbers.i64
+		export c_ullong : alias = std.numbers.u64
+		export c_float : alias = std.numbers.f32
+		export c_double : alias = std.numbers.f64
+		export c_size : alias = std.pointer_sized
+		export c_ptrdiff : alias = std.pointer_difference
+		export c_void_ptr : alias = std.byte_pointer
+		export c_char_ptr : alias = std.byte_pointer
+		export c_va_list : alias = std.variadic.list
+	}
+
+	export ops : namespace = {
+		sizeof_bytes_t : type = (T: type) -> creek.types.c_size
+		_ : type = std.types.always_comptime(sizeof_bytes_t)
+		export sizeof_bytes : sizeof_bytes_t = {
+			bits : std.pointer_sized = std.types.size_bits(T)
+			eight : std.pointer_sized = 8
+			bytes : std.pointer_sized = std.integer.divide(bits, eight)
+			_ : _ = std.return(bytes)
+		}
+
+		alignof_bytes_t : type = (T: type) -> creek.types.c_size
+		_ : type = std.types.always_comptime(alignof_bytes_t)
+		export alignof_bytes : alignof_bytes_t = {
+			bits : std.pointer_sized = std.types.align_bits(T)
+			eight : std.pointer_sized = 8
+			bytes : std.pointer_sized = std.integer.divide(bits, eight)
+			_ : _ = std.return(bytes)
+		}
+
+		bool_to_int_t : type = (flag: std.numbers.u1) -> creek.types.c_int
+		_ : type = std.functions.always_inline(bool_to_int_t)
+		export bool_to_int : bool_to_int_t = {
+			out : creek.types.c_int = std.numbers.widen(flag)
+			_ : _ = std.return(out)
+		}
+
+		int_to_u1_t : type = (T: deduced type, value: T) -> std.numbers.u1
+		_ : type = std.functions.always_inline(int_to_u1_t)
+		export int_to_u1 : int_to_u1_t = {
+			zero_c : T = 0
+			zero : T = std.comptime_to_runtime(zero_c)
+			out : std.numbers.u1 = std.integer.is_not_equal(value, zero)
+			_ : _ = std.return(out)
+		}
+
+		ptr_to_u1_t : type = (Tptr: deduced type, pointer: Tptr) -> std.numbers.u1
+		_ : type = std.functions.always_inline(ptr_to_u1_t)
+		export ptr_to_u1 : ptr_to_u1_t = {
+			is_n : std.numbers.u1 = std.pointers.is_null(pointer)
+			out : std.numbers.u1 = std.logical_not(is_n)
+			_ : _ = std.return(out)
+		}
+
+		float_to_u1_t : type = (T: deduced type, value: T) -> std.numbers.u1
+		_ : type = std.functions.always_inline(float_to_u1_t)
+		export float_to_u1 : float_to_u1_t = {
+			zero_c : T = 0.0
+			zero : T = std.comptime_to_runtime(zero_c)
+			out : std.numbers.u1 = std.float.is_not_equal(value, zero)
+			_ : _ = std.return(out)
+		}
+
+		ptr_add_t : type = (Tptr: deduced type, ptr: Tptr, delta: std.pointer_sized) -> Tptr
+		_ : type = std.functions.always_inline(ptr_add_t)
+		export ptr_add : ptr_add_t = {
+			out : Tptr = std.pointers.element_pointer(ptr, delta)
+			_ : _ = std.return(out)
+		}
+	}
+
+	export control : namespace = {}
+	export memory : namespace = {}
 }

@@ -1,113 +1,75 @@
 # Creek Implementation Roadmap
 
-This roadmap sequences Creek from the initial repository scaffold and PEG grammar to a full ISO C23 + Creek compiler frontend built in-process on DOIR's shared `libECRS` store.
+This roadmap sequences Creek using a walking-skeleton-first strategy: stand up a complete end-to-end compilation pipeline on real Linux system headers (`#include <stdio.h>` -> standalone ELF executable) in Milestone 1, complete ISO C23 + `.bin.doir` header caching in Milestone 2, layer on the full Creek extension suite in Milestone 3, and finish with real-world codebases, optimization, and incremental LSP in Milestone 4.
 
 ---
 
-## Phase 0: Repository Scaffold, Grammar, and Specification (Complete)
+## Milestone 0: Repository Scaffold and Specification (Complete)
 
 - **Deliverables:**
-  - Top-level `creek` submodule, `dub.json` (linking `doir` via `capi-static` plus `libecrs`, `libdiagnose`, `libfp`), `AGENTS.md`, `README.md`, `STYLE.md`, `dscanner.ini`, `tools/lint.py`, and `tools/doctest.py`.
-  - Canonical executable PEG grammar [creek.peg](creek.peg) covering Phase-4 C23 preprocessing and Phase-7 C23 + Creek syntax, loaded by [tools/creek_grammar.py](tools/creek_grammar.py) and tested by [tests/grammar_test.py](tests/grammar_test.py).
-  - Normative design specification [creek.spec.md](creek.spec.md) and this roadmap.
+  - Top-level `creek` submodule, `dub.json`, `AGENTS.md`, `README.md`, `STYLE.md`, `dscanner.ini`, `tools/lint.py`, and `tools/doctest.py`.
+  - Normative design specification [creek.spec.md](creek.spec.md) and initial [creek.peg](creek.peg) grammar corpus.
   - Placeholder driver (`source/creek/driver.d`, `source/main.d`, `tests/runner.d`) wired into workspace tooling.
-- **Verification:**
-  - `uv run tests/grammar_test.py` passes all C23, Creek extension, AST-shape, preprocessor, and negative syntax cases.
-  - `python3 tools/lint.py` passes cleanly.
 
 ---
 
-## Phase 1: Lexer and Built-in C23 Preprocessor
+## Milestone 1: Walking Skeleton (`#include <stdio.h>` -> Native ELF Executable) (Complete)
 
-- **Goal:** Full ISO C23 Translation Phases 1–4 in `-betterC` D with exact `libdiagnose` macro-expansion provenance.
+- **Goal:** Compile and execute a real C program using `#include <stdio.h>` and `printf` into a standalone Linux x86-64 dynamic ELF executable (and `-c` `.o` relocatable object) completely in-process through `libparse` + DOIR's shared ECRS store, with zero external `cc`/`ld` dependency.
 - **Deliverables:**
-  - `creek.components.source`: ECRS source-file, include-stack, and macro-expansion origin components.
-  - `creek.syntax.lexer`: C23 tokenizer supporting `0b` binary literals, `'` digit separators, `_BitInt` `wb`/`WB` suffixes, hex/decimal floats, `u8` char/string literals, UCNs, `::` and `[[`/`]]`, line splicing, and dialect-aware keyword classification (`.c` strict C23 vs `.ck` Creek).
-  - `creek.preprocess`: Built-in C23 preprocessor (`#include`, `#embed`, `#define`, `#undef`, `#if`/`#elifdef`/`#elifndef`, `#line`, `#error`, `#warning`, `#pragma`, `#pragma once`, `__VA_ARGS__`, `__VA_OPT__`, `#`, `##`, predefined macros) with bounded nesting and macro-expansion limits.
+  - **`libparse` Grammar Integration (`creek.peg`, `creek.syntax.grammar`):**
+    - Add `libparse` dependency to `dub.json` and port [creek.peg](creek.peg) to native `libparse` PEG syntax (`@trivia`, `@token`, `@pratt`, `^` cuts, recovery) including GNU header syntax (`__attribute__`, `__restrict`, `__extension__`, `__asm__` symbol rename, `__builtin_va_list`, underscore keyword aliases) and `import <...> as ns;`.
+    - Retire Python `pe>=0.6` (`tools/creek_grammar.py`) and run the grammar corpus directly through `libparse` (`dub test` / `bin/creek --syntax`).
+  - **Built-in C23 Preprocessor & Builtin Headers (`creek.components.source`, `creek.preprocess`, `include/`):**
+    - Native `-betterC` C23 Phases 1–4: line splicing, comment stripping, `#define`/`#undef` (object & function-like, `...`, `__VA_ARGS__`, `__VA_OPT__`, `#`, `##`), `#if`/`#ifdef`/`#ifndef`/`#elif`/`#elifdef`/`#elifndef`/`#else`/`#endif`, `#include`/`#include_next`, `#pragma once`, `#error`/`#warning`, predefined C23/x86-64 Linux macros, and `MacroOrigin` ECRS provenance.
+    - Embedded compiler-builtin freestanding headers (`include/stddef.h`, `include/stdarg.h`, `include/stdbool.h`, `include/limits.h`, `include/float.h`).
+  - **In-Memory Header-to-DOIR-Module Promotion (`creek.headers`):**
+    - Opportunistically promote guarded top-level `#include`s into in-memory DOIR modules keyed by `(canonical_path, target, dialect, queried_external_macros)`, with automatic textual fallback for unguarded/fragment headers (including internal glibc `<bits/*>`).
+    - Attach `HeaderMacros` for `#include` replay and promote Tier 1 constant object-like macros and Tier 2 type/symbol aliases into `export`ed DOIR declarations.
+  - **Thin Disambiguator, ECRS Emitter, `doir/creek.doir`, and CLI Driver (`creek.sema`, `creek.emit`, `doir/creek.doir`, `creek.driver`, `main`):**
+    - Post-parse `SYN-Typedef` disambiguation over `parse.cst`, lexical scopes, `extern` deduplication, basic `struct`/`union`/`enum`/`typedef`, functions, variadic calls (`printf`), literals, locals, pointers, arithmetic/comparisons, `if`/`while`/`for`/`return`, and `extern` globals (`stdin`/`stdout`/`stderr`).
+    - Initial [doir/creek.doir](doir/creek.doir) library defining LP64 `creek.types.*`, `creek.ops.*` promotions/conversions/pointer arithmetic, `creek.memory.*`, `libc.so.6` bindings, and the `_start -> main -> exit` entry wrapper.
+    - Driver wiring `doir.build.openCommitted` for standalone ELF executables (`-o`), `-c` `.o` objects, `-E`, `-I`, `-D`, `-U`, `-l`, `--std=c23|creek`, `--syntax`, and `--emit-doir`.
 - **Verification:**
-  - Seeded fuzz + allocation-limit tests (`fp.testing.limitAllocations`) for lexer and preprocessor.
-  - Differential test suite comparing `creek -E` against `cc -E -std=c23` on standard system headers (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<stdio.h>`).
+  - Real `#include <stdio.h>` programs compile and run natively via `bin/creek`, matching `gcc -std=c23` output and exit codes.
+  - Repeated `#include <stdio.h>` hits the in-memory promoted DOIR header module and exports Tier 1 constants (`EOF`, `SEEK_SET`, etc.).
+  - `-c` produces an ELF `.o` object linkable with `cc`.
+  - `dub test`, `tools/doctest.py`, and `tools/lint.py` pass cleanly with seeded allocation-limit tests.
 
 ---
 
-## Phase 2: Single-Store ECRS Parser and Differential Verification
+## Milestone 2: Core ISO C23 Completeness and On-Disk `.bin.doir` Header Cache
 
-- **Goal:** Hand-written recursive-descent + Pratt expression parser populating Creek AST entities directly inside the shared `ecrs.context.Context`.
+- **Goal:** Support the full ISO C23 language and serialize promoted header modules to DOIR's on-disk `.bin.doir` cache.
 - **Deliverables:**
-  - `creek.components.ast`: Plain-data ECRS AST components for declarations, declarators, C23 attributes, statements, expressions, blocks, `defer`, `comptime`, `namespace`, `using`, `import`, and `doir { ... }` blocks.
-  - `creek.syntax.parser`: Context-sensitive parser consulting the lexical typedef/namespace scope table at the four `SYN-Typedef` disambiguation points, with error recovery and `libdiagnose` multi-span diagnostics.
-  - `tests/parse_diff.py`: Differential parser harness comparing `bin/creek --syntax` against `creek.peg` on unambiguous corpora.
+  - Full C23 declarators and types: multidimensional arrays, VLAs, function pointers, bitfields, `_BitInt(N)`, `long double` (`f80`) and `_Complex` (via DOIR Gap 5), `alignas`/`alignof` (via DOIR Gap 4), `_Atomic`, `volatile`, `thread_local`, `static` locals, and static data relocations / `freeze_read_only` (via DOIR Gap 1).
+  - Full C23 initializers (designated, nested, compound literals, empty `{}`), `switch`/`goto`/`do-while`, `constexpr`, `auto`, `typeof`/`typeof_unqual`, `_Generic`, `static_assert`, `#embed`, and multi-TU linking.
+  - On-disk two-tier `.bin.doir` + `HeaderMacros` sidecar caching under DOIR's `--module-root` (`doir.module_cache`) for promoted C headers.
+  - Tier 3/4 automatic macro promotion (pure expression function-like macros, `INT*_C` suffix macros, runtime accessors, and `comptime type`-taking macros).
 - **Verification:**
-  - Differential agreement with `creek.peg`, bounded recursion depth checks on adversarial nesting, and allocation-failure safety tests.
+  - Conformance suite keyed by rule tag plus real C test suites (`c-testsuite` subset) matching `gcc -std=c23` execution and `.o` ABI parity.
+  - Cross-invocation `.bin.doir` header cache reuse tests.
 
 ---
 
-## Phase 3: C23 Type System, Scopes, and Namespaces
+## Milestone 3: Creek Language Extensions and Cross-Language DOIR Interop
 
-- **Goal:** Full ISO C23 semantic analysis and Creek namespace resolution inside the shared ECRS store.
+- **Goal:** Layer Creek's structural, cleanup, namespace, and comptime extensions onto `doir/creek.doir` and DOIR's in-process comptime evaluator.
 - **Deliverables:**
-  - `creek.components.types` and `creek.components.symbols`: Canonical C23 type entities (scalars, `_BitInt(N)`, pointers, arrays, VLAs, functions, structs, unions, bitfields, `enum : T`, `_Atomic`, qualifiers, `typeof`/`typeof_unqual`, `nullptr_t`).
-  - `creek.sema.scopes`: Lexical scopes, re-openable `namespace a::b`, namespace aliases, `using` declarations/directives, qualified `::` lookup, and ambiguity diagnostics.
-  - `creek.sema.types`: Usual arithmetic conversions, composite types, `auto` deduction, `_Generic` resolution, `constexpr` / ICE validation, `alignas`/`alignof`, and `static_assert`.
+  - Expression blocks (`CK-Block` -> `B-Result`), implicit tail return (`CK-TailReturn`), value-producing `if`/`else` (`CK-If` -> `B-If`), dual-mode expression loops (`CK-LoopCollect`, `CK-LoopBreak`, `CK-LoopMix`), and lexical LIFO `defer` (`CK-Defer`, `CK-DeferJump`, `CK-DeferEscape`).
+  - `namespace a::b`, `using`, `import "mod.doir" as m;`, `import <stdio.h> as c;` (macro-free namespaced C header import), pure `.doir` importing cached `.bin.doir` C headers, and inline `doir { ... }` blocks (`CK-Doir`).
+  - Mid-frontend DOIR `comptime` (`comptime` vars/params/functions, `comptime if`/`for`/`while` splicing, first-class `type` values and generic specialization).
 - **Verification:**
-  - Conformance corpus keyed by rule tag covering C23 typing, conversions, qualifiers, `namespace`/`using` lookup, and rejection diagnostics.
+  - End-to-end execution tests for every Creek extension, negative diagnostics for `CK-LoopMix`/`CK-DeferJump`/`CK-DeferEscape`, and `H-Det` (`jit` vs `mizu`) determinism checks.
 
 ---
 
-## Phase 4: `doir/creek.doir` Lowering Library and Core C23 Emission
+## Milestone 4: Real-World C23 Codebases, Optimization, Multi-Target, and Incremental LSP
 
-- **Goal:** Build the small `doir/creek.doir` lowering library mapping C23 constructs onto DOIR `std`, emit `creek.*` calls from the frontend inside the shared ECRS store, and compile real multi-file C23 programs end-to-end into native ELF64 executables, `.o` relocatable objects, Mizu bytecode, and `--emit-doir` output.
+- **Goal:** Compile real multi-TU C23/Creek projects across DOIR targets with debug info, optimization libraries, incremental queries, and LSP support.
 - **Deliverables:**
-  - `doir/creek.doir`: Small DOIR library defining target-aware C23 types (`creek.types.*`), `always_inline` C23 operator/promotion/conversion/pointer-arithmetic/short-circuit/inc-dec/bitfield/VLA/switch/atomic/volatile helpers, and lowering rules onto `std.*`.
-  - `creek.emit.types`, `creek.emit.expr`, and `creek.emit.stmt`: Thin in-place ECRS emitter that constructs DOIR declarations and calls into `creek.*` via `doir.core.builders`, delegating `creek` -> `std` -> target lowering to DOIR's tower.
-  - `creek.driver`: Loads `doir/creek.doir` into the shared store and wires it into `doir.build` (AOT `.o`/`.so`/executable + JIT) and `doir.printer` (`--emit-doir`).
+  - Expanded glibc/musl and GNU attribute compatibility (`packed`, `aligned`, `visibility`, `section`, `weak`, `constructor`/`destructor`).
+  - Integration with DOIR's `std/optimize.doir` passes, `-g` DWARF v4 debug info mapped through `MacroOrigin`, and multi-target emission (Linux x86-64, Mizu, ISO C11, future targets).
+  - Integration with DOIR Phase 15.6 `I-Language` (`bind_peg_frontend`), incremental `doir.query` early cutoff, seeded edit simulation, and `creek lsp`.
 - **Verification:**
-  - End-to-end execution parity tests comparing `creek` native binaries against `gcc -std=c23` / `clang -std=c23`, plus mixed `.o` linking with system C code (`libc`), and `--emit-doir` readability checks at both the `creek.*` and lowered `std.*` levels.
-
----
-
-## Phase 5: Creek Control-Flow Extensions (`if`/Block/Loop Expressions and `defer`)
-
-- **Goal:** Extend `doir/creek.doir` and the thin ECRS emitter for Creek's structured expression and cleanup extensions.
-- **Deliverables:**
-  - `doir/creek.doir` wrappers/passes for blocks as first-class expressions (`CK-Block` -> DOIR `B-Result`), implicit tail-expression return from function bodies (`CK-TailReturn`), and value-producing `if`/`else` (`CK-If` -> DOIR `B-If`).
-  - Dual-mode expression loops in `doir/creek.doir`: DOIR `B-Loop` value collection (`CK-LoopCollect` for both comptime `T[N]` and dynamic heap `T*`) and `break expr;` + `else expr` (`CK-LoopBreak`), with `CK-LoopMix` diagnostics.
-  - Lexical LIFO `defer` (`CK-Defer` -> `creek.defer` -> DOIR `B-Defer` `std.defer`), enforcing `CK-DeferJump` and `CK-DeferEscape` across `return`, `break`, `continue`, and `goto`.
-- **Verification:**
-  - Execution tests covering nested `defer` unwinding across every terminator, `B-Loop` array vs heap collection, `break expr;` + `else` fallback, and rejection cases for `CK-LoopMix` / `CK-DeferJump` / `CK-DeferEscape`.
-
----
-
-## Phase 6: In-Process DOIR `comptime`, First-Class `type` Generics, and DOIR Interop
-
-- **Goal:** Connect Creek's semantic checker directly to DOIR's in-process comptime evaluator inside the shared ECRS store.
-- **Deliverables:**
-  - Mid-frontend lowering and evaluation of `comptime` variables, `comptime { ... }` blocks, `comptime` functions, and `comptime` expressions usable in every C23 ICE context (array lengths, `_BitInt(N)`, `case`, `alignas`, `static_assert`).
-  - `comptime if` branch splicing (`CK-Splice` / `C-Splice`) at top level, namespace scope, struct/union member scope, and expression/statement scope, plus `comptime for`/`while`.
-  - First-class `type` values and comptime generic function/type-constructor specialization (`CK-Type`).
-  - `import "module.doir" as ns;` (`CK-Import`) and inline `doir { ... }` blocks (`CK-Doir`) parsed directly into the shared ECRS store.
-- **Verification:**
-  - Differential `H-Det` checks (JIT vs Mizu comptime determinism) and end-to-end tests mixing Creek generics, `.doir` standard-library imports, and inline `doir { ... }` blocks.
-
----
-
-## Phase 7: Real-World C23 Codebases, Optimization, and Multi-Target Builds
-
-- **Goal:** Compile real multi-TU C23 and Creek projects cleanly across DOIR's targets (Linux x86-64, Mizu, C11, and future Win64/ARM64/Wasm).
-- **Deliverables:**
-  - System header compatibility pass (GCC/glibc/musl headers, common GNU attributes such as `packed`, `aligned`, `visibility`, `section`, `weak`, `constructor`/`destructor`).
-  - Integration with DOIR's `std/optimize.doir` passes (including stack-to-register promotion once landed in DOIR).
-  - Driver flags mirroring standard C toolchains (`-c`, `-o`, `-I`, `-D`, `-U`, `-l`, `-L`, `-O`, `-g` DWARF v4 via DOIR).
-- **Verification:**
-  - Multi-TU C test suites (e.g., c-testsuite, SQLite/lua-sized real C subsystems) built via `creek` and verified against reference C compilers.
-
----
-
-## Phase 8: Incremental Queries and LSP
-
-- **Goal:** Leverage the shared ECRS store and DOIR's query engine for incremental recompilation and editor tooling.
-- **Deliverables:**
-  - Query-driven Creek frontend passes integrated with `doir.query` for early cutoff across edits.
-  - Language Server Protocol support (`creek lsp`) reusing `doir.lsp` infrastructure for hover, go-to-definition across C/Creek/DOIR boundaries, macro expansion hover, diagnostics, and references.
-- **Verification:**
-  - Seeded incremental-edit simulation tests (matching `DOIR`'s `doir-simulate` methodology) and LSP protocol tests.
+  - Multi-TU real-world C subsystems verified against reference compilers, incremental simulation tests, and LSP protocol tests.

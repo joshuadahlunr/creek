@@ -1,0 +1,1436 @@
+/// Shared-store DOIR emitter state, scoped C23 symbol tables, lazy `extern` materialization, and `doir/creek.doir` mounting (`CK-Store`, `CK-Library`).
+module creek.emit_state;
+
+static import creek.syntax.grammar;
+static import creek.types;
+static import doir.core.builders;
+static import doir.core.components.ast;
+static import doir.core.components.source;
+static import doir.core.limits;
+static import doir.core.parse;
+static import doir.core.positions;
+static import doir.core.strings;
+static import ecrs.context;
+static import ecrs.registry;
+static import fp.dynarray;
+static import fp.pointer;
+static import fp.string;
+static import fp.string.numbers;
+
+@nogc nothrow:
+
+
+// --- public types and constants ----------------------------------------------
+
+/// Embedded `doir/creek.doir` lowering library source text.
+enum string creekDoirSource = import("creek.doir");
+
+/// Maximum lexical scope nesting depth inside a translation unit.
+enum size_t maxScopeDepth = 128;
+
+/// Maximum CST/IR recursion depth permitted during lowering.
+enum size_t maxEmitDepth = 256;
+
+/// Target artifact mode controlling symbol visibility, `libc` binding, and entry wrapper emission.
+enum EmitMode : ubyte {
+	executable, /// Standalone dynamic ELF executable with `libc.so.6` bindings and `_start -> main -> exit`.
+	objectFile, /// Relocatable ELF `.o` object with `Flags.Export` on external definitions and plain `I-Extern` imports.
+	headerModule, /// Promoted header DOIR module (`creek_mod_*` namespace) exporting types, constants, and prototypes.
+}
+
+/// Kind of a value or callable symbol stored in a Creek lexical scope.
+enum SymbolKind : ubyte {
+	localSlot, /// Stack-allocated local variable or parameter (`pointer(T)` slot in active function).
+	globalSlot, /// File-scope defined static storage (`pointer(T)` allocated via `std.static.allocate`).
+	externGlobal, /// External global object (`extern FILE *stdout;`, valueless `pointer(T)`).
+	functionDecl, /// C function prototype or definition.
+	enumConstant, /// Compile-time C enumerator integer constant.
+	comptimeConstant, /// Promoted Tier-1 macro or `constexpr` comptime constant.
+}
+
+/// One typed C23 rvalue or lvalue produced while lowering an expression into DOIR.
+struct EmittedValue {
+	doir.core.strings.StringId doirName = doir.core.strings.unnamed; /// Interned DOIR SSA binding name.
+	creek.types.TypeId typeId = creek.types.invalidType; /// Canonical C23 type of the value (or pointed-to type for lvalues).
+	bool isLvalue = false; /// True when `doirName` holds the runtime address `pointer(typeId)` of an addressable lvalue.
+	bool isVoid = false; /// True when the expression yields C `void`.
+	bool valid = false; /// True when lowering succeeded.
+}
+
+/// One symbol binding inside a lexical scope.
+struct SymbolEntry {
+	fp.string.String name; /// C source identifier; owned.
+	fp.string.String linkName; /// Optional GNU `__asm__` linker symbol override (empty = `name`); owned.
+	fp.string.String doirName; /// DOIR binding name (or qualified `creek_mod_*.sym`); owned.
+	creek.types.TypeId typeId = creek.types.invalidType; /// Canonical C23 type of this symbol.
+	long constantValue = 0; /// Integer value for `enumConstant` / `comptimeConstant`.
+	SymbolKind kind = SymbolKind.localSlot; /// Storage and linkage category.
+	ecrs.registry.EntityId moduleBlock = ecrs.registry.invalidEntity; /// Owning header DOIR namespace block, or `invalidEntity` for TU root.
+	bool isUnsignedConstant = false; /// True when `constantValue` is unsigned.
+	bool isStatic = false; /// True when declared `static` (internal linkage).
+	bool isDefined = false; /// True once a function body or global definition has been emitted.
+	bool doirMaterialized = false; /// True once its DOIR declaration has been emitted.
+}
+
+/// One typedef binding (`name -> TypeId`) inside a lexical scope.
+struct TypedefEntry {
+	fp.string.String name; /// Typedef identifier; owned.
+	creek.types.TypeId typeId = creek.types.invalidType; /// Underlying canonical C23 type.
+}
+
+/// One struct/union/enum tag binding (`tag -> TypeId`) inside a lexical scope.
+struct TagEntry {
+	fp.string.String name; /// Tag identifier; owned.
+	creek.types.TypeId typeId = creek.types.invalidType; /// Canonical record or enum underlying type.
+}
+
+/// One lexical scope frame (file scope at depth 0, block/function scopes above).
+struct ScopeFrame {
+	fp.dynarray.DynamicArray!SymbolEntry symbols; /// Value and function bindings; owned.
+	fp.dynarray.DynamicArray!TypedefEntry typedefs; /// Typedef bindings; owned.
+	fp.dynarray.DynamicArray!TagEntry tags; /// Struct/union/enum tags; owned.
+}
+
+/// Export summary attached to a promoted header entity in the shared ECRS store (`PP-Headers`).
+struct HeaderExports {
+	fp.dynarray.DynamicArray!TypedefEntry typedefs; /// Exported typedefs; owned.
+	fp.dynarray.DynamicArray!TagEntry tags; /// Exported struct/union/enum tags; owned.
+	fp.dynarray.DynamicArray!SymbolEntry symbols; /// Exported functions, extern globals, enums, and promoted constants; owned.
+}
+
+/// Cached `(recordId, fieldIndex) -> std.meta.entity` DOIR binding name.
+struct FieldEntityCache {
+	creek.types.TypeId recordId = creek.types.invalidType; /// Record type id.
+	size_t fieldIndex = 0; /// Field index inside `recordId`.
+	doir.core.strings.StringId doirName = doir.core.strings.unnamed; /// Interned `std.meta.entity` name at root scope.
+}
+
+/// Active loop jump targets for `break` and `continue` lowering.
+struct LoopTargets {
+	doir.core.strings.StringId breakLabel = doir.core.strings.unnamed; /// Target label for `break;`.
+	doir.core.strings.StringId continueLabel = doir.core.strings.unnamed; /// Target label for `continue;`.
+}
+
+/// Mutable state driving CST-to-DOIR lowering inside the shared ECRS store.
+/// Release with `scope(exit) free(state)`.
+struct EmitState {
+	ecrs.context.Context* store = null; /// Shared ECRS store; borrowed.
+	doir.core.strings.Strings* strings = null; /// Shared DOIR string interner; borrowed.
+	const(creek.syntax.grammar.CreekGrammar)* grammar = null; /// Compiled `libparse` grammar; borrowed.
+	creek.types.TypeTable* types = null; /// Session-wide canonical C23 type table; borrowed.
+	ecrs.registry.EntityId cstRoot = ecrs.registry.invalidEntity; /// Active `libparse` CST root entity.
+	doir.core.builders.BlockBuilder rootBlock; /// TU root block (or header module namespace block).
+	doir.core.builders.BlockBuilder typesBlock; /// Top-level TU root block receiving canonical `_c_*` DOIR types.
+	doir.core.builders.BlockBuilder activeBlock; /// Currently active block receiving statements.
+	fp.dynarray.DynamicArray!ScopeFrame scopes; /// Lexical scope stack (index 0 = file scope); owned.
+	fp.dynarray.DynamicArray!FieldEntityCache fieldEntities; /// Cached `std.meta.entity_of` declarations; owned.
+	fp.dynarray.DynamicArray!LoopTargets loopStack; /// Enclosing loop break/continue labels; owned.
+	fp.dynarray.DynamicArray!(fp.string.String) extraLibraries; /// Extra `-l` dynamic library names (beyond `libc.so.6`); owned.
+	fp.string.String modulePrefix; /// Qualified DOIR namespace prefix when emitting a promoted header module; owned.
+	fp.string.String errorMessage; /// First lowering error message; owned.
+	creek.types.TypeId currentReturnType = creek.types.invalidType; /// Return type of the function currently being lowered.
+	uint nextTempId = 1; /// Monotonic counter for generated DOIR temporary names.
+	EmitMode mode = EmitMode.executable; /// Active target artifact mode.
+	bool inFunction = false; /// True while lowering a function body.
+	bool blockTerminated = false; /// True after emitting a terminator (`return` / `jump_to`) in the current straight-line run.
+	bool hasLibcHandle = false; /// True once `creek_libc` (`libc.so.6`) has been emitted at root scope.
+	bool sawMain = false; /// True when `main` is defined in the translation unit.
+	bool mainTakesArgs = false; /// True when `main` declares `(int argc, char **argv)`.
+	bool unresolvedType = false; /// True when a candidate header referenced an undefined type (triggers textual fallback).
+	bool failed = false; /// True when a fatal lowering or allocation error occurred.
+}
+
+
+// --- lifecycle ---------------------------------------------------------------
+
+/// Initializes `state` over the shared ECRS `store`, DOIR `strings`, `grammar`, and session `types`.
+/// Returns false on allocation refusal.
+///
+/// Params:
+///   state = Emitter state to initialize.
+///   store = Shared ECRS context.
+///   strings = Shared DOIR string table.
+///   grammar = Compiled Creek `libparse` grammar.
+///   types = Session-wide C23 type table.
+///   rootBlock = Target DOIR root block (or header namespace block).
+///   mode = Target output mode (`executable`, `objectFile`, or `headerModule`).
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(validateInvariants(state));
+/// ---
+bool initializeEmitState(ref EmitState state, ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref const creek.syntax.grammar.CreekGrammar grammar, ref creek.types.TypeTable types, doir.core.builders.BlockBuilder rootBlock, EmitMode mode) @trusted {
+	assert(creek.types.validateInvariants(types), "type table must be valid");
+	assert(rootBlock.block != ecrs.registry.invalidEntity, "root block must exist");
+
+	free(state);
+	state.store = &store;
+	state.strings = &strings;
+	state.grammar = &grammar;
+	state.types = &types;
+	state.rootBlock = rootBlock;
+	state.typesBlock = rootBlock;
+	state.activeBlock = rootBlock;
+	state.mode = mode;
+	if (!pushScope(state)) {
+		free(state);
+		return false;
+	}
+	assert(validateInvariants(state), "initialized emit state satisfies invariants");
+	return true;
+}
+
+/// Releases all owned buffers and scope frames inside `state`.
+///
+/// Params:
+///   state = Emitter state to release.
+///
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// EmitState state;
+/// free(state);
+/// assert(fp.dynarray.size(state.scopes) == 0);
+/// ---
+void free(ref EmitState state) {
+	foreach (ref frame; fp.dynarray.slice(state.scopes))
+		freeScopeFrame(frame);
+	fp.dynarray.free(state.scopes);
+	fp.dynarray.free(state.fieldEntities);
+	fp.dynarray.free(state.loopStack);
+	foreach (ref lib; fp.dynarray.slice(state.extraLibraries))
+		fp.string.free(lib);
+	fp.dynarray.free(state.extraLibraries);
+	fp.string.free(state.modulePrefix);
+	fp.string.free(state.errorMessage);
+	state = EmitState.init;
+}
+
+/// Releases owned strings inside one `HeaderExports` component.
+///
+/// Params:
+///   exports = Header exports component to release.
+///
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// HeaderExports exports;
+/// freeHeaderExports(exports);
+/// assert(fp.dynarray.size(exports.symbols) == 0);
+/// ---
+void freeHeaderExports(ref HeaderExports exports) {
+	foreach (ref item; fp.dynarray.slice(exports.typedefs))
+		fp.string.free(item.name);
+	fp.dynarray.free(exports.typedefs);
+	foreach (ref item; fp.dynarray.slice(exports.tags))
+		fp.string.free(item.name);
+	fp.dynarray.free(exports.tags);
+	foreach (ref item; fp.dynarray.slice(exports.symbols))
+		freeSymbolEntry(item);
+	fp.dynarray.free(exports.symbols);
+	exports = HeaderExports.init;
+}
+
+/// Releases every `HeaderExports` component stored inside `store`.
+///
+/// Params:
+///   store = Shared ECRS context.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// freeAllHeaderExports(store);
+/// ---
+void freeAllHeaderExports(ref ecrs.context.Context store) @trusted {
+	foreach (entity; ecrs.context.entities(store)) {
+		if (auto exports = ecrs.context.findForWriting!HeaderExports(store, entity))
+			freeHeaderExports(*exports);
+	}
+}
+
+
+// --- scope and symbol management ---------------------------------------------
+
+/// Pushes a new nested lexical scope frame onto `state.scopes`.
+///
+/// Params:
+///   state = Emitter state.
+///
+/// Returns: True on success, or false on scope depth overflow or allocation refusal.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// popScope(state);
+/// ---
+bool pushScope(ref EmitState state) {
+	if (fp.dynarray.size(state.scopes) >= maxScopeDepth)
+		return failEmit(state, "lexical scope nesting limit exceeded");
+	return fp.dynarray.pushBack(state.scopes, ScopeFrame.init);
+}
+
+/// Pops and frees the innermost lexical scope frame on `state.scopes`.
+///
+/// Params:
+///   state = Emitter state.
+///
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// popScope(state);
+/// assert(fp.dynarray.size(state.scopes) == 0);
+/// ---
+void popScope(ref EmitState state) {
+	immutable depth = fp.dynarray.size(state.scopes);
+	assert(depth > 0, "cannot pop an empty scope stack");
+	freeScopeFrame(state.scopes[depth - 1]);
+	fp.dynarray.removeAt(state.scopes, depth - 1);
+}
+
+/// Binds typedef `name` to `typeId` in the innermost lexical scope.
+///
+/// Params:
+///   state = Emitter state.
+///   name = Typedef name.
+///   typeId = Canonical C23 type id.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import creek.types;
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// assert(registerTypedef(state, "my_int", creek.types.TypeId(7)));
+/// assert(lookupTypedef(state, "my_int") == creek.types.TypeId(7));
+/// ---
+bool registerTypedef(ref EmitState state, const(char)[] name, creek.types.TypeId typeId) {
+	assert(fp.dynarray.size(state.scopes) > 0, "scope stack non-empty");
+	auto frame = &state.scopes[fp.dynarray.size(state.scopes) - 1];
+	foreach (ref item; fp.dynarray.slice(frame.typedefs)) {
+		if (fp.string.slice(item.name) == name) {
+			item.typeId = typeId;
+			return true;
+		}
+	}
+	const copy = fp.string.clone(name);
+	if (copy.isNull) return failEmit(state, "out of memory registering typedef");
+	if (!fp.dynarray.pushBack(frame.typedefs, TypedefEntry(cast(fp.string.String) copy.get, typeId))) {
+		auto owned = cast(fp.string.String) copy.get;
+		fp.string.free(owned);
+		return failEmit(state, "out of memory storing typedef");
+	}
+	return true;
+}
+
+/// Looks up typedef `name` from innermost scope outward, returning `invalidType` if not a typedef.
+///
+/// Params:
+///   state = Emitter state.
+///   name = Identifier to query.
+///
+/// Returns: Matching `TypeId`, or `creek.types.invalidType`.
+///
+/// Examples:
+/// ---
+/// static import creek.types;
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// assert(lookupTypedef(state, "missing") == creek.types.invalidType);
+/// ---
+creek.types.TypeId lookupTypedef(ref const EmitState state, const(char)[] name) {
+	immutable depth = fp.dynarray.size(state.scopes);
+	for (size_t index = depth; index > 0; --index) {
+		const frame = &fp.dynarray.slice(state.scopes)[index - 1];
+		foreach (ref item; fp.dynarray.slice(frame.typedefs))
+			if (fp.string.slice(item.name) == name) return item.typeId;
+	}
+	return creek.types.invalidType;
+}
+
+/// Binds struct/union/enum tag `name` to `typeId` in the innermost scope.
+///
+/// Params:
+///   state = Emitter state.
+///   name = Tag identifier.
+///   typeId = Canonical record or enum type id.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import creek.types;
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// assert(registerTag(state, "Pair", creek.types.TypeId(16)));
+/// assert(lookupTag(state, "Pair") == creek.types.TypeId(16));
+/// ---
+bool registerTag(ref EmitState state, const(char)[] name, creek.types.TypeId typeId) {
+	assert(fp.dynarray.size(state.scopes) > 0, "scope stack non-empty");
+	auto frame = &state.scopes[fp.dynarray.size(state.scopes) - 1];
+	foreach (ref item; fp.dynarray.slice(frame.tags)) {
+		if (fp.string.slice(item.name) == name) {
+			item.typeId = typeId;
+			return true;
+		}
+	}
+	const copy = fp.string.clone(name);
+	if (copy.isNull) return failEmit(state, "out of memory registering tag");
+	if (!fp.dynarray.pushBack(frame.tags, TagEntry(cast(fp.string.String) copy.get, typeId))) {
+		auto owned = cast(fp.string.String) copy.get;
+		fp.string.free(owned);
+		return failEmit(state, "out of memory storing tag");
+	}
+	return true;
+}
+
+/// Looks up struct/union/enum tag `name` from innermost scope outward.
+///
+/// Params:
+///   state = Emitter state.
+///   name = Tag name.
+///
+/// Returns: Matching `TypeId`, or `creek.types.invalidType`.
+///
+/// Examples:
+/// ---
+/// static import creek.types;
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// assert(lookupTag(state, "None") == creek.types.invalidType);
+/// ---
+creek.types.TypeId lookupTag(ref const EmitState state, const(char)[] name) {
+	immutable depth = fp.dynarray.size(state.scopes);
+	for (size_t index = depth; index > 0; --index) {
+		const frame = &fp.dynarray.slice(state.scopes)[index - 1];
+		foreach (ref item; fp.dynarray.slice(frame.tags))
+			if (fp.string.slice(item.name) == name) return item.typeId;
+	}
+	return creek.types.invalidType;
+}
+
+/// Inserts or updates a symbol in the innermost scope (taking ownership of `entry` on success, freeing on failure).
+///
+/// Params:
+///   state = Emitter state.
+///   entry = Symbol descriptor to register.
+///
+/// Returns: Borrowed pointer to the stored `SymbolEntry`, or null on failure.
+///
+/// Examples:
+/// ---
+/// static import fp.string;
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// SymbolEntry entry;
+/// entry.name = fp.string.clone("x").get;
+/// assert(registerSymbol(state, entry) !is null);
+/// ---
+SymbolEntry* registerSymbol(ref EmitState state, ref SymbolEntry entry) {
+	assert(fp.dynarray.size(state.scopes) > 0, "scope stack non-empty");
+	auto frame = &state.scopes[fp.dynarray.size(state.scopes) - 1];
+	const nameSlice = fp.string.slice(entry.name);
+	foreach (index, ref existing; fp.dynarray.slice(frame.symbols)) {
+		if (fp.string.slice(existing.name) == nameSlice) {
+			// Preserve an already-materialized extern or defined prototype when redeclared identically.
+			if (existing.doirMaterialized && !entry.doirMaterialized && !entry.isDefined) {
+				freeSymbolEntry(entry);
+				return &frame.symbols[index];
+			}
+			freeSymbolEntry(existing);
+			frame.symbols[index] = entry;
+			entry = SymbolEntry.init;
+			return &frame.symbols[index];
+		}
+	}
+	if (!fp.dynarray.pushBack(frame.symbols, entry)) {
+		freeSymbolEntry(entry);
+		cast(void) failEmit(state, "out of memory registering symbol");
+		return null;
+	}
+	entry = SymbolEntry.init;
+	return &frame.symbols[fp.dynarray.size(frame.symbols) - 1];
+}
+
+/// Looks up value or function symbol `name` from innermost scope outward.
+///
+/// Params:
+///   state = Emitter state.
+///   name = Symbol identifier.
+///
+/// Returns: Mutable borrowed pointer to the matching `SymbolEntry`, or null if undeclared.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// assert(lookupSymbol(state, "unknown") is null);
+/// ---
+SymbolEntry* lookupSymbol(ref EmitState state, const(char)[] name) {
+	immutable depth = fp.dynarray.size(state.scopes);
+	for (size_t index = depth; index > 0; --index) {
+		auto frame = &state.scopes[index - 1];
+		foreach (symIndex, ref item; fp.dynarray.slice(frame.symbols))
+			if (fp.string.slice(item.name) == name) return &frame.symbols[symIndex];
+	}
+	return null;
+}
+
+/// Imports every typedef, tag, and symbol from a promoted header's `HeaderExports` into `state`'s file scope (deduping identical `extern` symbols).
+///
+/// Params:
+///   state = Destination emitter state.
+///   exports = Export summary of the promoted header module.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// HeaderExports empty;
+/// assert(importHeaderExports(state, empty));
+/// ---
+bool importHeaderExports(ref EmitState state, ref const HeaderExports exports) {
+	foreach (ref item; fp.dynarray.slice(exports.typedefs))
+		if (!registerTypedef(state, fp.string.slice(item.name), item.typeId)) return false;
+	foreach (ref item; fp.dynarray.slice(exports.tags))
+		if (!registerTag(state, fp.string.slice(item.name), item.typeId)) return false;
+	foreach (ref item; fp.dynarray.slice(exports.symbols)) {
+		if (lookupSymbol(state, fp.string.slice(item.name)) !is null) continue;
+		SymbolEntry copy;
+		if (!cloneSymbolEntry(item, copy)) return failEmit(state, "out of memory importing header symbol");
+		if (registerSymbol(state, copy) is null) return false;
+	}
+	return true;
+}
+
+/// Captures all file-scope typedefs, tags, and symbols from `state` into `exports`.
+///
+/// Params:
+///   state = Header emitter state at end of header lowering.
+///   exports = Destination `HeaderExports` structure.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// HeaderExports exports;
+/// scope(exit) freeHeaderExports(exports);
+/// assert(captureFileExports(state, exports));
+/// ---
+bool captureFileExports(ref const EmitState state, ref HeaderExports exports) {
+	assert(fp.dynarray.size(state.scopes) > 0, "file scope exists");
+	const fileScope = &fp.dynarray.slice(state.scopes)[0];
+	foreach (ref item; fp.dynarray.slice(fileScope.typedefs)) {
+		const copy = fp.string.clone(fp.string.slice(item.name));
+		if (copy.isNull || !fp.dynarray.pushBack(exports.typedefs, TypedefEntry(cast(fp.string.String) copy.get, item.typeId))) {
+			if (!copy.isNull) { auto owned = cast(fp.string.String) copy.get; fp.string.free(owned); }
+			return false;
+		}
+	}
+	foreach (ref item; fp.dynarray.slice(fileScope.tags)) {
+		const copy = fp.string.clone(fp.string.slice(item.name));
+		if (copy.isNull || !fp.dynarray.pushBack(exports.tags, TagEntry(cast(fp.string.String) copy.get, item.typeId))) {
+			if (!copy.isNull) { auto owned = cast(fp.string.String) copy.get; fp.string.free(owned); }
+			return false;
+		}
+	}
+	foreach (ref item; fp.dynarray.slice(fileScope.symbols)) {
+		if (item.isStatic) continue;
+		SymbolEntry copy;
+		if (!cloneSymbolEntry(item, copy) || !fp.dynarray.pushBack(exports.symbols, copy)) {
+			freeSymbolEntry(copy);
+			return false;
+		}
+	}
+	return true;
+}
+
+
+// --- DOIR IR emission helpers ------------------------------------------------
+
+/// Records the first lowering error message and marks `state.failed = true`.
+///
+/// Params:
+///   state = Emitter state.
+///   message = Diagnostic text.
+///
+/// Returns: Always returns `false` for convenient early-return idioms.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(!failEmit(state, "boom"));
+/// assert(state.failed);
+/// ---
+bool failEmit(ref EmitState state, const(char)[] message) {
+	state.failed = true;
+	if (fp.string.size(state.errorMessage) == 0) {
+		const copy = fp.string.clone(message);
+		if (!copy.isNull) state.errorMessage = cast(fp.string.String) copy.get;
+	}
+	return false;
+}
+
+/// Generates a unique interned DOIR identifier starting with `prefix`.
+///
+/// Params:
+///   state = Emitter state.
+///   prefix = Identifier prefix (such as `"_t"` or `"_lbl"`).
+///
+/// Returns: Interned `StringId`, or `doir.core.strings.refused` on refusal.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(freshName(state, "_t") != doir.core.strings.refused);
+/// ---
+doir.core.strings.StringId freshName(ref EmitState state, const(char)[] prefix) {
+	fp.string.String buffer;
+	scope(exit) fp.string.free(buffer);
+	if (!fp.string.concatenate(buffer, prefix) || !fp.string.numbers.appendUnsigned(buffer, state.nextTempId++))
+		return doir.core.strings.refused;
+	return doir.core.strings.intern(*state.strings, fp.string.slice(buffer));
+}
+
+/// Parses embedded `doir/creek.doir` into `state.store` and mounts its `creek` namespace at the front of `state.rootBlock`.
+///
+/// Params:
+///   state = Emitter state.
+///   positions = DOIR lexical position table.
+///
+/// Returns: True on success, or false on parse or allocation failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.positions;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// doir.core.positions.Positions positions;
+/// scope(exit) doir.core.positions.free(positions);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(mountCreekLibrary(state, positions));
+/// ---
+bool mountCreekLibrary(ref EmitState state, ref doir.core.positions.Positions positions) @trusted {
+	const parsed = doir.core.parse.parse(*state.store, *state.strings, positions, creekDoirSource);
+	if (parsed.isNull || parsed.get.errors != 0)
+		return failEmit(state, "failed parsing embedded doir/creek.doir library");
+	immutable parsedRoot = parsed.get.root;
+	auto parsedBlock = ecrs.context.findComponent!(doir.core.components.ast.Block)(*state.store, parsedRoot);
+	if (parsedBlock is null) return failEmit(state, "embedded creek.doir produced empty root");
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) children;
+	scope(exit) fp.dynarray.free(children);
+	foreach (child; fp.dynarray.slice(parsedBlock.related))
+		if (!fp.dynarray.pushBack(children, child)) return failEmit(state, "out of memory mounting creek.doir");
+	foreach (child; fp.dynarray.slice(children)) {
+		if (!ecrs.context.setComponent!(doir.core.components.ast.Parent)(*state.store, child, doir.core.components.ast.Parent([state.rootBlock.block])))
+			return failEmit(state, "out of memory reparenting creek.doir");
+		if (!fp.dynarray.pushBack(ecrs.context.getForWriting!(doir.core.components.ast.Block)(*state.store, state.rootBlock.block).related, child))
+			return failEmit(state, "out of memory appending creek.doir");
+	}
+	cast(void) ecrs.context.removeEntity(*state.store, parsedRoot);
+	return true;
+}
+
+/// Ensures `creek_libc` (`libc.so.6`) is emitted once at `state.rootBlock` in `executable` mode.
+///
+/// Params:
+///   state = Emitter state.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(ensureLibcLibrary(state));
+/// ---
+bool ensureLibcLibrary(ref EmitState state) {
+	if (state.hasLibcHandle || state.mode != EmitMode.executable) return true;
+	immutable litName = doir.core.strings.intern(*state.strings, "_creek_libc_path");
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+	immutable libcText = doir.core.strings.intern(*state.strings, "libc.so.6");
+	if (doir.core.builders.pushConstant(state.rootBlock, litName, cstrType, doir.core.components.ast.bytesConstant(libcText)) == ecrs.registry.invalidEntity)
+		return failEmit(state, "out of memory emitting libc path");
+
+	immutable libName = doir.core.strings.intern(*state.strings, "_creek_libc");
+	immutable libType = doir.core.strings.intern(*state.strings, "std.library");
+	immutable loadCallee = doir.core.strings.intern(*state.strings, "std.load_library");
+	immutable doir.core.strings.StringId[1] arguments = [litName];
+	if (doir.core.builders.pushCall(state.rootBlock, libName, libType, loadCallee, arguments[]) == ecrs.registry.invalidEntity)
+		return failEmit(state, "out of memory emitting std.load_library");
+	state.hasLibcHandle = true;
+	return true;
+}
+
+/// Lazily materializes an `extern` function or `extern` global declaration into DOIR when first referenced.
+///
+/// Params:
+///   state = Emitter state.
+///   symbol = Target symbol entry to materialize.
+///
+/// Returns: True on success, or false on failure or allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import fp.string;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.objectFile));
+/// SymbolEntry entry;
+/// entry.name = fp.string.clone("puts").get;
+/// entry.doirName = fp.string.clone("puts").get;
+/// entry.kind = SymbolKind.functionDecl;
+/// immutable creek.types.TypeId[1] parameterTypes = [creek.types.makePointer(types, creek.types.builtinType(types, creek.types.TypeKind.char_))];
+/// entry.typeId = creek.types.makeFunction(types, creek.types.builtinType(types, creek.types.TypeKind.int_), parameterTypes[], creek.types.VariadicKind.fixed);
+/// assert(materializeExternSymbol(state, entry));
+/// assert(entry.doirMaterialized);
+/// freeSymbolEntry(entry);
+/// ---
+bool materializeExternSymbol(ref EmitState state, ref SymbolEntry symbol) {
+	if (symbol.doirMaterialized) return true;
+	if (symbol.kind != SymbolKind.functionDecl && symbol.kind != SymbolKind.externGlobal)
+		return true;
+	if (state.mode == EmitMode.executable && !ensureLibcLibrary(state)) return false;
+
+	immutable targetType = symbol.kind == SymbolKind.externGlobal
+		? creek.types.makePointer(*state.types, symbol.typeId)
+		: symbol.typeId;
+	immutable doirTypeName = creek.types.ensureDoirType(*state.types, targetType, state.typesBlock, *state.strings);
+	if (doirTypeName == doir.core.strings.refused) return failEmit(state, "out of memory emitting extern type");
+
+	auto targetBlock = symbol.moduleBlock != ecrs.registry.invalidEntity
+		? doir.core.builders.BlockBuilder(state.store, symbol.moduleBlock)
+		: state.rootBlock;
+	const localNameText = symbol.moduleBlock != ecrs.registry.invalidEntity
+		? fp.string.slice(symbol.name)
+		: (fp.string.size(symbol.doirName) > 0 ? fp.string.slice(symbol.doirName) : fp.string.slice(symbol.name));
+	immutable symId = doir.core.strings.intern(*state.strings, localNameText);
+	immutable declEntity = doir.core.builders.pushValueless(targetBlock, symId, doirTypeName);
+	if (declEntity == ecrs.registry.invalidEntity)
+		return failEmit(state, "out of memory emitting extern declaration");
+	if (symbol.moduleBlock != ecrs.registry.invalidEntity) {
+		if (!doir.core.builders.addFlags(*state.store, declEntity, doir.core.components.ast.Flags.Export))
+			return failEmit(state, "out of memory marking header export flag");
+	}
+
+	if (fp.string.size(symbol.linkName) > 0 && fp.string.slice(symbol.linkName) != localNameText) {
+		immutable linkLitName = freshName(state, "_c_sym_");
+		immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+		immutable linkTextId = doir.core.strings.intern(*state.strings, fp.string.slice(symbol.linkName));
+		if (doir.core.builders.pushConstant(targetBlock, linkLitName, cstrType, doir.core.components.ast.bytesConstant(linkTextId)) == ecrs.registry.invalidEntity)
+			return failEmit(state, "out of memory emitting symbol rename literal");
+		immutable renameCallee = doir.core.strings.intern(*state.strings, "std.functions.set_symbol_name");
+		immutable doir.core.strings.StringId[2] renameArgs = [symId, linkLitName];
+		if (doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, doirTypeName, renameCallee, renameArgs[]) == ecrs.registry.invalidEntity)
+			return failEmit(state, "out of memory emitting set_symbol_name");
+	}
+
+	if (state.mode == EmitMode.executable) {
+		immutable libId = doir.core.strings.intern(*state.strings, "_creek_libc");
+		immutable loadHook = symbol.kind == SymbolKind.externGlobal
+			? doir.core.strings.intern(*state.strings, "std.static.load_from_library")
+			: doir.core.strings.intern(*state.strings, "std.functions.load_from_library");
+		immutable doir.core.strings.StringId[2] loadArgs = [libId, symId];
+		if (doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, doirTypeName, loadHook, loadArgs[]) == ecrs.registry.invalidEntity)
+			return failEmit(state, "out of memory emitting load_from_library");
+	}
+	symbol.doirMaterialized = true;
+	return true;
+}
+
+/// Sign selector for integer literal emission.
+enum SignKind : ubyte {
+	positive, /// Non-negative integer literal.
+	negative, /// Negative integer literal (`negativeIntegerConstant`).
+}
+
+/// Emits a comptime integer constant and crosses it into a runtime SSA value inside `state.activeBlock`.
+///
+/// Params:
+///   state = Emitter state.
+///   typeId = Canonical C23 integer type.
+///   magnitude = Unsigned magnitude of the literal.
+///   sign = Whether the literal carries a unary minus sign.
+///
+/// Returns: Interned DOIR SSA binding name, or `doir.core.strings.refused` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(emitRuntimeInteger(state, creek.types.builtinType(types, creek.types.TypeKind.int_), 7, SignKind.positive) != doir.core.strings.refused);
+/// ---
+doir.core.strings.StringId emitRuntimeInteger(ref EmitState state, creek.types.TypeId typeId, ulong magnitude, SignKind sign) {
+	immutable doirType = creek.types.ensureDoirType(*state.types, typeId, state.typesBlock, *state.strings);
+	if (doirType == doir.core.strings.refused) return doir.core.strings.refused;
+	immutable compName = freshName(state, "_ci_");
+	immutable constantValue = sign == SignKind.negative
+		? doir.core.components.ast.negativeIntegerConstant(magnitude)
+		: doir.core.components.ast.integerConstant(magnitude);
+	if (doir.core.builders.pushConstant(state.activeBlock, compName, doirType, constantValue) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	immutable runName = freshName(state, "_ri_");
+	immutable cross = doir.core.strings.intern(*state.strings, "std.comptime_to_runtime");
+	immutable doir.core.strings.StringId[1] arguments = [compName];
+	if (doir.core.builders.pushCall(state.activeBlock, runName, doirType, cross, arguments[]) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	return runName;
+}
+
+/// Emits a comptime floating-point constant and crosses it into a runtime SSA value inside `state.activeBlock`.
+///
+/// Params:
+///   state = Emitter state.
+///   typeId = Canonical C23 floating-point type (`float_` or `double_`).
+///   value = IEEE-754 double value.
+///
+/// Returns: Interned DOIR SSA binding name, or `doir.core.strings.refused` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(emitRuntimeFloat(state, creek.types.builtinType(types, creek.types.TypeKind.double_), 1.5) != doir.core.strings.refused);
+/// ---
+doir.core.strings.StringId emitRuntimeFloat(ref EmitState state, creek.types.TypeId typeId, double value) {
+	immutable doirType = creek.types.ensureDoirType(*state.types, typeId, state.typesBlock, *state.strings);
+	if (doirType == doir.core.strings.refused) return doir.core.strings.refused;
+	immutable compName = freshName(state, "_cf_");
+	if (doir.core.builders.pushConstant(state.activeBlock, compName, doirType, doir.core.components.ast.floatConstant(value)) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	immutable runName = freshName(state, "_rf_");
+	immutable cross = doir.core.strings.intern(*state.strings, "std.comptime_to_runtime");
+	immutable doir.core.strings.StringId[1] arguments = [compName];
+	if (doir.core.builders.pushCall(state.activeBlock, runName, doirType, cross, arguments[]) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	return runName;
+}
+
+/// Emits a read-only C string literal at `state.rootBlock` and crosses its pointer into `state.activeBlock`.
+///
+/// Params:
+///   state = Emitter state.
+///   decodedText = Decoded UTF-8 bytes of the string literal (without quotes or NUL).
+///
+/// Returns: Interned runtime `std.byte_pointer` binding name, or `doir.core.strings.refused` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(emitRuntimeString(state, "hello\n") != doir.core.strings.refused);
+/// ---
+doir.core.strings.StringId emitRuntimeString(ref EmitState state, const(char)[] decodedText) {
+	immutable litName = freshName(state, "_c_slit_");
+	immutable slotName = freshName(state, "_c_sptr_");
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+	immutable bytePtrType = doir.core.strings.intern(*state.strings, "std.byte_pointer");
+	immutable textId = doir.core.strings.intern(*state.strings, decodedText);
+	if (doir.core.builders.pushConstant(state.rootBlock, litName, cstrType, doir.core.components.ast.bytesConstant(textId)) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	immutable allocRo = doir.core.strings.intern(*state.strings, "std.static.allocate_read_only");
+	immutable doir.core.strings.StringId[1] roArgs = [litName];
+	if (doir.core.builders.pushCall(state.rootBlock, slotName, bytePtrType, allocRo, roArgs[]) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	if (!state.inFunction) return slotName;
+	immutable runName = freshName(state, "_rs_");
+	immutable cross = doir.core.strings.intern(*state.strings, "std.comptime_to_runtime");
+	immutable doir.core.strings.StringId[1] crossArgs = [slotName];
+	if (doir.core.builders.pushCall(state.activeBlock, runName, bytePtrType, cross, crossArgs[]) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	return runName;
+}
+
+// bounded: 2 steps, at most one pointer-to-u64 hop before scalar conversion
+/// Converts a runtime SSA value `sourceName` from `fromType` to `toType` following ISO C23 scalar/pointer conversion rules.
+///
+/// Params:
+///   state = Emitter state.
+///   sourceName = Interned DOIR SSA binding holding the input value.
+///   fromType = Source canonical C23 type.
+///   toType = Destination canonical C23 type.
+///
+/// Returns: Interned DOIR SSA binding of type `toType`, or `doir.core.strings.refused` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// immutable intId = creek.types.builtinType(types, creek.types.TypeKind.int_);
+/// immutable emitted = emitRuntimeInteger(state, intId, 3, SignKind.positive);
+/// assert(emitConvert(state, emitted, intId, intId) == emitted);
+/// ---
+doir.core.strings.StringId emitConvert(ref EmitState state, doir.core.strings.StringId sourceName, creek.types.TypeId fromType, creek.types.TypeId toType) {
+	if (fromType == toType) return sourceName;
+	immutable fromKind = creek.types.typeOf(*state.types, fromType).kind;
+	immutable toKind = creek.types.typeOf(*state.types, toType).kind;
+	if (toKind == creek.types.TypeKind.void_) return sourceName;
+
+	immutable destDoirType = creek.types.ensureDoirType(*state.types, toType, state.typesBlock, *state.strings);
+	if (destDoirType == doir.core.strings.refused) return doir.core.strings.refused;
+
+	if (toKind == creek.types.TypeKind.bool_) {
+		immutable flag = emitToU1(state, sourceName, fromType);
+		if (flag == doir.core.strings.refused) return doir.core.strings.refused;
+		return emitUnaryCall(state, destDoirType, "std.numbers.widen", flag);
+	}
+	if (fromKind == creek.types.TypeKind.pointer && toKind == creek.types.TypeKind.pointer)
+		return emitUnaryCall(state, destDoirType, "std.reinterpret_bits", sourceName);
+	if (fromKind == creek.types.TypeKind.array && toKind == creek.types.TypeKind.pointer)
+		return emitUnaryCall(state, destDoirType, "std.reinterpret_bits", sourceName);
+	if (creek.types.isFloatKind(fromKind) || creek.types.isFloatKind(toKind))
+		return emitUnaryCall(state, destDoirType, "std.numbers.float_convert", sourceName);
+	if (fromKind == creek.types.TypeKind.pointer && creek.types.isIntegerKind(toKind)) {
+		immutable u64Id = creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
+		immutable asU64 = emitUnaryCall(state, doir.core.strings.intern(*state.strings, "creek.types.c_ulong"), "std.reinterpret_bits", sourceName);
+		return emitConvert(state, asU64, u64Id, toType);
+	}
+	if (creek.types.isIntegerKind(fromKind) && toKind == creek.types.TypeKind.pointer) {
+		immutable u64Id = creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
+		immutable asU64 = emitConvert(state, sourceName, fromType, u64Id);
+		return emitUnaryCall(state, destDoirType, "std.reinterpret_bits", asU64);
+	}
+	immutable fromBits = creek.types.scalarBits(fromKind);
+	immutable toBits = creek.types.scalarBits(toKind);
+	if (fromBits == toBits) return emitUnaryCall(state, destDoirType, "std.reinterpret_bits", sourceName);
+	if (fromBits < toBits) return emitUnaryCall(state, destDoirType, "std.numbers.widen", sourceName);
+	return emitUnaryCall(state, destDoirType, "std.numbers.truncate", sourceName);
+}
+
+/// Converts a C scalar `sourceName` of type `typeId` into a DOIR `std.numbers.u1` truthiness flag (`val != 0`).
+///
+/// Params:
+///   state = Emitter state.
+///   sourceName = Interned runtime SSA value.
+///   typeId = Scalar C23 type of `sourceName`.
+///
+/// Returns: Interned `std.numbers.u1` binding name, or `doir.core.strings.refused` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// immutable intId = creek.types.builtinType(types, creek.types.TypeKind.int_);
+/// immutable emitted = emitRuntimeInteger(state, intId, 1, SignKind.positive);
+/// assert(emitToU1(state, emitted, intId) != doir.core.strings.refused);
+/// ---
+doir.core.strings.StringId emitToU1(ref EmitState state, doir.core.strings.StringId sourceName, creek.types.TypeId typeId) {
+	immutable u1Type = doir.core.strings.intern(*state.strings, "std.numbers.u1");
+	immutable kind = creek.types.typeOf(*state.types, typeId).kind;
+	if (kind == creek.types.TypeKind.pointer)
+		return emitUnaryCall(state, u1Type, "creek.ops.ptr_to_u1", sourceName);
+	if (creek.types.isFloatKind(kind))
+		return emitUnaryCall(state, u1Type, "creek.ops.float_to_u1", sourceName);
+	return emitUnaryCall(state, u1Type, "creek.ops.int_to_u1", sourceName);
+}
+
+/// Ensures a `std.meta.entity_of(RecordType.fieldName)` declaration exists at root scope for `(recordId, fieldIndex)`.
+///
+/// Params:
+///   state = Emitter state.
+///   recordId = Complete record type id.
+///   fieldIndex = 0-based field index inside `recordId`.
+///
+/// Returns: Interned `std.meta.entity` name, or `doir.core.strings.refused` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// immutable rec = creek.types.createRecord(types, creek.types.RecordKind.struct_, "S");
+/// assert(creek.types.addRecordField(types, rec, "a", creek.types.builtinType(types, creek.types.TypeKind.int_)));
+/// creek.types.markRecordComplete(types, rec);
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(ensureFieldEntity(state, rec, 0) != doir.core.strings.refused);
+/// ---
+doir.core.strings.StringId ensureFieldEntity(ref EmitState state, creek.types.TypeId recordId, size_t fieldIndex) {
+	foreach (ref cached; fp.dynarray.slice(state.fieldEntities))
+		if (cached.recordId == recordId && cached.fieldIndex == fieldIndex) return cached.doirName;
+
+	immutable recDoirName = creek.types.ensureDoirType(*state.types, recordId, state.typesBlock, *state.strings);
+	if (recDoirName == doir.core.strings.refused) return doir.core.strings.refused;
+	const fieldName = fp.string.slice(creek.types.typeOf(*state.types, recordId).fields[fieldIndex].name);
+	const qualified = fp.string.joined(doir.core.strings.text(*state.strings, recDoirName), ".", fieldName);
+	if (qualified.isNull) return doir.core.strings.refused;
+	auto ownedQualified = cast(fp.string.String) qualified.get;
+	scope(exit) fp.string.free(ownedQualified);
+
+	immutable handleName = freshName(state, "_c_fld_");
+	immutable entityType = doir.core.strings.intern(*state.strings, "std.meta.entity");
+	immutable entityOfCallee = doir.core.strings.intern(*state.strings, "std.meta.entity_of");
+	immutable qualifiedId = doir.core.strings.intern(*state.strings, fp.string.slice(ownedQualified));
+	immutable doir.core.strings.StringId[1] arguments = [qualifiedId];
+	if (doir.core.builders.pushCall(state.typesBlock, handleName, entityType, entityOfCallee, arguments[]) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	if (!fp.dynarray.pushBack(state.fieldEntities, FieldEntityCache(recordId, fieldIndex, handleName)))
+		return doir.core.strings.refused;
+	return handleName;
+}
+
+/// Emits a one-argument DOIR call into `state.activeBlock` returning a fresh SSA name.
+///
+/// Params:
+///   state = Emitter state.
+///   resultType = Interned DOIR result type name.
+///   callee = DOIR callee path string.
+///   argument = Single argument SSA name.
+///
+/// Returns: Fresh interned SSA result name, or `doir.core.strings.refused` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// immutable intType = doir.core.strings.intern(strings, "creek.types.c_int");
+/// immutable emitted = emitRuntimeInteger(state, creek.types.builtinType(types, creek.types.TypeKind.int_), 5, SignKind.positive);
+/// assert(emitUnaryCall(state, intType, "std.integer.negate", emitted) != doir.core.strings.refused);
+/// ---
+doir.core.strings.StringId emitUnaryCall(ref EmitState state, doir.core.strings.StringId resultType, const(char)[] callee, doir.core.strings.StringId argument) {
+	immutable name = freshName(state, "_t_");
+	immutable calleeId = doir.core.strings.intern(*state.strings, callee);
+	immutable doir.core.strings.StringId[1] arguments = [argument];
+	if (doir.core.builders.pushCall(state.activeBlock, name, resultType, calleeId, arguments[]) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	return name;
+}
+
+/// Emits a two-argument DOIR call into `state.activeBlock` returning a fresh SSA name.
+///
+/// Params:
+///   state = Emitter state.
+///   resultType = Interned DOIR result type name.
+///   callee = DOIR callee path string.
+///   first = First argument SSA name.
+///   second = Second argument SSA name.
+///
+/// Returns: Fresh interned SSA result name, or `doir.core.strings.refused` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// immutable intId = creek.types.builtinType(types, creek.types.TypeKind.int_);
+/// immutable intType = doir.core.strings.intern(strings, "creek.types.c_int");
+/// immutable left = emitRuntimeInteger(state, intId, 1, SignKind.positive);
+/// immutable right = emitRuntimeInteger(state, intId, 2, SignKind.positive);
+/// assert(emitBinaryCall(state, intType, "std.integer.add", left, right) != doir.core.strings.refused);
+/// ---
+doir.core.strings.StringId emitBinaryCall(ref EmitState state, doir.core.strings.StringId resultType, const(char)[] callee, doir.core.strings.StringId first, doir.core.strings.StringId second) {
+	immutable name = freshName(state, "_t_");
+	immutable calleeId = doir.core.strings.intern(*state.strings, callee);
+	immutable doir.core.strings.StringId[2] arguments = [first, second];
+	if (doir.core.builders.pushCall(state.activeBlock, name, resultType, calleeId, arguments[]) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	return name;
+}
+
+/// Assigns valid preorder `LexicalPosition` keys and `SourceSpan`s to every entity under `rootBlock` (`C-Order`, `M-Lexical`).
+///
+/// Params:
+///   store = Shared ECRS context.
+///   positions = DOIR order-key table.
+///   rootBlock = Root block entity to walk.
+///   sourceLength = Length of the source text associated with `rootBlock`.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.positions;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.positions.Positions positions;
+/// scope(exit) doir.core.positions.free(positions);
+/// auto root = doir.core.builders.createRoot(store);
+/// assert(assignTreePositions(store, positions, root.block, 0));
+/// ---
+bool assignTreePositions(ref ecrs.context.Context store, ref doir.core.positions.Positions positions, ecrs.registry.EntityId rootBlock, size_t sourceLength) @trusted {
+	if (!ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(store, rootBlock, doir.core.components.source.LexicalPosition(doir.core.positions.root)))
+		return false;
+	if (!ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(store, rootBlock, doir.core.components.source.SourceSpan(0, cast(uint) sourceLength)))
+		return false;
+	return assignChildrenPositions(store, positions, rootBlock, doir.core.positions.root, 0);
+}
+
+/// Releases owned strings inside one `SymbolEntry`.
+///
+/// Params:
+///   entry = Symbol entry to release.
+///
+/// Examples:
+/// ---
+/// SymbolEntry entry;
+/// freeSymbolEntry(entry);
+/// assert(!entry.doirMaterialized);
+/// ---
+void freeSymbolEntry(ref SymbolEntry entry) {
+	fp.string.free(entry.name);
+	fp.string.free(entry.linkName);
+	fp.string.free(entry.doirName);
+	entry = SymbolEntry.init;
+}
+
+/// Checks structural invariants of `state`.
+///
+/// Params:
+///   state = Emitter state to inspect.
+///
+/// Returns: True when `state` is either empty or holds a valid store and at least one scope frame.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// assert(validateInvariants(state));
+/// ---
+bool validateInvariants(ref const EmitState state) {
+	if (state.store is null) return fp.dynarray.size(state.scopes) == 0;
+	return state.strings !is null && state.grammar !is null && state.types !is null && fp.dynarray.size(state.scopes) > 0;
+}
+
+
+// --- helpers -----------------------------------------------------------------
+
+private void freeScopeFrame(ref ScopeFrame frame) {
+	foreach (ref item; fp.dynarray.slice(frame.symbols))
+		freeSymbolEntry(item);
+	fp.dynarray.free(frame.symbols);
+	foreach (ref item; fp.dynarray.slice(frame.typedefs))
+		fp.string.free(item.name);
+	fp.dynarray.free(frame.typedefs);
+	foreach (ref item; fp.dynarray.slice(frame.tags))
+		fp.string.free(item.name);
+	fp.dynarray.free(frame.tags);
+}
+
+private bool cloneSymbolEntry(ref const SymbolEntry source, ref SymbolEntry destination) {
+	destination = SymbolEntry.init;
+	destination.typeId = source.typeId;
+	destination.constantValue = source.constantValue;
+	destination.kind = source.kind;
+	destination.moduleBlock = source.moduleBlock;
+	destination.isUnsignedConstant = source.isUnsignedConstant;
+	destination.isStatic = source.isStatic;
+	destination.isDefined = source.isDefined;
+	destination.doirMaterialized = source.doirMaterialized;
+	const nameCopy = fp.string.clone(fp.string.slice(source.name));
+	const linkCopy = fp.string.clone(fp.string.slice(source.linkName));
+	const doirCopy = fp.string.clone(fp.string.slice(source.doirName));
+	if (nameCopy.isNull || linkCopy.isNull || doirCopy.isNull) {
+		if (!nameCopy.isNull) { auto owned = cast(fp.string.String) nameCopy.get; fp.string.free(owned); }
+		if (!linkCopy.isNull) { auto owned = cast(fp.string.String) linkCopy.get; fp.string.free(owned); }
+		if (!doirCopy.isNull) { auto owned = cast(fp.string.String) doirCopy.get; fp.string.free(owned); }
+		return false;
+	}
+	destination.name = cast(fp.string.String) nameCopy.get;
+	destination.linkName = cast(fp.string.String) linkCopy.get;
+	destination.doirName = cast(fp.string.String) doirCopy.get;
+	return true;
+}
+
+// bounded: `doir.core.limits.maxNesting`, DOIR AST block tree depth
+private bool assignChildrenPositions(ref ecrs.context.Context store, ref doir.core.positions.Positions positions, ecrs.registry.EntityId blockEntity, doir.core.positions.Position parentPos, size_t depth) @trusted {
+	if (depth > doir.core.limits.maxNesting) return false;
+	auto block = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, blockEntity);
+	if (block is null) return true;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) children;
+	scope(exit) fp.dynarray.free(children);
+	foreach (child; fp.dynarray.slice(block.related))
+		if (!fp.dynarray.pushBack(children, child)) return false;
+
+	doir.core.positions.Position lastPos = doir.core.positions.end;
+	foreach (child; fp.dynarray.slice(children)) {
+		immutable pos = doir.core.positions.between(positions, parentPos, lastPos, doir.core.positions.end);
+		if (pos == doir.core.positions.refused) return false;
+		lastPos = pos;
+		if (!ecrs.context.setComponent!(doir.core.components.source.LexicalPosition)(store, child, doir.core.components.source.LexicalPosition(pos)))
+			return false;
+		if (!ecrs.context.setComponent!(doir.core.components.source.SourceSpan)(store, child, doir.core.components.source.SourceSpan(0, 0)))
+			return false;
+		if (!assignChildrenPositions(store, positions, child, pos, depth + 1)) return false;
+	}
+	return true;
+}
+
+
+// --- tests -------------------------------------------------------------------
+
+@system unittest {
+	// Mounting embedded `doir/creek.doir` and assigning preorder lexical positions succeeds inside the shared store.
+	static import creek.driver;
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	doir.core.positions.Positions positions;
+	scope(exit) doir.core.positions.free(positions);
+	creek.syntax.grammar.CreekGrammar grammar;
+	scope(exit) creek.syntax.grammar.free(grammar);
+	assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23), "grammar loads");
+	creek.types.TypeTable types;
+	scope(exit) creek.types.free(types);
+	assert(creek.types.initialize(types), "types initialize");
+	auto root = doir.core.builders.createRoot(store);
+	EmitState state;
+	scope(exit) free(state);
+	assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable), "emit state initializes");
+	assert(mountCreekLibrary(state, positions), "creek.doir mounts into root block");
+	assert(assignTreePositions(store, positions, root.block, 0), "tree positions assign cleanly");
+}

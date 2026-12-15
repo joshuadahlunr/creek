@@ -1,43 +1,229 @@
 /// The `creek` executable: a C23 superset compiler frontend built in-process on DOIR.
 ///
-///     creek [--std=c23|--std=creek] [--emit-doir] [-I dir]... [-D name[=val]]... file...
-///                                   compile C23 (`.c`) or Creek (`.ck`) sources through DOIR
-///     creek --help                  print usage summary
+///     creek [options] file.c
+///       -o <path>               write output to <path> (default: a.out, <stem>.o for -c, or stdout for -E/--emit-doir)
+///       -c                      emit a relocatable ELF .o object file
+///       -E                      run Phases 1-4 preprocessing only
+///       --syntax                preprocess and check C23/Creek syntax via libparse
+///       --emit-doir             emit formatted DOIR IR produced in the shared ECRS store
+///       -I <dir> | -I<dir>      add an include search directory
+///       -D <macro> | -D<macro>  predefine a macro (NAME or NAME=VALUE)
+///       -U <name> | -U<name>    undefine a predefined macro
+///       -l <lib> | -l<lib>      link an extra dynamic library
+///       --std=c23 | --std=creek override the language dialect
+///       --doir-prelude <dir>    path to DOIR's builtin.doir / std/ directory
+///       --no-header-modules     disable opportunistic header-to-DOIR-module promotion
+///       --help | -h             print this usage summary
 module main;
 
 static import creek.driver;
+static import fp.dynarray;
 static import fp.io;
 static import fp.string;
 
 @nogc nothrow:
 
 private enum usageText =
-	"Usage: creek [--std=c23|--std=creek] [--emit-doir] [-I dir]... [-D name[=val]]... file...\n"
-	~ "Creek compiler frontend (scaffolding; compilation pipeline not yet implemented).\n";
+	"Usage: creek [options] <file>\n"
+	~ "Options:\n"
+	~ "  -o <path>               Output file path (default: a.out, <stem>.o for -c, stdout for -E/--emit-doir)\n"
+	~ "  -c                      Emit relocatable ELF object file (.o)\n"
+	~ "  -E                      Preprocess only\n"
+	~ "  --syntax                Check syntax only\n"
+	~ "  --emit-doir             Emit generated DOIR IR\n"
+	~ "  -I <dir>                Add include search directory\n"
+	~ "  -D <name[=val]>         Predefine macro\n"
+	~ "  -U <name>               Undefine macro\n"
+	~ "  -l <lib>                Link additional dynamic library\n"
+	~ "  --std=c23|--std=creek   Select language dialect (default inferred from extension)\n"
+	~ "  --doir-prelude <dir>    Directory containing DOIR's builtin.doir and std/\n"
+	~ "  --module-root <dir>     Optional DOIR .bin.doir cache directory\n"
+	~ "  --no-header-modules     Disable opportunistic header-to-DOIR-module promotion\n"
+	~ "  -h, --help              Show this help text\n";
 
-/// Runs the `creek` CLI entrypoint and prints usage or dialect status.
+private struct CliArguments {
+	const(char)[] inputPath;
+	const(char)[] outputPath;
+	const(char)[] doirPreludeDir;
+	const(char)[] doirModuleRoot;
+	fp.dynarray.DynamicArray!(const(char)[]) includeDirs;
+	fp.dynarray.DynamicArray!(const(char)[]) defines;
+	fp.dynarray.DynamicArray!(const(char)[]) undefines;
+	fp.dynarray.DynamicArray!(const(char)[]) libraries;
+	creek.driver.ActionKind action = creek.driver.ActionKind.compileExecutable;
+	creek.driver.Dialect dialect = creek.driver.Dialect.strictC23;
+	creek.driver.HeaderModulePolicy headerModules = creek.driver.HeaderModulePolicy.enabled;
+	bool explicitDialect = false;
+	bool showHelp = false;
+}
+
+/// Runs the `creek` CLI compiler driver.
 ///
 /// Params:
 ///     argc = Number of command-line arguments.
 ///     argv = Null-terminated command-line argument strings.
 ///
 /// Returns:
-///     Zero on `--help`, or non-zero while the compilation pipeline is unimplemented.
+///     Zero on success or `--help`, or one on argument or compilation failure.
 extern(C) int main(int argc, const(char)** argv) {
 	if (argc <= 1) {
 		cast(void) fp.io.print(fp.io.Console.error, usageText);
 		return 1;
 	}
-	foreach (i; 1 .. argc) {
-		const argument = fp.string.slice(argv[i]);
-		if (argument == "--help" || argument == "-h") {
-			cast(void) fp.io.print(usageText);
-			return 0;
-		}
+	CliArguments parsed;
+	scope(exit) freeCliArguments(parsed);
+	if (!parseCliArguments(argc, argv, parsed))
+		return 1;
+	if (parsed.showHelp) {
+		cast(void) fp.io.print(usageText);
+		return 0;
 	}
-	const firstPath = fp.string.slice(argv[1]);
-	const dialect = creek.driver.dialectForPath(firstPath);
-	const label = dialect == creek.driver.Dialect.creek ? "creek" : "c23";
-	cast(void) fp.io.print(fp.io.Console.error, "creek: frontend pipeline not yet implemented (", label, " mode for ", firstPath, ")\n");
-	return 1;
+	if (parsed.inputPath.length == 0) {
+		cast(void) fp.io.print(fp.io.Console.error, "creek: missing input file\n");
+		return 1;
+	}
+	return runCompilation(fp.string.slice(argv[0]), parsed);
+}
+
+private void freeCliArguments(ref CliArguments parsed) {
+	fp.dynarray.free(parsed.includeDirs);
+	fp.dynarray.free(parsed.defines);
+	fp.dynarray.free(parsed.undefines);
+	fp.dynarray.free(parsed.libraries);
+}
+
+private bool parseCliArguments(int argc, const(char)** argv, ref CliArguments parsed) {
+	for (int index = 1; index < argc; ++index) {
+		const token = fp.string.slice(argv[index]);
+		if (token == "-h" || token == "--help") {
+			parsed.showHelp = true;
+			return true;
+		}
+		if (handleSimpleFlag(token, parsed)) continue;
+		if (handleValueFlag(token, argc, argv, index, parsed)) continue;
+		if (token.length > 0 && token[0] == '-') {
+			cast(void) fp.io.print(fp.io.Console.error, "creek: unknown option `", token, "`\n");
+			return false;
+		}
+		if (parsed.inputPath.length > 0) {
+			cast(void) fp.io.print(fp.io.Console.error, "creek: multiple input files are not yet supported (`", token, "`)\n");
+			return false;
+		}
+		parsed.inputPath = token;
+	}
+	return true;
+}
+
+private bool handleSimpleFlag(const(char)[] token, ref CliArguments parsed) {
+	if (token == "-c") {
+		parsed.action = creek.driver.ActionKind.compileObject;
+		return true;
+	}
+	if (token == "-E") {
+		parsed.action = creek.driver.ActionKind.preprocessOnly;
+		return true;
+	}
+	if (token == "--syntax") {
+		parsed.action = creek.driver.ActionKind.checkSyntax;
+		return true;
+	}
+	if (token == "--emit-doir") {
+		parsed.action = creek.driver.ActionKind.emitDoir;
+		return true;
+	}
+	if (token == "--no-header-modules") {
+		parsed.headerModules = creek.driver.HeaderModulePolicy.disabled;
+		return true;
+	}
+	if (token == "--std=c23" || token == "-std=c23" || token == "-std=c11") {
+		parsed.dialect = creek.driver.Dialect.strictC23;
+		parsed.explicitDialect = true;
+		return true;
+	}
+	if (token == "--std=creek" || token == "-std=creek") {
+		parsed.dialect = creek.driver.Dialect.creek;
+		parsed.explicitDialect = true;
+		return true;
+	}
+	return false;
+}
+
+private bool handleValueFlag(const(char)[] token, int argc, const(char)** argv, ref int index, ref CliArguments parsed) {
+	if (token == "-o" && index + 1 < argc) {
+		parsed.outputPath = fp.string.slice(argv[++index]);
+		return true;
+	}
+	if (token == "--doir-prelude" && index + 1 < argc) {
+		parsed.doirPreludeDir = fp.string.slice(argv[++index]);
+		return true;
+	}
+	if (fp.string.startsWith(token, "--doir-prelude=")) {
+		parsed.doirPreludeDir = token["--doir-prelude=".length .. $];
+		return true;
+	}
+	if (token == "--module-root" && index + 1 < argc) {
+		parsed.doirModuleRoot = fp.string.slice(argv[++index]);
+		return true;
+	}
+	if (fp.string.startsWith(token, "--module-root=")) {
+		parsed.doirModuleRoot = token["--module-root=".length .. $];
+		return true;
+	}
+	return handleListFlag(token, "-I", argc, argv, index, parsed.includeDirs)
+		|| handleListFlag(token, "-D", argc, argv, index, parsed.defines)
+		|| handleListFlag(token, "-U", argc, argv, index, parsed.undefines)
+		|| handleListFlag(token, "-l", argc, argv, index, parsed.libraries);
+}
+
+private bool handleListFlag(const(char)[] token, const(char)[] prefix, int argc, const(char)** argv, ref int index, ref fp.dynarray.DynamicArray!(const(char)[]) list) {
+	if (token == prefix && index + 1 < argc) {
+		cast(void) fp.dynarray.pushBack(list, fp.string.slice(argv[++index]));
+		return true;
+	}
+	if (token.length > prefix.length && fp.string.startsWith(token, prefix)) {
+		cast(void) fp.dynarray.pushBack(list, token[prefix.length .. $]);
+		return true;
+	}
+	return false;
+}
+
+private int runCompilation(const(char)[] executablePath, ref const CliArguments parsed) {
+	fp.string.String preludeOwned;
+	scope(exit) fp.string.free(preludeOwned);
+	if (parsed.action == creek.driver.ActionKind.compileExecutable || parsed.action == creek.driver.ActionKind.compileObject)
+		preludeOwned = creek.driver.discoverDoirPrelude(executablePath, parsed.doirPreludeDir);
+
+	creek.driver.CompileOptions options;
+	options.sourcePath = parsed.inputPath;
+	options.outputPath = parsed.outputPath;
+	options.doirPreludeDir = fp.string.size(preludeOwned) > 0 ? fp.string.slice(preludeOwned) : parsed.doirPreludeDir;
+	options.doirModuleRoot = parsed.doirModuleRoot;
+	options.includeDirs = fp.dynarray.slice(parsed.includeDirs);
+	options.defines = fp.dynarray.slice(parsed.defines);
+	options.undefines = fp.dynarray.slice(parsed.undefines);
+	options.libraries = fp.dynarray.slice(parsed.libraries);
+	options.dialect = parsed.explicitDialect ? parsed.dialect : creek.driver.dialectForPath(parsed.inputPath);
+	options.action = parsed.action;
+	options.headerModules = parsed.headerModules;
+
+	auto outcome = creek.driver.compileFile(parsed.inputPath, options);
+	scope(exit) creek.driver.free(outcome);
+	if (!outcome.ok) {
+		cast(void) fp.io.print(fp.io.Console.error, "creek: ", fp.string.slice(outcome.errorText), "\n");
+		return 1;
+	}
+	if (parsed.action == creek.driver.ActionKind.preprocessOnly || parsed.action == creek.driver.ActionKind.emitDoir)
+		return writeTextOutput(parsed.outputPath, fp.string.slice(outcome.outputText));
+	return 0;
+}
+
+private int writeTextOutput(const(char)[] outputPath, const(char)[] text) {
+	if (outputPath.length > 0) {
+		if (!fp.io.writeFile(outputPath, text)) {
+			cast(void) fp.io.print(fp.io.Console.error, "creek: cannot write `", outputPath, "`\n");
+			return 1;
+		}
+		return 0;
+	}
+	return fp.io.writeAll(fp.io.Console.output, text) ? 0 : 1;
 }

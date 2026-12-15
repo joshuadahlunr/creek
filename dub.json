@@ -9,6 +9,11 @@
 	"importPaths": [
 		"source"
 	],
+	"stringImportPaths": [
+		".",
+		"doir",
+		"include"
+	],
 	"dependencies": {
 		"bc-fetch": {
 			"repository": "git+https://github.com/doir-lang/bc-fetch",
@@ -30,6 +35,10 @@
 			"repository": "git+https://github.com/doir-lang/libECRS.git",
 			"version": "2deda3938833cece514919d7218191ecfaa7dcc2"
 		},
+		"libparse": {
+			"repository": "git+https://github.com/doir-lang/libparse.git",
+			"version": "e2a8deaf2098f020c17bdd1ae9c0cf32535d3eb6"
+		},
 		"doir": {
 			"repository": "git+https://github.com/doir-lang/DOIR.git",
 			"version": "bfd03cc33ec35844536426319c06f85a3a08153e"
@@ -37,7 +46,8 @@
 	},
 	"subConfigurations": {
 		"bc-threads": "library",
-		"doir": "capi-static"
+		"libparse": "library",
+		"doir": "library"
 	},
 	"dflags-ldc": [
 		"-betterC",

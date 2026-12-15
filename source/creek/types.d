@@ -1,0 +1,1064 @@
+/// Canonical ISO C23 type table and LP64 conversion/promotion rules (`creek.spec.md` §4).
+/// Maps C23 scalar, pointer, array, struct/union, and function types onto `creek.types.*` and `std.types.*` declarations emitted directly into the shared ECRS store via `doir.core.builders`.
+module creek.types;
+
+static import doir.core.builders;
+static import doir.core.components.ast;
+static import doir.core.strings;
+static import ecrs.registry;
+static import fp.dynarray;
+static import fp.pointer;
+static import fp.string;
+static import fp.string.numbers;
+
+@nogc nothrow:
+
+
+// --- public types and constants ----------------------------------------------
+
+/// Handle identifying a canonical C23 type inside a `TypeTable`.
+alias TypeId = uint;
+
+/// Sentinel `TypeId` representing no type or an unresolved type error.
+enum TypeId invalidType = TypeId.max;
+
+/// Fundamental C23 type categories supported by the Milestone 1 walking skeleton.
+enum TypeKind : ubyte {
+	void_, /// `void`
+	bool_, /// `bool` / `_Bool`
+	char_, /// plain `char` (signed 8-bit on x86-64 SysV)
+	schar, /// `signed char`
+	uchar, /// `unsigned char`
+	short_, /// `short`
+	ushort_, /// `unsigned short`
+	int_, /// `int`
+	uint_, /// `unsigned int`
+	long_, /// `long` (64-bit on LP64)
+	ulong_, /// `unsigned long` (64-bit on LP64)
+	llong, /// `long long` (64-bit)
+	ullong, /// `unsigned long long` (64-bit)
+	float_, /// `float` (IEEE-754 f32)
+	double_, /// `double` (IEEE-754 f64)
+	vaList, /// `__builtin_va_list` (`creek.types.c_va_list`)
+	pointer, /// `T *`
+	array, /// `T[N]` (or incomplete `T[]` when `arraySize == 0`)
+	record, /// `struct` or `union`
+	function_, /// `(params...) -> returnType`
+}
+
+/// Whether a `record` type represents a C `struct` or `union`.
+enum RecordKind : ubyte {
+	struct_, /// C `struct` aggregate.
+	union_, /// C `union` aggregate.
+}
+
+/// Whether a C `function_` type accepts trailing C-ABI variadic arguments (`...`).
+enum VariadicKind : ubyte {
+	fixed, /// Fixed parameter list.
+	variadic, /// Trailing `...` variadic parameters.
+}
+
+/// One named member field of a C `struct` or `union`.
+struct FieldEntry {
+	fp.string.String name; /// Field identifier (empty for anonymous padding/fields); owned.
+	TypeId fieldType = invalidType; /// Canonical type of this field.
+	bool erasedPointer = false; /// True when emitted as `std.byte_pointer` in DOIR to break recursive record cycles.
+}
+
+/// Descriptor for one canonical C23 type stored inside `TypeTable`.
+struct CType {
+	TypeKind kind = TypeKind.void_; /// Category of this type.
+	RecordKind recordKind = RecordKind.struct_; /// Struct vs union for `TypeKind.record`.
+	VariadicKind variadic = VariadicKind.fixed; /// Fixed vs variadic for `TypeKind.function_`.
+	bool recordComplete = false; /// True once a struct/union definition body has been populated.
+	bool recordEmitting = false; /// True while `emitRecordDoirType` is actively lowering this record's fields.
+	bool doirEmitted = false; /// True once any required DOIR type declaration has been emitted.
+	TypeId inner = invalidType; /// Pointee, element, or function return type.
+	size_t arraySize = 0; /// Element count for `TypeKind.array` (`0` for incomplete).
+	fp.string.String tagName; /// Optional struct/union tag name; owned.
+	fp.string.String doirName; /// DOIR type identifier (e.g. `"creek.types.c_int"` or `"_ct_ptr_5"`); owned.
+	fp.dynarray.DynamicArray!FieldEntry fields; /// Member fields for `TypeKind.record`; owned.
+	fp.dynarray.DynamicArray!TypeId parameters; /// Parameter types for `TypeKind.function_`; owned.
+}
+
+/// Arena storing all canonical C23 types for a compilation session.
+/// Release with `scope(exit) free(table)`.
+struct TypeTable {
+	fp.dynarray.DynamicArray!CType entries; /// Indexed by `TypeId`; slots 0..15 are builtin scalars.
+	uint nextSyntheticId = 1; /// Monotonic counter for generated DOIR type names.
+	bool initialized = false; /// True once builtin scalar slots are populated.
+}
+
+
+// --- lifecycle ---------------------------------------------------------------
+
+/// Initializes `table` with all builtin C23 scalar types at fixed low `TypeId`s.
+/// Returns false on allocation refusal, clearing `table`.
+///
+/// Params:
+///   table = Target type table to initialize.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// assert(builtinType(table, TypeKind.int_) != invalidType);
+/// ---
+bool initialize(ref TypeTable table) {
+	free(table);
+	static immutable TypeKind[16] kinds = [
+		TypeKind.void_, TypeKind.bool_, TypeKind.char_, TypeKind.schar,
+		TypeKind.uchar, TypeKind.short_, TypeKind.ushort_, TypeKind.int_,
+		TypeKind.uint_, TypeKind.long_, TypeKind.ulong_, TypeKind.llong,
+		TypeKind.ullong, TypeKind.float_, TypeKind.double_, TypeKind.vaList,
+	];
+	static immutable string[16] doirNames = [
+		"creek.types.c_void", "creek.types.c_bool", "creek.types.c_char", "creek.types.c_schar",
+		"creek.types.c_uchar", "creek.types.c_short", "creek.types.c_ushort", "creek.types.c_int",
+		"creek.types.c_uint", "creek.types.c_long", "creek.types.c_ulong", "creek.types.c_llong",
+		"creek.types.c_ullong", "creek.types.c_float", "creek.types.c_double", "creek.types.c_va_list",
+	];
+	foreach (index; 0 .. kinds.length) {
+		CType entry;
+		entry.kind = kinds[index];
+		entry.doirEmitted = true;
+		const copy = fp.string.clone(doirNames[index]);
+		if (copy.isNull || !fp.dynarray.pushBack(table.entries, entry)) {
+			if (!copy.isNull) {
+				auto owned = cast(fp.string.String) copy.get;
+				fp.string.free(owned);
+			}
+			free(table);
+			return false;
+		}
+		table.entries[index].doirName = cast(fp.string.String) copy.get;
+	}
+	table.initialized = true;
+	assert(validateInvariants(table), "initialized type table satisfies invariants");
+	return true;
+}
+
+/// Releases all owned strings and arrays inside `table`, leaving it empty.
+///
+/// Params:
+///   table = Type table to release.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// free(table);
+/// assert(!table.initialized);
+/// ---
+void free(ref TypeTable table) {
+	foreach (ref entry; fp.dynarray.slice(table.entries)) {
+		fp.string.free(entry.tagName);
+		fp.string.free(entry.doirName);
+		foreach (ref field; fp.dynarray.slice(entry.fields))
+			fp.string.free(field.name);
+		fp.dynarray.free(entry.fields);
+		fp.dynarray.free(entry.parameters);
+	}
+	fp.dynarray.free(table.entries);
+	table = TypeTable.init;
+
+	assert(!table.initialized, "freed type table is cleared");
+}
+
+
+// --- constructors and queries ------------------------------------------------
+
+/// Returns the fixed `TypeId` for a builtin scalar `kind`.
+///
+/// Params:
+///   table = Initialized type table.
+///   kind = Scalar `TypeKind` (`void_` through `vaList`).
+///
+/// Returns: Canonical `TypeId` for `kind`.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// assert(typeOf(table, builtinType(table, TypeKind.double_)).kind == TypeKind.double_);
+/// ---
+TypeId builtinType(ref const TypeTable table, TypeKind kind) {
+	assert(table.initialized, "type table must be initialized");
+	assert(cast(size_t) kind < 16, "builtinType requires a scalar TypeKind");
+	return cast(TypeId) kind;
+}
+
+/// Returns a read-only reference to the `CType` descriptor at `id`.
+///
+/// Params:
+///   table = Initialized type table.
+///   id = Valid `TypeId` in `table`.
+///
+/// Returns: Reference to the stored `CType`.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// assert(typeOf(table, builtinType(table, TypeKind.int_)).kind == TypeKind.int_);
+/// ---
+ref const(CType) typeOf(ref const TypeTable table, TypeId id) {
+	assert(id < fp.dynarray.size(table.entries), "type id within bounds");
+	return fp.dynarray.slice(table.entries)[id];
+}
+
+/// Interns or returns the pointer type `T *` for `pointee`.
+///
+/// Params:
+///   table = Target type table.
+///   pointee = Target pointee `TypeId`.
+///
+/// Returns: Canonical `TypeId` for `pointee *`, or `invalidType` on refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable intId = builtinType(table, TypeKind.int_);
+/// immutable ptrA = makePointer(table, intId);
+/// immutable ptrB = makePointer(table, intId);
+/// assert(ptrA == ptrB);
+/// ---
+TypeId makePointer(ref TypeTable table, TypeId pointee) {
+	assert(table.initialized, "type table initialized");
+	assert(pointee < fp.dynarray.size(table.entries), "valid pointee type");
+
+	foreach (index, ref entry; fp.dynarray.slice(table.entries))
+		if (entry.kind == TypeKind.pointer && entry.inner == pointee)
+			return cast(TypeId) index;
+
+	CType created;
+	created.kind = TypeKind.pointer;
+	created.inner = pointee;
+	const innerKind = table.entries[pointee].kind;
+	if (innerKind == TypeKind.void_ || innerKind == TypeKind.char_ || innerKind == TypeKind.uchar || innerKind == TypeKind.schar) {
+		const copy = fp.string.clone("std.byte_pointer");
+		if (copy.isNull) return invalidType;
+		created.doirName = cast(fp.string.String) copy.get;
+		created.doirEmitted = true;
+	}
+	immutable id = cast(TypeId) fp.dynarray.size(table.entries);
+	if (!fp.dynarray.pushBack(table.entries, created)) {
+		fp.string.free(created.doirName);
+		return invalidType;
+	}
+	return id;
+}
+
+/// Interns or returns the array type `element[count]`.
+///
+/// Params:
+///   table = Target type table.
+///   element = Element `TypeId`.
+///   count = Number of elements (`0` for incomplete `T[]`).
+///
+/// Returns: Canonical `TypeId` for the array type, or `invalidType` on refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable arrayType = makeArray(table, builtinType(table, TypeKind.int_), 8);
+/// assert(typeOf(table, arrayType).arraySize == 8);
+/// ---
+TypeId makeArray(ref TypeTable table, TypeId element, size_t count) {
+	assert(table.initialized, "type table initialized");
+	assert(element < fp.dynarray.size(table.entries), "valid element type");
+
+	foreach (index, ref entry; fp.dynarray.slice(table.entries))
+		if (entry.kind == TypeKind.array && entry.inner == element && entry.arraySize == count)
+			return cast(TypeId) index;
+
+	CType created;
+	created.kind = TypeKind.array;
+	created.inner = element;
+	created.arraySize = count;
+	immutable id = cast(TypeId) fp.dynarray.size(table.entries);
+	if (!fp.dynarray.pushBack(table.entries, created)) return invalidType;
+	return id;
+}
+
+/// Creates a new `struct` or `union` record type (initially incomplete until `setRecordFields` is called).
+///
+/// Params:
+///   table = Target type table.
+///   kind = `RecordKind.struct_` or `RecordKind.union_`.
+///   tagName = Optional C tag name (may be empty for anonymous records).
+///
+/// Returns: Fresh `TypeId`, or `invalidType` on refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "Pair");
+/// assert(rec != invalidType);
+/// ---
+TypeId createRecord(ref TypeTable table, RecordKind kind, const(char)[] tagName) {
+	assert(table.initialized, "type table initialized");
+
+	CType created;
+	created.kind = TypeKind.record;
+	created.recordKind = kind;
+	if (tagName.length > 0) {
+		const copy = fp.string.clone(tagName);
+		if (copy.isNull) return invalidType;
+		created.tagName = cast(fp.string.String) copy.get;
+	}
+	immutable id = cast(TypeId) fp.dynarray.size(table.entries);
+	if (!fp.dynarray.pushBack(table.entries, created)) {
+		fp.string.free(created.tagName);
+		return invalidType;
+	}
+	return id;
+}
+
+/// Appends one field `(name, fieldType)` to record type `recordId`.
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Target `TypeKind.record` type id.
+///   fieldName = Member identifier (may be empty).
+///   fieldType = Member canonical `TypeId`.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "Box");
+/// assert(addRecordField(table, rec, "value", builtinType(table, TypeKind.int_)));
+/// markRecordComplete(table, rec);
+/// assert(findField(table, rec, "value") == 0);
+/// ---
+bool addRecordField(ref TypeTable table, TypeId recordId, const(char)[] fieldName, TypeId fieldType) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
+	assert(table.entries[recordId].kind == TypeKind.record, "target type is a record");
+
+	FieldEntry field;
+	field.fieldType = fieldType;
+	if (fieldName.length > 0) {
+		const copy = fp.string.clone(fieldName);
+		if (copy.isNull) return false;
+		field.name = cast(fp.string.String) copy.get;
+	}
+	if (!fp.dynarray.pushBack(table.entries[recordId].fields, field)) {
+		fp.string.free(field.name);
+		return false;
+	}
+	return true;
+}
+
+/// Marks `recordId` as having a complete struct/union body.
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Target `TypeKind.record` type id.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "Empty");
+/// markRecordComplete(table, rec);
+/// assert(typeOf(table, rec).recordComplete);
+/// ---
+void markRecordComplete(ref TypeTable table, TypeId recordId) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
+	table.entries[recordId].recordComplete = true;
+}
+
+/// Looks up field index by `fieldName` inside `recordId`, or returns `fp.pointer.notFound`.
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Record `TypeId`.
+///   fieldName = Member name to locate.
+///
+/// Returns: 0-based index into `fields`, or `fp.pointer.notFound`.
+///
+/// Examples:
+/// ---
+/// static import fp.pointer;
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "S");
+/// assert(findField(table, rec, "missing") == fp.pointer.notFound);
+/// ---
+size_t findField(ref const TypeTable table, TypeId recordId, const(char)[] fieldName) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
+	foreach (index, ref field; fp.dynarray.slice(table.entries[recordId].fields))
+		if (fp.string.slice(field.name) == fieldName) return index;
+	return fp.pointer.notFound;
+}
+
+/// Interns or returns a function type `(params...) -> returnType`.
+///
+/// Params:
+///   table = Target type table.
+///   returnType = Return `TypeId`.
+///   parameters = Parameter `TypeId` slice.
+///   variadic = Fixed or variadic calling convention.
+///
+/// Returns: Canonical `TypeId` for the function type, or `invalidType` on refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable intId = builtinType(table, TypeKind.int_);
+/// immutable TypeId[1] parameterTypes = [intId];
+/// immutable fnType = makeFunction(table, intId, parameterTypes[], VariadicKind.fixed);
+/// assert(typeOf(table, fnType).kind == TypeKind.function_);
+/// ---
+TypeId makeFunction(ref TypeTable table, TypeId returnType, const(TypeId)[] parameters, VariadicKind variadic) {
+	assert(table.initialized, "type table initialized");
+	assert(returnType < fp.dynarray.size(table.entries), "valid return type");
+
+	foreach (index, ref entry; fp.dynarray.slice(table.entries)) {
+		if (entry.kind != TypeKind.function_ || entry.inner != returnType || entry.variadic != variadic)
+			continue;
+		if (fp.dynarray.slice(entry.parameters) == parameters)
+			return cast(TypeId) index;
+	}
+
+	CType created;
+	created.kind = TypeKind.function_;
+	created.inner = returnType;
+	created.variadic = variadic;
+	foreach (paramType; parameters) {
+		if (!fp.dynarray.pushBack(created.parameters, paramType)) {
+			fp.dynarray.free(created.parameters);
+			return invalidType;
+		}
+	}
+	immutable id = cast(TypeId) fp.dynarray.size(table.entries);
+	if (!fp.dynarray.pushBack(table.entries, created)) {
+		fp.dynarray.free(created.parameters);
+		return invalidType;
+	}
+	return id;
+}
+
+
+// --- C23 classification, promotion, and DOIR emission ------------------------
+
+/// Returns true if `kind` is a C23 integer type (`bool` through `unsigned long long`).
+///
+/// Params:
+///   kind = Type kind to classify.
+///
+/// Returns: True for integer types.
+///
+/// Examples:
+/// ---
+/// assert(isIntegerKind(TypeKind.int_));
+/// assert(!isIntegerKind(TypeKind.double_));
+/// ---
+bool isIntegerKind(TypeKind kind) @safe {
+	return kind >= TypeKind.bool_ && kind <= TypeKind.ullong;
+}
+
+/// Returns true if `kind` is a signed C23 integer type.
+///
+/// Params:
+///   kind = Type kind to classify.
+///
+/// Returns: True for signed integer types.
+///
+/// Examples:
+/// ---
+/// assert(isSignedKind(TypeKind.int_));
+/// assert(!isSignedKind(TypeKind.uint_));
+/// ---
+bool isSignedKind(TypeKind kind) @safe {
+	return kind == TypeKind.char_ || kind == TypeKind.schar || kind == TypeKind.short_
+		|| kind == TypeKind.int_ || kind == TypeKind.long_ || kind == TypeKind.llong;
+}
+
+/// Returns true if `kind` is an IEEE-754 floating-point type.
+///
+/// Params:
+///   kind = Type kind to classify.
+///
+/// Returns: True for `float_` or `double_`.
+///
+/// Examples:
+/// ---
+/// assert(isFloatKind(TypeKind.float_));
+/// assert(!isFloatKind(TypeKind.int_));
+/// ---
+bool isFloatKind(TypeKind kind) @safe {
+	return kind == TypeKind.float_ || kind == TypeKind.double_;
+}
+
+/// Returns the LP64 bit width of scalar `kind` (or `64` for pointers, `0` for `void` or aggregates).
+///
+/// Params:
+///   kind = Type kind to inspect.
+///
+/// Returns: Bit width under LP64 Linux x86-64.
+///
+/// Examples:
+/// ---
+/// assert(scalarBits(TypeKind.int_) == 32);
+/// assert(scalarBits(TypeKind.long_) == 64);
+/// ---
+uint scalarBits(TypeKind kind) @safe {
+	final switch (kind) {
+		case TypeKind.void_, TypeKind.array, TypeKind.record, TypeKind.function_, TypeKind.vaList:
+			return 0;
+		case TypeKind.bool_, TypeKind.char_, TypeKind.schar, TypeKind.uchar:
+			return 8;
+		case TypeKind.short_, TypeKind.ushort_:
+			return 16;
+		case TypeKind.int_, TypeKind.uint_, TypeKind.float_:
+			return 32;
+		case TypeKind.long_, TypeKind.ulong_, TypeKind.llong, TypeKind.ullong, TypeKind.double_, TypeKind.pointer:
+			return 64;
+	}
+}
+
+/// Applies C23 §6.3.1.1 integer promotion (`bool`, `char`, `short` promote to `int`).
+///
+/// Params:
+///   table = Initialized type table.
+///   id = Input type id.
+///
+/// Returns: Promoted `TypeId`.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// assert(integerPromote(table, builtinType(table, TypeKind.short_)) == builtinType(table, TypeKind.int_));
+/// ---
+TypeId integerPromote(ref const TypeTable table, TypeId id) {
+	immutable kind = typeOf(table, id).kind;
+	if (kind >= TypeKind.bool_ && kind <= TypeKind.ushort_)
+		return builtinType(table, TypeKind.int_);
+	return id;
+}
+
+/// Computes the C23 §6.3.1.8 usual arithmetic conversion type of `left` and `right`.
+///
+/// Params:
+///   table = Initialized type table.
+///   left = Left operand `TypeId`.
+///   right = Right operand `TypeId`.
+///
+/// Returns: Unified arithmetic `TypeId`.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable intId = builtinType(table, TypeKind.int_);
+/// immutable ulId = builtinType(table, TypeKind.ulong_);
+/// assert(usualArithmeticType(table, intId, ulId) == ulId);
+/// ---
+TypeId usualArithmeticType(ref const TypeTable table, TypeId left, TypeId right) {
+	immutable leftKind = typeOf(table, left).kind;
+	immutable rightKind = typeOf(table, right).kind;
+	if (leftKind == TypeKind.double_ || rightKind == TypeKind.double_)
+		return builtinType(table, TypeKind.double_);
+	if (leftKind == TypeKind.float_ || rightKind == TypeKind.float_)
+		return builtinType(table, TypeKind.float_);
+
+	immutable promotedLeft = integerPromote(table, left);
+	immutable promotedRight = integerPromote(table, right);
+	if (promotedLeft == promotedRight) return promotedLeft;
+	immutable pLeftKind = typeOf(table, promotedLeft).kind;
+	immutable pRightKind = typeOf(table, promotedRight).kind;
+	immutable leftRank = integerRank(pLeftKind);
+	immutable rightRank = integerRank(pRightKind);
+	immutable leftSigned = isSignedKind(pLeftKind);
+	immutable rightSigned = isSignedKind(pRightKind);
+	if (leftSigned == rightSigned)
+		return leftRank >= rightRank ? promotedLeft : promotedRight;
+	if (!leftSigned && leftRank >= rightRank) return promotedLeft;
+	if (!rightSigned && rightRank >= leftRank) return promotedRight;
+	if (leftSigned && scalarBits(pLeftKind) > scalarBits(pRightKind)) return promotedLeft;
+	if (rightSigned && scalarBits(pRightKind) > scalarBits(pLeftKind)) return promotedRight;
+	return unsignedVersionOf(table, leftSigned ? pLeftKind : pRightKind);
+}
+
+/// Applies C23 §6.5.2.2 default argument promotions for variadic call arguments (`float -> double`, narrow ints -> `int`, arrays -> pointers).
+///
+/// Params:
+///   table = Type table.
+///   id = Argument `TypeId`.
+///
+/// Returns: Promoted `TypeId` suitable for C-ABI variadic passing.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// assert(defaultArgumentPromotion(table, builtinType(table, TypeKind.float_)) == builtinType(table, TypeKind.double_));
+/// ---
+TypeId defaultArgumentPromotion(ref TypeTable table, TypeId id) {
+	immutable kind = typeOf(table, id).kind;
+	if (kind == TypeKind.float_) return builtinType(table, TypeKind.double_);
+	if (kind == TypeKind.array) return makePointer(table, typeOf(table, id).inner);
+	if (isIntegerKind(kind)) return integerPromote(table, id);
+	return id;
+}
+
+// bounded: `maxTypeRecursionDepth`, recursive composite type materialization
+/// Ensures `id` has a valid DOIR type declaration inside `rootBlock` and returns its interned DOIR type name.
+/// Emits composite pointer, array, struct/union, or function-pointer type declarations lazily on first use.
+///
+/// Params:
+///   table = Type table owning `id`.
+///   id = Canonical `TypeId` to materialize.
+///   rootBlock = DOIR root block receiving any synthesized type declarations.
+///   strings = Shared DOIR string table.
+///   depth = Current recursion depth.
+///
+/// Returns: Interned DOIR `StringId`, or `doir.core.strings.refused` on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto root = doir.core.builders.createRoot(store);
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable name = ensureDoirType(table, builtinType(table, TypeKind.int_), root, strings);
+/// assert(doir.core.strings.text(strings, name) == "creek.types.c_int");
+/// ---
+doir.core.strings.StringId ensureDoirType(ref TypeTable table, TypeId id, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings, size_t depth = 0) {
+	enum size_t maxTypeRecursionDepth = 64;
+	if (depth >= maxTypeRecursionDepth || id >= fp.dynarray.size(table.entries))
+		return doir.core.strings.refused;
+	if (table.entries[id].doirEmitted && fp.string.size(table.entries[id].doirName) > 0)
+		return doir.core.strings.intern(strings, fp.string.slice(table.entries[id].doirName));
+
+	immutable kind = table.entries[id].kind;
+	if (kind == TypeKind.pointer) return emitPointerDoirType(table, id, rootBlock, strings, depth + 1);
+	if (kind == TypeKind.array) return emitArrayDoirType(table, id, rootBlock, strings, depth + 1);
+	if (kind == TypeKind.record) return emitRecordDoirType(table, id, rootBlock, strings, depth + 1);
+	if (kind == TypeKind.function_) return emitFunctionDoirType(table, id, rootBlock, strings, depth + 1);
+	return doir.core.strings.intern(strings, fp.string.slice(table.entries[id].doirName));
+}
+
+// bounded: `64`, LP64 layout size calculation
+/// Computes the LP64 byte size of `id` for compile-time `sizeof` expressions.
+///
+/// Params:
+///   table = Canonical type table.
+///   id = Canonical type identifier.
+///   depth = Recursion depth bound.
+///
+/// Returns: Byte size under LP64, or `0` for `void` or incomplete types.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// assert(typeSizeBytes(table, builtinType(table, TypeKind.int_)) == 4);
+/// assert(typeSizeBytes(table, makePointer(table, builtinType(table, TypeKind.char_))) == 8);
+/// ---
+size_t typeSizeBytes(ref const TypeTable table, TypeId id, size_t depth = 0) {
+	if (depth >= 64 || id >= fp.dynarray.size(table.entries)) return 0;
+	const entry = &table.entries[id];
+	if (entry.kind == TypeKind.pointer) return 8;
+	if (entry.kind == TypeKind.vaList) return 24;
+	if (entry.kind == TypeKind.array)
+		return (entry.arraySize == 0 ? 1 : entry.arraySize) * typeSizeBytes(table, entry.inner, depth + 1);
+	if (entry.kind == TypeKind.record)
+		return recordSizeBytes(table, id, depth + 1);
+	return scalarBits(entry.kind) / 8;
+}
+
+// bounded: `64`, LP64 alignment calculation
+/// Computes the LP64 byte alignment of `id` for compile-time `alignof` expressions.
+///
+/// Params:
+///   table = Canonical type table.
+///   id = Canonical type identifier.
+///   depth = Recursion depth bound.
+///
+/// Returns: Byte alignment under LP64 (at least `1`).
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// assert(typeAlignBytes(table, builtinType(table, TypeKind.long_)) == 8);
+/// ---
+size_t typeAlignBytes(ref const TypeTable table, TypeId id, size_t depth = 0) {
+	if (depth >= 64 || id >= fp.dynarray.size(table.entries)) return 1;
+	const entry = &table.entries[id];
+	if (entry.kind == TypeKind.pointer || entry.kind == TypeKind.vaList) return 8;
+	if (entry.kind == TypeKind.array) return typeAlignBytes(table, entry.inner, depth + 1);
+	if (entry.kind == TypeKind.record) {
+		size_t maxAlign = 1;
+		foreach (ref field; fp.dynarray.slice(entry.fields)) {
+			immutable fieldAlign = typeAlignBytes(table, field.fieldType, depth + 1);
+			if (fieldAlign > maxAlign) maxAlign = fieldAlign;
+		}
+		return maxAlign;
+	}
+	immutable bytes = scalarBits(entry.kind) / 8;
+	return bytes > 0 ? bytes : 1;
+}
+
+/// Validates structural invariants of `table`.
+///
+/// Params:
+///   table = Type table to check.
+///
+/// Returns: True when `table` is either empty or holds all 16 builtin scalar slots.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// assert(validateInvariants(table));
+/// ---
+bool validateInvariants(ref const TypeTable table) {
+	if (!table.initialized) return fp.dynarray.size(table.entries) == 0;
+	return fp.dynarray.size(table.entries) >= 16;
+}
+
+
+// --- helpers -----------------------------------------------------------------
+
+private uint integerRank(TypeKind kind) @safe {
+	switch (kind) {
+		case TypeKind.bool_:
+			return 1;
+		case TypeKind.char_, TypeKind.schar, TypeKind.uchar:
+			return 2;
+		case TypeKind.short_, TypeKind.ushort_:
+			return 3;
+		case TypeKind.int_, TypeKind.uint_:
+			return 4;
+		case TypeKind.long_, TypeKind.ulong_:
+			return 5;
+		case TypeKind.llong, TypeKind.ullong:
+			return 6;
+		default:
+			return 0;
+	}
+}
+
+private TypeId unsignedVersionOf(ref const TypeTable table, TypeKind kind) {
+	switch (kind) {
+		case TypeKind.int_:
+			return builtinType(table, TypeKind.uint_);
+		case TypeKind.long_:
+			return builtinType(table, TypeKind.ulong_);
+		case TypeKind.llong:
+			return builtinType(table, TypeKind.ullong);
+		default:
+			return builtinType(table, TypeKind.uint_);
+	}
+}
+
+private fp.string.String makeSyntheticName(ref TypeTable table, const(char)[] prefix) {
+	fp.string.String name;
+	if (!fp.string.concatenate(name, prefix) || !fp.string.numbers.appendUnsigned(name, table.nextSyntheticId++)) {
+		fp.string.free(name);
+		return fp.string.String.init;
+	}
+	return name;
+}
+
+// bounded: `64`, pointer type nesting
+private doir.core.strings.StringId emitPointerDoirType(ref TypeTable table, TypeId id, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings, size_t depth) {
+	immutable innerId = table.entries[id].inner;
+	immutable innerKind = table.entries[innerId].kind;
+	// `void*` and opaque/incomplete struct pointers map cleanly to `std.byte_pointer` (identical ABI layout).
+	if (innerKind == TypeKind.void_ || (innerKind == TypeKind.record && !table.entries[innerId].recordComplete)) {
+		const copy = fp.string.clone("std.byte_pointer");
+		if (copy.isNull) return doir.core.strings.refused;
+		table.entries[id].doirName = cast(fp.string.String) copy.get;
+		table.entries[id].doirEmitted = true;
+		return doir.core.strings.intern(strings, "std.byte_pointer");
+	}
+	if (innerKind == TypeKind.function_) {
+		immutable fnTypeName = ensureDoirType(table, innerId, rootBlock, strings, depth);
+		if (fnTypeName == doir.core.strings.refused) return doir.core.strings.refused;
+		auto name = makeSyntheticName(table, "_c_fp_");
+		if (fp.string.size(name) == 0) return doir.core.strings.refused;
+		immutable nameId = doir.core.strings.intern(strings, fp.string.slice(name));
+		immutable typeId = doir.core.strings.intern(strings, "type");
+		immutable callee = doir.core.strings.intern(strings, "std.types.function_pointer");
+		immutable doir.core.strings.StringId[1] arguments = [fnTypeName];
+		if (doir.core.builders.pushCall(rootBlock, nameId, typeId, callee, arguments[]) == ecrs.registry.invalidEntity) {
+			fp.string.free(name);
+			return doir.core.strings.refused;
+		}
+		table.entries[id].doirName = name;
+		table.entries[id].doirEmitted = true;
+		return nameId;
+	}
+	immutable pointeeName = ensureDoirType(table, innerId, rootBlock, strings, depth);
+	if (pointeeName == doir.core.strings.refused) return doir.core.strings.refused;
+	auto name = makeSyntheticName(table, "_c_ptr_");
+	if (fp.string.size(name) == 0) return doir.core.strings.refused;
+	immutable nameId = doir.core.strings.intern(strings, fp.string.slice(name));
+	immutable typeId = doir.core.strings.intern(strings, "type");
+	immutable callee = doir.core.strings.intern(strings, "std.types.pointer");
+	immutable doir.core.strings.StringId[1] arguments = [pointeeName];
+	if (doir.core.builders.pushCall(rootBlock, nameId, typeId, callee, arguments[]) == ecrs.registry.invalidEntity) {
+		fp.string.free(name);
+		return doir.core.strings.refused;
+	}
+	table.entries[id].doirName = name;
+	table.entries[id].doirEmitted = true;
+	return nameId;
+}
+
+// bounded: `64`, array type nesting
+private doir.core.strings.StringId emitArrayDoirType(ref TypeTable table, TypeId id, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings, size_t depth) {
+	immutable elemName = ensureDoirType(table, table.entries[id].inner, rootBlock, strings, depth);
+	if (elemName == doir.core.strings.refused) return doir.core.strings.refused;
+	auto countName = makeSyntheticName(table, "_c_len_");
+	auto arrName = makeSyntheticName(table, "_c_arr_");
+	if (fp.string.size(countName) == 0 || fp.string.size(arrName) == 0) {
+		fp.string.free(countName);
+		fp.string.free(arrName);
+		return doir.core.strings.refused;
+	}
+	scope(exit) fp.string.free(countName);
+	immutable countId = doir.core.strings.intern(strings, fp.string.slice(countName));
+	immutable ptrSizeId = doir.core.strings.intern(strings, "std.pointer_sized");
+	immutable countVal = table.entries[id].arraySize == 0 ? 1UL : cast(ulong) table.entries[id].arraySize;
+	if (doir.core.builders.pushConstant(rootBlock, countId, ptrSizeId, doir.core.components.ast.integerConstant(countVal)) == ecrs.registry.invalidEntity) {
+		fp.string.free(arrName);
+		return doir.core.strings.refused;
+	}
+	immutable arrNameId = doir.core.strings.intern(strings, fp.string.slice(arrName));
+	immutable typeId = doir.core.strings.intern(strings, "type");
+	immutable callee = doir.core.strings.intern(strings, "std.types.array");
+	immutable doir.core.strings.StringId[2] arguments = [elemName, countId];
+	if (doir.core.builders.pushCall(rootBlock, arrNameId, typeId, callee, arguments[]) == ecrs.registry.invalidEntity) {
+		fp.string.free(arrName);
+		return doir.core.strings.refused;
+	}
+	table.entries[id].doirName = arrName;
+	table.entries[id].doirEmitted = true;
+	return arrNameId;
+}
+
+// bounded: `64`, struct/union field type nesting
+private doir.core.strings.StringId emitRecordDoirType(ref TypeTable table, TypeId id, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings, size_t depth) {
+	if (fp.string.size(table.entries[id].doirName) == 0) {
+		auto name = makeSyntheticName(table, "_c_rec_");
+		if (fp.string.size(name) == 0) return doir.core.strings.refused;
+		table.entries[id].doirName = name;
+	}
+	// Mark emitting up front to break self-referential and mutually recursive pointer cycles (`Q-Cycle`).
+	table.entries[id].doirEmitted = true;
+	table.entries[id].recordEmitting = true;
+	scope(exit) table.entries[id].recordEmitting = false;
+	immutable fieldCount = fp.dynarray.size(table.entries[id].fields);
+	fp.dynarray.DynamicArray!(doir.core.strings.StringId) fieldTypeIds;
+	scope(exit) fp.dynarray.free(fieldTypeIds);
+	foreach (index; 0 .. fieldCount) {
+		immutable fieldType = table.entries[id].fields[index].fieldType;
+		doir.core.strings.StringId resolved = doir.core.strings.refused;
+		if (table.entries[fieldType].kind == TypeKind.pointer && reachesEmittingRecord(table, fieldType)) {
+			table.entries[id].fields[index].erasedPointer = true;
+			resolved = doir.core.strings.intern(strings, "std.byte_pointer");
+		} else {
+			resolved = ensureDoirType(table, fieldType, rootBlock, strings, depth);
+		}
+		if (resolved == doir.core.strings.refused || !fp.dynarray.pushBack(fieldTypeIds, resolved))
+			return doir.core.strings.refused;
+	}
+	immutable nameId = doir.core.strings.intern(strings, fp.string.slice(table.entries[id].doirName));
+	immutable typeId = doir.core.strings.intern(strings, "type");
+	auto aggBlock = doir.core.builders.pushAggregate(rootBlock, nameId, typeId);
+	if (aggBlock.block == ecrs.registry.invalidEntity) return doir.core.strings.refused;
+	if (fieldCount == 0) {
+		immutable padName = doir.core.strings.intern(strings, "_pad");
+		immutable u8Type = doir.core.strings.intern(strings, "std.numbers.u8");
+		if (doir.core.builders.pushValueless(aggBlock, padName, u8Type) == ecrs.registry.invalidEntity)
+			return doir.core.strings.refused;
+	} else {
+		foreach (index; 0 .. fieldCount) {
+			const rawName = fp.string.slice(table.entries[id].fields[index].name);
+			fp.string.String synth;
+			scope(exit) fp.string.free(synth);
+			doir.core.strings.StringId memberNameId;
+			if (rawName.length > 0) {
+				memberNameId = doir.core.strings.intern(strings, rawName);
+			} else {
+				synth = makeSyntheticName(table, "_anon_");
+				memberNameId = doir.core.strings.intern(strings, fp.string.slice(synth));
+			}
+			if (doir.core.builders.pushValueless(aggBlock, memberNameId, fieldTypeIds[index]) == ecrs.registry.invalidEntity)
+				return doir.core.strings.refused;
+		}
+	}
+	if (table.entries[id].recordKind == RecordKind.union_) {
+		immutable unionMod = doir.core.strings.intern(strings, "std.types.union");
+		immutable doir.core.strings.StringId[1] arguments = [nameId];
+		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, unionMod, arguments[]) == ecrs.registry.invalidEntity)
+			return doir.core.strings.refused;
+	}
+	return nameId;
+}
+
+// bounded: `64`, cycle detection across pointer/function/array type graphs
+private bool reachesEmittingRecord(ref const TypeTable table, TypeId id, size_t depth = 0) {
+	if (depth >= 64 || id >= fp.dynarray.size(table.entries)) return false;
+	const entry = &table.entries[id];
+	if (entry.kind == TypeKind.record) return entry.recordEmitting;
+	if (entry.kind == TypeKind.pointer || entry.kind == TypeKind.array)
+		return reachesEmittingRecord(table, entry.inner, depth + 1);
+	if (entry.kind == TypeKind.function_) {
+		if (reachesEmittingRecord(table, entry.inner, depth + 1)) return true;
+		foreach (paramType; fp.dynarray.slice(entry.parameters))
+			if (reachesEmittingRecord(table, paramType, depth + 1)) return true;
+	}
+	return false;
+}
+
+// bounded: `64`, LP64 struct and union layout size computation
+private size_t recordSizeBytes(ref const TypeTable table, TypeId id, size_t depth) {
+	const entry = &table.entries[id];
+	if (!entry.recordComplete || fp.dynarray.size(entry.fields) == 0) return 0;
+	size_t maxAlign = 1;
+	size_t offset = 0;
+	foreach (ref field; fp.dynarray.slice(entry.fields)) {
+		immutable fieldAlign = typeAlignBytes(table, field.fieldType, depth);
+		immutable fieldSize = typeSizeBytes(table, field.fieldType, depth);
+		if (fieldAlign > maxAlign) maxAlign = fieldAlign;
+		if (entry.recordKind == RecordKind.union_) {
+			if (fieldSize > offset) offset = fieldSize;
+		} else {
+			offset = (offset + fieldAlign - 1) & ~(fieldAlign - 1);
+			offset += fieldSize;
+		}
+	}
+	return (offset + maxAlign - 1) & ~(maxAlign - 1);
+}
+
+// bounded: `64`, function signature type nesting
+private doir.core.strings.StringId emitFunctionDoirType(ref TypeTable table, TypeId id, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings, size_t depth) {
+	immutable returnName = ensureDoirType(table, table.entries[id].inner, rootBlock, strings, depth);
+	if (returnName == doir.core.strings.refused) return doir.core.strings.refused;
+	immutable paramCount = fp.dynarray.size(table.entries[id].parameters);
+	fp.dynarray.DynamicArray!(doir.core.strings.StringId) paramTypeIds;
+	scope(exit) fp.dynarray.free(paramTypeIds);
+	foreach (index; 0 .. paramCount) {
+		immutable resolved = ensureDoirType(table, table.entries[id].parameters[index], rootBlock, strings, depth);
+		if (resolved == doir.core.strings.refused || !fp.dynarray.pushBack(paramTypeIds, resolved))
+			return doir.core.strings.refused;
+	}
+	auto name = makeSyntheticName(table, "_c_fn_");
+	if (fp.string.size(name) == 0) return doir.core.strings.refused;
+	immutable nameId = doir.core.strings.intern(strings, fp.string.slice(name));
+	immutable typeId = doir.core.strings.intern(strings, "type");
+	immutable fnEntity = doir.core.builders.pushFunctionType(rootBlock, nameId, typeId);
+	if (fnEntity == ecrs.registry.invalidEntity) {
+		fp.string.free(name);
+		return doir.core.strings.refused;
+	}
+	foreach (index; 0 .. paramCount) {
+		fp.string.String paramName;
+		scope(exit) fp.string.free(paramName);
+		if (!fp.string.concatenate(paramName, "_p") || !fp.string.numbers.appendUnsigned(paramName, index)) {
+			fp.string.free(name);
+			return doir.core.strings.refused;
+		}
+		immutable paramNameId = doir.core.strings.intern(strings, fp.string.slice(paramName));
+		if (doir.core.builders.pushParameter(*rootBlock.store, fnEntity, paramNameId, paramTypeIds[index]) == ecrs.registry.invalidEntity) {
+			fp.string.free(name);
+			return doir.core.strings.refused;
+		}
+	}
+	if (table.entries[id].variadic == VariadicKind.variadic) {
+		immutable packParam = doir.core.strings.intern(strings, "_va");
+		immutable packType = doir.core.strings.intern(strings, "pack");
+		if (doir.core.builders.pushParameter(*rootBlock.store, fnEntity, packParam, packType) == ecrs.registry.invalidEntity) {
+			fp.string.free(name);
+			return doir.core.strings.refused;
+		}
+	}
+	if (!doir.core.builders.setReturnType(*rootBlock.store, fnEntity, returnName)) {
+		fp.string.free(name);
+		return doir.core.strings.refused;
+	}
+	immutable neverComptime = doir.core.strings.intern(strings, "std.types.never_comptime");
+	immutable doir.core.strings.StringId[1] arguments = [nameId];
+	if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, neverComptime, arguments[]) == ecrs.registry.invalidEntity) {
+		fp.string.free(name);
+		return doir.core.strings.refused;
+	}
+	if (table.entries[id].variadic == VariadicKind.variadic) {
+		immutable runtimeVariadic = doir.core.strings.intern(strings, "std.functions.runtime_variadic");
+		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, runtimeVariadic, arguments[]) == ecrs.registry.invalidEntity) {
+			fp.string.free(name);
+			return doir.core.strings.refused;
+		}
+	}
+	table.entries[id].doirName = name;
+	table.entries[id].doirEmitted = true;
+	return nameId;
+}
+
+
+// --- tests -------------------------------------------------------------------
+
+@system unittest {
+	// Type table interns pointers/arrays/functions, computes C23 usual arithmetic conversions, and emits DOIR types.
+	static import ecrs.context;
+	TypeTable table;
+	scope(exit) free(table);
+	assert(initialize(table), "type table initializes");
+	immutable intId = builtinType(table, TypeKind.int_);
+	immutable uintId = builtinType(table, TypeKind.uint_);
+	immutable longId = builtinType(table, TypeKind.long_);
+	immutable doubleId = builtinType(table, TypeKind.double_);
+	assert(usualArithmeticType(table, intId, uintId) == uintId, "int + unsigned -> unsigned");
+	assert(usualArithmeticType(table, longId, uintId) == longId, "long + unsigned -> long on LP64");
+	assert(usualArithmeticType(table, longId, doubleId) == doubleId, "long + double -> double");
+	assert(makePointer(table, intId) == makePointer(table, intId), "pointer interning is idempotent");
+
+	auto store = ecrs.context.create();
+	scope(exit) ecrs.context.free(store);
+	doir.core.strings.Strings strings;
+	scope(exit) doir.core.strings.free(strings);
+	auto root = doir.core.builders.createRoot(store);
+	immutable ptrId = makePointer(table, intId);
+	immutable doirPtr = ensureDoirType(table, ptrId, root, strings);
+	assert(doirPtr != doir.core.strings.refused, "pointer DOIR type emits");
+	immutable TypeId[1] parameterTypes = [makePointer(table, builtinType(table, TypeKind.char_))];
+	immutable printfType = makeFunction(table, intId, parameterTypes[], VariadicKind.variadic);
+	immutable doirFn = ensureDoirType(table, printfType, root, strings);
+	assert(doirFn != doir.core.strings.refused, "variadic function DOIR type emits");
+}
