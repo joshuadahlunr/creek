@@ -26,13 +26,15 @@ static import fp.string.numbers;
 @nogc nothrow:
 
 private enum usageText =
-	"Usage: creek [options] <file>\n"
+	"Usage: creek [test] [options] <file...>\n"
 	~ "Options:\n"
+	~ "  test                    Compile and run `unittest` / `comptime unittest` blocks in-process\n"
 	~ "  -o <path>               Output file path (default: a.out, <stem>.o for -c, stdout for -E/--emit-doir)\n"
 	~ "  -c                      Emit relocatable ELF object file (.o)\n"
 	~ "  -E                      Preprocess only\n"
 	~ "  --syntax                Check syntax only\n"
 	~ "  --emit-doir             Emit generated DOIR IR\n"
+	~ "  --emit-doir-module      Emit standalone importable DOIR module\n"
 	~ "  -I <dir>                Add include search directory\n"
 	~ "  -D <name[=val]>         Predefine macro\n"
 	~ "  -U <name>               Undefine macro\n"
@@ -100,7 +102,12 @@ private void freeCliArguments(ref CliArguments parsed) {
 }
 
 private bool parseCliArguments(int argc, const(char)** argv, ref CliArguments parsed) {
-	for (int index = 1; index < argc; ++index) {
+	int startIndex = 1;
+	if (argc > 1 && fp.string.slice(argv[1]) == "test") {
+		parsed.action = creek.driver.ActionKind.runTests;
+		startIndex = 2;
+	}
+	for (int index = startIndex; index < argc; ++index) {
 		const token = fp.string.slice(argv[index]);
 		if (token == "-h" || token == "--help") {
 			parsed.showHelp = true;
@@ -135,6 +142,10 @@ private bool handleSimpleFlag(const(char)[] token, ref CliArguments parsed) {
 	}
 	if (token == "--emit-doir") {
 		parsed.action = creek.driver.ActionKind.emitDoir;
+		return true;
+	}
+	if (token == "--emit-doir-module") {
+		parsed.action = creek.driver.ActionKind.emitDoirModule;
 		return true;
 	}
 	if (token == "--no-header-modules") {
@@ -208,7 +219,9 @@ private int runCompilation(const(char)[] executablePath, ref const CliArguments 
 	scope(exit) fp.string.free(preludeOwned);
 	if (parsed.action == creek.driver.ActionKind.compileExecutable
 		|| parsed.action == creek.driver.ActionKind.compileObject
-		|| parsed.action == creek.driver.ActionKind.emitDoir)
+		|| parsed.action == creek.driver.ActionKind.emitDoir
+		|| parsed.action == creek.driver.ActionKind.emitDoirModule
+		|| parsed.action == creek.driver.ActionKind.runTests)
 		preludeOwned = creek.driver.discoverDoirPrelude(executablePath, parsed.doirPreludeDir);
 
 	const inputs = fp.dynarray.slice(parsed.inputPaths);
@@ -228,13 +241,18 @@ private int runCompilation(const(char)[] executablePath, ref const CliArguments 
 
 	auto outcome = creek.driver.compileFiles(inputs, options);
 	scope(exit) creek.driver.free(outcome);
+	if (parsed.action == creek.driver.ActionKind.runTests && fp.string.size(outcome.outputText) > 0)
+		cast(void) fp.io.writeAll(fp.io.Console.output, fp.string.slice(outcome.outputText));
 	if (!outcome.ok) {
-		cast(void) fp.io.print(fp.io.Console.error, "creek: ", fp.string.slice(outcome.errorText), "\n");
+		if (fp.string.size(outcome.errorText) > 0)
+			cast(void) fp.io.print(fp.io.Console.error, "creek: ", fp.string.slice(outcome.errorText), "\n");
 		return 1;
 	}
 	if (parsed.headerStats)
 		printHeaderStats(outcome);
-	if (parsed.action == creek.driver.ActionKind.preprocessOnly || parsed.action == creek.driver.ActionKind.emitDoir)
+	if (parsed.action == creek.driver.ActionKind.preprocessOnly
+		|| parsed.action == creek.driver.ActionKind.emitDoir
+		|| parsed.action == creek.driver.ActionKind.emitDoirModule)
 		return writeTextOutput(parsed.outputPath, fp.string.slice(outcome.outputText));
 	return 0;
 }

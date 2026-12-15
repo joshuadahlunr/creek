@@ -3,6 +3,7 @@ module creek.emit_types;
 
 static import creek.comptime_eval;
 static import creek.emit_comptime;
+static import creek.emit_interop;
 static import creek.emit_ns;
 static import creek.emit_state;
 static import creek.syntax.grammar;
@@ -1435,8 +1436,10 @@ private creek.types.TypeId inferLeafExprType(ref creek.emit_state.EmitState stat
 		return inferStringLiteralType(state, node);
 	if (rule == rules.typeExpression) return creek.types.builtinType(*state.types, creek.types.TypeKind.type_);
 	if (rule == rules.qualifiedIdentifier) {
-		const sym = creek.emit_state.lookupSymbol(state, extractIdentifierText(state, node));
-		return sym !is null ? sym.typeId : creek.types.invalidType;
+		const identText = extractIdentifierText(state, node);
+		const sym = creek.emit_state.lookupSymbol(state, identText);
+		if (sym !is null) return sym.typeId;
+		return creek.emit_interop.tryInferDoirPassthroughValueType(state, identText);
 	}
 	return creek.types.invalidType;
 }
@@ -1567,6 +1570,12 @@ private bool collectSpecifiers(ref creek.emit_state.EmitState state, ecrs.regist
 		else if (word == "_Atomic") result.isAtomic = true;
 		return true;
 	}
+	if (rule == rules.functionSpecifier) {
+		const word = extractIdentifierText(state, node);
+		if (word == "inline" || word == "__inline" || word == "__inline__")
+			result.isInline = true;
+		return true;
+	}
 	if (rule == rules.alignmentSpecifier) {
 		immutable alignVal = resolveAlignmentSpecifier(state, node, depth + 1);
 		if (alignVal > result.alignBytes) result.alignBytes = alignVal;
@@ -1585,6 +1594,11 @@ private bool collectSpecifiers(ref creek.emit_state.EmitState state, ecrs.regist
 		const name = extractIdentifierText(state, node);
 		immutable found = creek.emit_state.lookupTypedef(state, name);
 		if (found == creek.types.invalidType) {
+			immutable passthrough = creek.emit_ns.lookupDoirPassthroughType(state, name);
+			if (passthrough != creek.types.invalidType) {
+				accum.explicitType = passthrough;
+				return true;
+			}
 			if (state.mode == creek.emit_state.EmitMode.headerModule) state.unresolvedType = true;
 			return false;
 		}
@@ -2467,10 +2481,15 @@ private bool resolveTypeofSpecifier(ref creek.emit_state.EmitState state, ecrs.r
 			fromAtomic = sym.isAtomic;
 		} else {
 			immutable savedUnresolved = state.unresolvedType;
+			immutable savedFailed = state.failed;
 			immutable specNode = findDirectChild(state, typeNode, rules.specifierQualifierList);
 			immutable innerSpec = specNode != ecrs.registry.invalidEntity ? resolveDeclSpecifiers(state, specNode, depth + 1) : DeclSpecResult.init;
 			inferred = resolveTypeName(state, typeNode, depth + 1);
 			state.unresolvedType = savedUnresolved;
+			if (inferred == creek.types.invalidType && !savedFailed) {
+				fp.string.free(state.errorMessage);
+				state.failed = false;
+			}
 			if (inferred != creek.types.invalidType) {
 				fromVolatile = innerSpec.isVolatile;
 				fromAtomic = innerSpec.isAtomic;
@@ -2607,16 +2626,23 @@ private creek.types.TypeId inferUnaryType(ref creek.emit_state.EmitState state, 
 // bounded: `creek.emit_state.maxEmitDepth`, postfix chain type inference
 private creek.types.TypeId inferPostfixType(ref creek.emit_state.EmitState state, const(ecrs.registry.EntityId)[] children, size_t depth) @trusted {
 	if (children.length == 0) return creek.types.invalidType;
+	size_t index = 1;
+	creek.types.TypeId current = creek.types.invalidType;
 	if (children.length >= 2 && cstTrimmedText(state, children[1]).length > 0 && cstTrimmedText(state, children[1])[0] == '(') {
 		const callName = cstTrimmedText(state, children[0]);
 		if (callName == "creek::loop_size" || callName == "::creek::loop_size")
 			return creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
-		if (callName == "creek::free_loop_result" || callName == "::creek::free_loop_result")
+		if (callName == "creek::free_loop_result" || callName == "::creek::free_loop_result"
+			|| callName == "creek::expect" || callName == "::creek::expect"
+			|| callName == "creek::expect_equal" || callName == "::creek::expect_equal")
 			return creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+		current = creek.emit_interop.tryInferDoirPassthroughCallType(state, children[0], children[1], depth + 1);
+		if (current != creek.types.invalidType) index = 2;
 	}
-	creek.types.TypeId current = inferExpressionType(state, children[0], depth);
-	if (current == creek.types.invalidType) return creek.types.invalidType;
-	size_t index = 1;
+	if (index == 1) {
+		current = inferExpressionType(state, children[0], depth);
+		if (current == creek.types.invalidType) return creek.types.invalidType;
+	}
 	while (index < children.length) {
 		immutable suffix = children[index];
 		const text = cstTrimmedText(state, suffix);
@@ -2734,7 +2760,10 @@ private void registerSpeculativeDecl(ref creek.emit_state.EmitState state, ecrs.
 	if (specNode == ecrs.registry.invalidEntity) return;
 	immutable savedFailed = state.failed;
 	immutable spec = resolveDeclSpecifiers(state, specNode, depth + 1);
-	state.failed = savedFailed;
+	if (!savedFailed) {
+		fp.string.free(state.errorMessage);
+		state.failed = false;
+	}
 	if (!spec.ok) return;
 	registerSpeculativeInitDecls(state, declNode, spec, depth + 1);
 }

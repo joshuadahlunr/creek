@@ -168,6 +168,92 @@ creek.preprocess.HeaderPromoteHook makePromoteHook(ref HeaderModuleCache cache) 
 	return creek.preprocess.HeaderPromoteHook(&tryPromoteHeaderCallback, &cache);
 }
 
+/// Promotes a C/Creek header specified as `<hdr.h>` or `"hdr.h"` into a cached `creek_mod_*` DOIR module for macro-free Creek `import` (`CK-Import`).
+///
+/// Params:
+///   cache = Active session header module cache.
+///   spec = Header specifier including `<...>` or `"..."`.
+///   currentFile = Path of the importing translation unit.
+///   includeDirs = User `-I` include directories.
+///   dialect = Language dialect to parse the header under.
+///
+/// Returns: Promoted header entity carrying `HeaderExports`, or `ecrs.registry.invalidEntity` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import ecrs.registry;
+/// HeaderModuleCache cache;
+/// assert(promoteHeaderForImport(cache, "", "", null, creek.driver.Dialect.strictC23) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId promoteHeaderForImport(ref HeaderModuleCache cache, const(char)[] spec, const(char)[] currentFile, const(char[])[] includeDirs, creek.driver.Dialect dialect) @trusted {
+	if (cache.store is null || spec.length < 3 || cache.activeDepth >= maxHeaderPromotionDepth)
+		return ecrs.registry.invalidEntity;
+	creek.preprocess.ResolvedHeaderFile resolved;
+	scope(exit) creek.preprocess.freeResolvedHeaderFile(resolved);
+	if (!creek.preprocess.resolveHeaderSpec(spec, currentFile, includeDirs, resolved))
+		return ecrs.registry.invalidEntity;
+
+	const canonical = fp.string.slice(resolved.canonicalPath);
+	creek.preprocess_macro.MacroTable emptyMacros;
+	scope(exit) creek.preprocess_macro.free(emptyMacros);
+	immutable existing = findMatchingCachedHeader(cache, canonical, dialect, emptyMacros);
+	if (existing != ecrs.registry.invalidEntity) {
+		++cache.cacheHits;
+		return existing;
+	}
+	if (fp.string.size(cache.diskCacheDir) > 0) {
+		immutable fromDisk = tryLoadDiskCachedHeader(cache, canonical, resolved.textSlice, dialect, emptyMacros);
+		if (fromDisk != ecrs.registry.invalidEntity) return fromDisk;
+	}
+
+	++cache.activeDepth;
+	scope(exit) --cache.activeDepth;
+	creek.preprocess.PreprocessOptions childOptions;
+	childOptions.includeDirs = includeDirs;
+	childOptions.dialect = dialect;
+	childOptions.promoteHook = makePromoteHook(cache);
+	childOptions.tracking = creek.preprocess_macro.QueryTracking.recordExternal;
+	childOptions.startSearchIndex = resolved.searchIndex;
+
+	auto pre = creek.preprocess.preprocessSource(*cache.store, canonical, resolved.textSlice, childOptions, null);
+	scope(exit) creek.preprocess.free(pre);
+	if (!pre.ok) return ecrs.registry.invalidEntity;
+
+	const parsed = creek.syntax.grammar.parseInto(*cache.grammar, *cache.store, fp.string.slice(pre.output));
+	if (!parsed.ok) return ecrs.registry.invalidEntity;
+
+	immutable built = buildPromotedHeaderModule(cache, canonical, resolved.textSlice, dialect, pre, parsed.root);
+	return built.outcome == creek.preprocess.HeaderPromoteOutcome.promoted ? built.headerEntity : ecrs.registry.invalidEntity;
+}
+
+/// Promotes eligible Tier 1–4 macros from `macros` directly into `rootBlock` when emitting a standalone `.doir` module (`--emit-doir-module`).
+///
+/// Params:
+///   state = Emitter state for the standalone module.
+///   macros = Preprocessor macro table from the input header/source.
+///   rootBlock = Target DOIR root block receiving `export`ed constants/aliases/functions.
+///   sourcePath = Display/canonical path of the input header.
+///
+/// Returns: Count of promoted macro exports added to `rootBlock`.
+///
+/// Examples:
+/// ---
+/// static import creek.emit_state;
+/// static import creek.preprocess_macro;
+/// static import doir.core.builders;
+/// creek.emit_state.EmitState state;
+/// creek.preprocess_macro.MacroTable macros;
+/// doir.core.builders.BlockBuilder block;
+/// assert(promoteStandaloneModuleMacros(state, macros, block, "") == 0);
+/// ---
+size_t promoteStandaloneModuleMacros(ref creek.emit_state.EmitState state, ref creek.preprocess_macro.MacroTable macros, ref doir.core.builders.BlockBuilder rootBlock, const(char)[] sourcePath) @trusted {
+	if (state.store is null) return 0;
+	fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList;
+	scope(exit) freePromotedList(promotedList);
+	return promoteHeaderMacros(state, macros, rootBlock, sourcePath, promotedList);
+}
+
 /// Imports every promoted header recorded on `unitEntity`'s `ImportedHeaders` component into `state`.
 ///
 /// Params:

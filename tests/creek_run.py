@@ -382,6 +382,105 @@ def test_cxx_abi_crosslink(work_dir, cache_dir):
 			raise RuntimeError(f"C++ cross-link output mismatch: got {output!r}, expected {expected!r}")
 
 
+def test_import_and_emit_doir_module(work_dir, cache_dir):
+	"""Exercises `import "mod.doir"`, macro-free `import <stdio.h>` / `import "hdr.h"`, and `--emit-doir-module` round-tripping."""
+	interop_dir = TESTS_DIR / "creek" / "import_interop"
+	imp_bin_jit = work_dir / "import_case_jit"
+	imp_bin_mizu = work_dir / "import_case_mizu"
+	run_checked(
+		[str(CREEK), "--comptime-host=jit", "--module-root", str(cache_dir), str(interop_dir / "import_case.ck"), "-o", str(imp_bin_jit)],
+		work_dir,
+		"compile import_case.ck (jit)",
+	)
+	run_checked(
+		[str(CREEK), "--comptime-host=mizu", "--module-root", str(cache_dir), str(interop_dir / "import_case.ck"), "-o", str(imp_bin_mizu)],
+		work_dir,
+		"compile import_case.ck (mizu)",
+	)
+	if imp_bin_jit.read_bytes() != imp_bin_mizu.read_bytes():
+		raise RuntimeError("import_case H-Det mismatch between jit and mizu")
+	imp_out = run_checked([str(imp_bin_jit)], work_dir, "run import_case").stdout
+	if imp_out != "42 7 99 5 -1\n":
+		raise RuntimeError(f"import_case output mismatch: got {imp_out!r}")
+
+	gen_doir = work_dir / "generated_hdr.doir"
+	run_checked(
+		[str(CREEK), "--emit-doir-module", str(interop_dir / "clean_hdr.h"), "-o", str(gen_doir)],
+		work_dir,
+		"emit-doir-module clean_hdr.h",
+	)
+	gen_text = gen_doir.read_text(encoding="utf-8")
+	for token in ("export SECRET_MACRO", "export MODE_OK", "export hdr_add_one"):
+		if token not in gen_text:
+			raise RuntimeError(f"missing {token!r} in --emit-doir-module output:\n{gen_text}")
+
+	consumer_bin = work_dir / "doir_consumer_bin"
+	run_checked(
+		[str(CREEK), "-I", str(work_dir), "--module-root", str(cache_dir), str(interop_dir / "doir_consumer.ck"), "-o", str(consumer_bin)],
+		work_dir,
+		"compile doir_consumer.ck importing generated_hdr.doir",
+	)
+	consumer_out = run_checked([str(consumer_bin)], work_dir, "run doir_consumer").stdout
+	if consumer_out != "99 5 42\n":
+		raise RuntimeError(f"doir_consumer output mismatch: got {consumer_out!r}")
+
+
+def test_foreign_language_block(work_dir):
+	"""Verifies foreign `language \"glsl\" { ... }` blocks are preserved as `LanguageBlock` entities in `--emit-doir` output and reach DOIR's `I-Language` frontend lookup."""
+	foreign_src = TESTS_DIR / "creek" / "import_interop" / "foreign_lang.ck"
+	ir_out = run_checked([str(CREEK), "--emit-doir", str(foreign_src)], work_dir, "emit-doir foreign_lang.ck").stdout
+	if 'language "glsl"' not in ir_out or "vec4 shade(vec2 uv)" not in ir_out:
+		raise RuntimeError(f"foreign language block missing from DOIR IR:\n{ir_out}")
+	no_fe = subprocess.run([str(CREEK), str(foreign_src), "-o", str(work_dir / "foreign_bin")], cwd=work_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+	if no_fe.returncode == 0 or "glsl" not in (no_fe.stdout + no_fe.stderr):
+		raise RuntimeError(f"expected DOIR missing-frontend diagnostic for language \"glsl\": rc={no_fe.returncode} err={no_fe.stderr!r}")
+
+
+def test_creek_test_runner(work_dir, cache_dir):
+	"""Exercises `creek test` for passing, runtime-failing, and comptime-failing suites across both `jit` and `mizu`, plus production omission."""
+	ut_dir = TESTS_DIR / "creek" / "unittests"
+	pass_src = ut_dir / "pass_suite.ck"
+
+	for host in ("jit", "mizu"):
+		run_out = run_checked(
+			[str(CREEK), "test", f"--comptime-host={host}", "--module-root", str(cache_dir), str(pass_src)],
+			work_dir,
+			f"creek test pass_suite ({host})",
+		)
+		for line in ("PASS runtime math", "PASS [comptime] comptime math", "creek test: 2 passed, 0 failed"):
+			if line not in run_out.stdout:
+				raise RuntimeError(f"missing {line!r} in creek test ({host}) output:\n{run_out.stdout}")
+
+	# Production build must omit unittest blocks completely and run `main`.
+	prod_ir = run_checked([str(CREEK), "--emit-doir", str(pass_src)], work_dir, "emit-doir pass_suite production").stdout
+	if "_c_ut_" in prod_ir:
+		raise RuntimeError("production build leaked unittest declarations into DOIR IR")
+	prod_bin = work_dir / "pass_suite_prod"
+	run_checked([str(CREEK), "--module-root", str(cache_dir), str(pass_src), "-o", str(prod_bin)], work_dir, "compile pass_suite prod")
+	if run_checked([str(prod_bin)], work_dir, "run pass_suite_prod").stdout != "42\n":
+		raise RuntimeError("unexpected pass_suite production output")
+
+	fail_rt = subprocess.run(
+		[str(CREEK), "test", "--comptime-host=mizu", "--module-root", str(cache_dir), str(ut_dir / "fail_runtime.ck")],
+		cwd=work_dir,
+		stdout=subprocess.PIPE,
+		stderr=subprocess.PIPE,
+		text=True,
+	)
+	if fail_rt.returncode == 0 or "FAIL failing" not in fail_rt.stdout or "1 passed, 1 failed" not in fail_rt.stdout:
+		raise RuntimeError(f"unexpected fail_runtime result: rc={fail_rt.returncode} out={fail_rt.stdout!r} err={fail_rt.stderr!r}")
+
+	fail_ct = subprocess.run(
+		[str(CREEK), "test", "--comptime-host=mizu", "--module-root", str(cache_dir), str(ut_dir / "fail_comptime.ck")],
+		cwd=work_dir,
+		stdout=subprocess.PIPE,
+		stderr=subprocess.PIPE,
+		text=True,
+	)
+	if fail_ct.returncode == 0:
+		raise RuntimeError(f"expected comptime unittest failure to exit non-zero: out={fail_ct.stdout!r}")
+
+
 def test_cli_modes(work_dir):
 	"""Exercises `-E`, `-D`, `--syntax`, `--std=c23`, `--std=creek`, `__CREEK__` macros, and syntax failure exit codes."""
 	cli_dir = TESTS_DIR / "c23" / "cli"
@@ -419,6 +518,9 @@ def collect_cases():
 		for path in sorted(creek_dir.glob("*.ck")):
 			cases.append((f"creek/{path.name}", lambda work_dir, cache_dir, fixture_path=path: run_single_file_case(fixture_path, work_dir, cache_dir)))
 	cases.append(("creek/cxx_abi_crosslink", lambda work_dir, cache_dir: test_cxx_abi_crosslink(work_dir, cache_dir)))
+	cases.append(("creek/import_and_emit_doir_module", lambda work_dir, cache_dir: test_import_and_emit_doir_module(work_dir, cache_dir)))
+	cases.append(("creek/foreign_language_block", lambda work_dir, _cache_dir: test_foreign_language_block(work_dir)))
+	cases.append(("creek/creek_test_runner", lambda work_dir, cache_dir: test_creek_test_runner(work_dir, cache_dir)))
 	neg_dir = TESTS_DIR / "negative"
 	if neg_dir.is_dir():
 		for path in sorted(list(neg_dir.glob("*.c")) + list(neg_dir.glob("*.ck"))):

@@ -52,6 +52,7 @@ enum TypeKind : ubyte {
 	record, /// `struct` or `union`
 	function_, /// `(params...) -> returnType`
 	typeParam, /// Unbound comptime type parameter `T` inside a parameterized function
+	doirType, /// Direct DOIR type passthrough via `doir::` (such as `std.meta.entity`, `compiler.level`, `std.c_string`)
 }
 
 /// Evaluation stage constraint for a DOIR function type (`C-Call`, `C-Specialize`).
@@ -574,6 +575,43 @@ void markCxxClass(ref TypeTable table, TypeId recordId) {
 	table.entries[recordId].isCxxClass = true;
 }
 
+/// Returns or creates a canonical `TypeKind.doirType` entry mapping directly to DOIR type path `doirPath` (e.g. `"std.meta.entity"`).
+///
+/// Params:
+///   table = Type table.
+///   doirPath = Dot-separated DOIR type path.
+///
+/// Returns: Canonical `TypeId`, or `invalidType` on allocation refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable ent = makeDoirType(table, "std.meta.entity");
+/// assert(ent != invalidType);
+/// assert(makeDoirType(table, "std.meta.entity") == ent);
+/// ---
+TypeId makeDoirType(ref TypeTable table, const(char)[] doirPath) {
+	if (doirPath.length == 0) return invalidType;
+	foreach (index, ref entry; fp.dynarray.slice(table.entries)) {
+		if (entry.kind == TypeKind.doirType && fp.string.slice(entry.doirName) == doirPath)
+			return cast(TypeId) index;
+	}
+	const copy = fp.string.clone(doirPath);
+	if (copy.isNull) return invalidType;
+	CType created;
+	created.kind = TypeKind.doirType;
+	created.doirName = cast(fp.string.String) copy.get;
+	created.doirEmitted = true;
+	immutable id = cast(TypeId) fp.dynarray.size(table.entries);
+	if (!fp.dynarray.pushBack(table.entries, created)) {
+		fp.string.free(created.doirName);
+		return invalidType;
+	}
+	return id;
+}
+
 /// Looks up field index by `fieldName` inside `recordId`, or returns `fp.pointer.notFound`.
 ///
 /// Params:
@@ -1029,7 +1067,7 @@ TypeId complexElementType(ref const TypeTable table, TypeId complexId) {
 /// ---
 uint scalarBits(TypeKind kind) @safe {
 	final switch (kind) {
-		case TypeKind.void_, TypeKind.array, TypeKind.record, TypeKind.function_, TypeKind.vaList, TypeKind.type_, TypeKind.typeParam:
+		case TypeKind.void_, TypeKind.array, TypeKind.record, TypeKind.function_, TypeKind.vaList, TypeKind.type_, TypeKind.typeParam, TypeKind.doirType:
 			return 0;
 		case TypeKind.bool_, TypeKind.char_, TypeKind.schar, TypeKind.uchar:
 			return 8;
@@ -1209,7 +1247,7 @@ doir.core.strings.StringId ensureDoirType(ref TypeTable table, TypeId id, ref do
 size_t typeSizeBytes(ref const TypeTable table, TypeId id, size_t depth = 0) {
 	if (depth >= 64 || id >= fp.dynarray.size(table.entries)) return 0;
 	const entry = &table.entries[id];
-	if (entry.kind == TypeKind.pointer) return 8;
+	if (entry.kind == TypeKind.pointer || entry.kind == TypeKind.doirType) return 8;
 	if (entry.kind == TypeKind.vaList) return 24;
 	if (entry.kind == TypeKind.array)
 		return (entry.arraySize == 0 ? 1 : entry.arraySize) * typeSizeBytes(table, entry.inner, depth + 1);
@@ -1238,7 +1276,7 @@ size_t typeSizeBytes(ref const TypeTable table, TypeId id, size_t depth = 0) {
 size_t typeAlignBytes(ref const TypeTable table, TypeId id, size_t depth = 0) {
 	if (depth >= 64 || id >= fp.dynarray.size(table.entries)) return 1;
 	const entry = &table.entries[id];
-	if (entry.kind == TypeKind.pointer || entry.kind == TypeKind.vaList) return 8;
+	if (entry.kind == TypeKind.pointer || entry.kind == TypeKind.vaList || entry.kind == TypeKind.doirType) return 8;
 	if (entry.kind == TypeKind.complexFloat) return 4;
 	if (entry.kind == TypeKind.complexDouble) return 8;
 	if (entry.kind == TypeKind.complexLdouble || entry.kind == TypeKind.ldouble || entry.kind == TypeKind.int128 || entry.kind == TypeKind.uint128) return 16;

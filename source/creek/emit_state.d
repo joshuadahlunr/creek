@@ -51,6 +51,7 @@ enum SymbolKind : ubyte {
 	comptimeParam, /// Unbound `comptime` scalar parameter inside a DOIR-specialized function (`N`).
 	typeParam, /// Unbound `comptime type` / `auto type` parameter inside a DOIR-specialized function (`T`).
 	typeConstructor, /// Creek `comptime type` function constructing concrete types (`Vec(T)`).
+	doirSymbol, /// Raw DOIR declaration exposed from `language "doir" { ... }` or `import`.
 }
 
 /// One typed C23 rvalue or lvalue produced while lowering an expression into DOIR.
@@ -129,11 +130,11 @@ struct UsingBinding {
 	size_t targetNamespace = 0; /// Owning namespace index in `EmitState.namespaces`.
 }
 
-/// One Creek namespace (`namespace a::b { ... }`, `CK-Namespace`, `R-Merge`).
+/// One Creek namespace (`namespace a::b { ... }`, `CK-Namespace`, `R-Merge`, or virtual `doir::` / imported `.doir` passthrough).
 struct NamespaceEntry {
 	fp.string.String name; /// Leaf segment identifier (empty for global root `0`); owned.
 	fp.string.String fullPath; /// Canonical `::`-joined path (empty for global root `0`); owned.
-	fp.string.String doirPath; /// Dot-joined DOIR namespace path (empty for global root `0`); owned.
+	fp.string.String doirPath; /// Dot-joined DOIR namespace path (empty for global root `0` or root `doir::`); owned.
 	size_t parentIndex = 0; /// Parent namespace index (`0` for root and top-level namespaces).
 	ecrs.registry.EntityId doirBlock = ecrs.registry.invalidEntity; /// DOIR `namespace` block entity.
 	fp.dynarray.DynamicArray!SymbolEntry symbols; /// Declared symbols inside this namespace; owned.
@@ -142,6 +143,14 @@ struct NamespaceEntry {
 	fp.dynarray.DynamicArray!NamespaceAlias aliases; /// Namespace aliases declared in this namespace; owned.
 	fp.dynarray.DynamicArray!size_t usedNamespaces; /// `using namespace` directives in this namespace; owned.
 	fp.dynarray.DynamicArray!UsingBinding usingBindings; /// `using a::b::x;` declarations in this namespace; owned.
+	bool isDoirPassthrough = false; /// True for built-in `doir::` and `import "mod.doir"` namespaces mapping `::` directly to DOIR `.` paths.
+}
+
+/// One lowered `unittest` or `comptime unittest` entry recorded for `creek test` execution (`CK-Unittest`).
+struct UnittestRecord {
+	fp.string.String displayName; /// Human-readable test name; owned.
+	fp.string.String runnerDoirName; /// Zero-arg DOIR runner function returning failure count (`""` for `comptime unittest`); owned.
+	bool isComptime = false; /// True for `comptime unittest` evaluated during DOIR comptime.
 }
 
 /// One lexical scope frame (file scope at depth 0, block/function scopes above).
@@ -279,6 +288,11 @@ struct EmitState {
 	fp.dynarray.DynamicArray!(fp.string.String) definedAcrossUnits; /// External-linkage symbols defined by any TU in a multi-TU link; owned.
 	fp.dynarray.DynamicArray!(fp.string.String) materializedExterns; /// Root-level external symbols already emitted into `rootBlock`; owned.
 	fp.dynarray.DynamicArray!TypeCtorInstance typeCtorInstances; /// Memoized `comptime type` constructor instantiations; owned.
+	fp.dynarray.DynamicArray!UnittestRecord unittests; /// Registered `unittest` / `comptime unittest` cases when `includeUnittests` is true; owned.
+	doir.core.positions.Positions* positions = null; /// Shared DOIR position table for `language "doir" { ... }` parsing; borrowed.
+	void* headerCachePtr = null; /// Opaque pointer to active `creek.headers.HeaderModuleCache` for macro-free `import <hdr.h>`; borrowed.
+	const(char[])[] includeDirs; /// User `-I` include directories forwarded for `import <hdr.h>` / `import "hdr.h"`.
+	const(char)[] currentSourcePath; /// Display path of the translation unit currently being lowered.
 	fp.string.String preludeDir; /// Discovered DOIR prelude directory for mid-frontend `creek.comptime_eval`; owned.
 	fp.string.String moduleRoot; /// Optional `--module-root` directory forwarded to `creek.comptime_eval`; owned.
 	fp.string.String modulePrefix; /// Qualified DOIR namespace prefix when emitting a promoted header module; owned.
@@ -296,6 +310,7 @@ struct EmitState {
 	uint activeDynamicLoopId = 0; /// Current dynamic collecting loop id (`0` outside dynamic collecting loops).
 	EmitMode mode = EmitMode.executable; /// Active target artifact mode.
 	doir.core.comptime.ComptimeHost comptimeHost = doir.core.comptime.ComptimeHost.auto_; /// Active DOIR comptime host (`auto_`, `jit`, or `mizu`).
+	bool includeUnittests = false; /// True during `creek test` builds (`CK-Unittest`); false omits all `unittest` blocks.
 	bool inFunction = false; /// True while lowering a function body.
 	bool inParameterizedFn = false; /// True while lowering a DOIR-specialized parameterized function body (`C-Specialize`).
 	bool inComptimeExpr = false; /// True while lowering an expression inside a comptime-only context.
@@ -366,7 +381,19 @@ bool initializeEmitState(ref EmitState state, ref ecrs.context.Context store, re
 	state.mode = mode;
 	NamespaceEntry rootNs;
 	rootNs.doirBlock = rootBlock.block;
-	if (!fp.dynarray.pushBack(state.namespaces, rootNs) || !pushScope(state)) {
+	NamespaceEntry doirNs;
+	const doirName = fp.string.clone("doir");
+	const doirFull = fp.string.clone("doir");
+	if (doirName.isNull || doirFull.isNull) {
+		if (!doirName.isNull) { auto owned = cast(fp.string.String) doirName.get; fp.string.free(owned); }
+		if (!doirFull.isNull) { auto owned = cast(fp.string.String) doirFull.get; fp.string.free(owned); }
+		free(state);
+		return false;
+	}
+	doirNs.name = cast(fp.string.String) doirName.get;
+	doirNs.fullPath = cast(fp.string.String) doirFull.get;
+	doirNs.isDoirPassthrough = true;
+	if (!fp.dynarray.pushBack(state.namespaces, rootNs) || !fp.dynarray.pushBack(state.namespaces, doirNs) || !pushScope(state)) {
 		free(state);
 		return false;
 	}
@@ -456,6 +483,11 @@ void free(ref EmitState state) {
 		fp.dynarray.free(inst.argValues);
 	}
 	fp.dynarray.free(state.typeCtorInstances);
+	foreach (ref item; fp.dynarray.slice(state.unittests)) {
+		fp.string.free(item.displayName);
+		fp.string.free(item.runnerDoirName);
+	}
+	fp.dynarray.free(state.unittests);
 	fp.string.free(state.preludeDir);
 	fp.string.free(state.moduleRoot);
 	fp.string.free(state.modulePrefix);
@@ -953,6 +985,41 @@ bool importHeaderExports(ref EmitState state, ref const HeaderExports exports) {
 		SymbolEntry copy;
 		if (!cloneSymbolEntry(item, copy)) return failEmit(state, "out of memory importing header symbol");
 		if (registerSymbol(state, copy) is null) return false;
+	}
+	return true;
+}
+
+/// Imports every typedef, tag, and symbol from a promoted header's `HeaderExports` into Creek namespace `targetNs` (`CK-Import`).
+///
+/// Params:
+///   state = Destination emitter state.
+///   exports = Export summary of the promoted header module.
+///   targetNs = Destination namespace index in `state.namespaces`.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// HeaderExports empty;
+/// assert(importHeaderExportsIntoNamespace(state, empty, 0));
+/// ---
+bool importHeaderExportsIntoNamespace(ref EmitState state, ref const HeaderExports exports, size_t targetNs) {
+	if (targetNs == 0 || targetNs >= fp.dynarray.size(state.namespaces))
+		return importHeaderExports(state, exports);
+	auto nsEntry = &state.namespaces[targetNs];
+	foreach (ref item; fp.dynarray.slice(exports.typedefs))
+		if (!registerTypedefInto(state, nsEntry.typedefs, fp.string.slice(item.name), item.typeId, item.qualifiers))
+			return false;
+	foreach (ref item; fp.dynarray.slice(exports.tags))
+		if (!registerTagInto(state, nsEntry.tags, fp.string.slice(item.name), item.typeId))
+			return false;
+	foreach (ref item; fp.dynarray.slice(exports.symbols)) {
+		SymbolEntry copy;
+		if (!cloneSymbolEntry(item, copy)) return failEmit(state, "out of memory importing header symbol into namespace");
+		if (registerSymbolInto(state, nsEntry.symbols, copy) is null) return false;
 	}
 	return true;
 }
@@ -1517,6 +1584,8 @@ doir.core.strings.StringId emitConvert(ref EmitState state, doir.core.strings.St
 	immutable destDoirType = emitTypeName(state, toType);
 	if (destDoirType == doir.core.strings.refused) return doir.core.strings.refused;
 
+	if (fromKind == creek.types.TypeKind.doirType || toKind == creek.types.TypeKind.doirType)
+		return emitDoirTypeConvert(state, sourceName, fromType, toType, destDoirType);
 	if (fromKind == creek.types.TypeKind.typeParam || toKind == creek.types.TypeKind.typeParam)
 		return emitUnaryCall(state, destDoirType, "creek.ops.poly_convert", sourceName);
 	if (creek.types.isComplexKind(fromKind) || creek.types.isComplexKind(toKind))
@@ -1547,6 +1616,40 @@ doir.core.strings.StringId emitConvert(ref EmitState state, doir.core.strings.St
 	if (fromBits == toBits) return emitUnaryCall(state, destDoirType, "std.reinterpret_bits", sourceName);
 	if (fromBits < toBits) return emitUnaryCall(state, destDoirType, "std.numbers.widen", sourceName);
 	return emitUnaryCall(state, destDoirType, "std.numbers.truncate", sourceName);
+}
+
+private doir.core.strings.StringId emitDoirTypeConvert(ref EmitState state, doir.core.strings.StringId sourceName, creek.types.TypeId fromType, creek.types.TypeId toType, doir.core.strings.StringId destDoirType) {
+	const fromInfo = creek.types.typeOf(*state.types, fromType);
+	const toInfo = creek.types.typeOf(*state.types, toType);
+	if (fromInfo.kind == creek.types.TypeKind.doirType && toInfo.kind == creek.types.TypeKind.doirType)
+		return fp.string.slice(fromInfo.doirName) == fp.string.slice(toInfo.doirName)
+			? sourceName
+			: emitUnaryCall(state, destDoirType, "std.reinterpret_bits", sourceName);
+	if (fromInfo.kind == creek.types.TypeKind.doirType && creek.types.isIntegerKind(toInfo.kind)) {
+		const fromDoir = fp.string.slice(fromInfo.doirName);
+		if (fromDoir == "std.numbers.u1" || fromDoir == "machine.u1")
+			return emitUnaryCall(state, destDoirType, "std.numbers.widen", sourceName);
+		immutable toBits = creek.types.scalarBits(toInfo.kind);
+		if (fromDoir == "std.pointer_sized" || fromDoir == "compiler.u64" || fromDoir == "compiler.pointer_sized" || fromDoir == "std.numbers.u64" || fromDoir == "std.numbers.i64") {
+			if (toBits == 64) return emitUnaryCall(state, destDoirType, "std.reinterpret_bits", sourceName);
+			if (toBits < 64) return emitUnaryCall(state, destDoirType, "std.numbers.truncate", sourceName);
+			return emitUnaryCall(state, destDoirType, "std.numbers.widen", sourceName);
+		}
+		return sourceName;
+	}
+	if (toInfo.kind == creek.types.TypeKind.doirType && creek.types.isIntegerKind(fromInfo.kind)) {
+		const toDoir = fp.string.slice(toInfo.doirName);
+		if (toDoir == "std.numbers.u1" || toDoir == "machine.u1")
+			return emitToU1(state, sourceName, fromType);
+		immutable fromBits = creek.types.scalarBits(fromInfo.kind);
+		if (toDoir == "std.pointer_sized" || toDoir == "compiler.u64" || toDoir == "compiler.pointer_sized" || toDoir == "std.numbers.u64" || toDoir == "std.numbers.i64") {
+			if (fromBits == 64) return emitUnaryCall(state, destDoirType, "std.reinterpret_bits", sourceName);
+			if (fromBits < 64) return emitUnaryCall(state, destDoirType, "std.numbers.widen", sourceName);
+			return emitUnaryCall(state, destDoirType, "std.numbers.truncate", sourceName);
+		}
+		return sourceName;
+	}
+	return sourceName;
 }
 
 /// Converts a C scalar `sourceName` of type `typeId` into a DOIR `std.numbers.u1` truthiness flag (`val != 0`).
@@ -1587,6 +1690,13 @@ doir.core.strings.StringId emitConvert(ref EmitState state, doir.core.strings.St
 doir.core.strings.StringId emitToU1(ref EmitState state, doir.core.strings.StringId sourceName, creek.types.TypeId typeId) {
 	immutable u1Type = doir.core.strings.intern(*state.strings, "std.numbers.u1");
 	immutable kind = creek.types.typeOf(*state.types, typeId).kind;
+	if (kind == creek.types.TypeKind.doirType) {
+		const dName = fp.string.slice(creek.types.typeOf(*state.types, typeId).doirName);
+		if (dName == "std.numbers.u1" || dName == "machine.u1") return sourceName;
+		if (dName == "std.pointer_sized" || dName == "compiler.u64" || dName == "compiler.pointer_sized")
+			return emitUnaryCall(state, u1Type, "creek.ops.int_to_u1", sourceName);
+		return sourceName;
+	}
 	if (creek.types.isComplexKind(kind)) {
 		immutable elemType = creek.types.complexElementType(*state.types, typeId);
 		immutable elemDoir = creek.types.ensureDoirType(*state.types, elemType, state.typesBlock, *state.strings);

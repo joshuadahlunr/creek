@@ -5,6 +5,7 @@ static import creek.driver;
 static import creek.emit_comptime;
 static import creek.emit_expr;
 static import creek.emit_init;
+static import creek.emit_interop;
 static import creek.emit_ns;
 static import creek.emit_state;
 static import creek.emit_types;
@@ -612,6 +613,12 @@ private bool emitExternalDeclaration(ref creek.emit_state.EmitState state, ecrs.
 			return creek.emit_ns.emitNamespaceDeclaration(state, child, 0);
 		if (childRule == rules.usingDeclaration)
 			return creek.emit_ns.emitUsingDeclaration(state, child, 0);
+		if (childRule == rules.importDeclaration)
+			return creek.emit_interop.emitImportDeclaration(state, child);
+		if (childRule == rules.languageBlock)
+			return creek.emit_interop.emitLanguageBlock(state, child, 0);
+		if (childRule == rules.unittestDeclaration)
+			return creek.emit_interop.emitUnittestDeclaration(state, child);
 		if (childRule == rules.comptimeTopItem)
 			return creek.emit_comptime.emitComptimeTopItem(state, child, 0);
 		if (childRule == rules.staticAssertDeclaration)
@@ -758,7 +765,9 @@ private bool registerFunctionPrototype(ref creek.emit_state.EmitState state, ref
 	entry.hasCustomLinkName = attrs.hasLinkName;
 	if (state.mode == creek.emit_state.EmitMode.headerModule) {
 		entry.moduleBlock = state.rootBlock.block;
-		const qualified = fp.string.joined(fp.string.slice(state.modulePrefix), ".", nameSlice);
+		const qualified = fp.string.size(state.modulePrefix) > 0
+			? fp.string.joined(fp.string.slice(state.modulePrefix), ".", nameSlice)
+			: fp.string.clone(nameSlice);
 		if (qualified.isNull) {
 			creek.emit_state.freeSymbolEntry(entry);
 			return creek.emit_state.failEmit(state, "out of memory building qualified header symbol name");
@@ -802,7 +811,9 @@ private bool registerExternGlobal(ref creek.emit_state.EmitState state, ref cons
 	entry.isAtomic = (cast(ubyte) topQuals & cast(ubyte) creek.types.PointerQualifiers.atomic_) != 0;
 	if (state.mode == creek.emit_state.EmitMode.headerModule) {
 		entry.moduleBlock = state.rootBlock.block;
-		const qualified = fp.string.joined(fp.string.slice(state.modulePrefix), ".", nameSlice);
+		const qualified = fp.string.size(state.modulePrefix) > 0
+			? fp.string.joined(fp.string.slice(state.modulePrefix), ".", nameSlice)
+			: fp.string.clone(nameSlice);
 		if (qualified.isNull) {
 			creek.emit_state.freeSymbolEntry(entry);
 			return creek.emit_state.failEmit(state, "out of memory building qualified extern global name");
@@ -968,7 +979,7 @@ private bool emitFunctionDefinition(ref creek.emit_state.EmitState state, ecrs.r
 		return registerTypeConstructorSymbol(state, nameSlice, fnType, fnDefNode);
 	if (spec.isComptime)
 		fnType = creek.types.withFunctionStage(*state.types, fnType, creek.types.FunctionStage.alwaysComptime);
-	if (state.mode == creek.emit_state.EmitMode.headerModule)
+	if (state.mode == creek.emit_state.EmitMode.headerModule && fp.string.size(state.modulePrefix) > 0)
 		return registerFunctionPrototype(state, spec, nameSlice, fnType, fnDefNode, attrs);
 
 	creek.types.TypeId methodRecord = creek.types.invalidType;
@@ -1011,7 +1022,9 @@ private bool emitDefinedFunctionBlock(ref creek.emit_state.EmitState state, ref 
 	if (fnBlock.block == ecrs.registry.invalidEntity)
 		return creek.emit_state.failEmit(state, "out of memory emitting function body block");
 	immutable isParamFn = creek.types.isParameterizedFunction(*state.types, fnType);
-	if (!spec.isStatic && !isParamFn && !spec.isComptime && state.mode == creek.emit_state.EmitMode.objectFile) {
+	immutable isStandaloneMod = state.mode == creek.emit_state.EmitMode.headerModule && fp.string.size(state.modulePrefix) == 0;
+	if ((!spec.isStatic && !isParamFn && !spec.isComptime && (state.mode == creek.emit_state.EmitMode.objectFile || isStandaloneMod))
+		|| (isStandaloneMod && !isParamFn && (spec.isComptime || spec.isInline))) {
 		if (!doir.core.builders.addFlags(*state.store, fnBlock.block, doir.core.components.ast.Flags.Export))
 			return creek.emit_state.failEmit(state, "out of memory marking function Export");
 	}
@@ -1286,6 +1299,8 @@ private bool emitBlockItem(ref creek.emit_state.EmitState state, ecrs.registry.E
 		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
 		if (rule == rules.usingDeclaration) return creek.emit_ns.emitUsingDeclaration(state, child, depth + 1);
 		if (rule == rules.namespaceDeclaration) return creek.emit_ns.emitNamespaceDeclaration(state, child, depth + 1);
+		if (rule == rules.importDeclaration) return creek.emit_interop.emitImportDeclaration(state, child);
+		if (rule == rules.languageBlock) return creek.emit_interop.emitLanguageBlock(state, child, depth + 1);
 		if (rule == rules.declaration) return emitLocalDeclaration(state, child, depth + 1);
 		if (rule == rules.standaloneTypeDefinition)
 			return creek.emit_types.resolveStandaloneTypeDef(state, child, depth + 1) != creek.types.invalidType;
@@ -1305,6 +1320,8 @@ private bool emitStatement(ref creek.emit_state.EmitState state, ecrs.registry.E
 
 	if (rule == rules.usingDeclaration) return creek.emit_ns.emitUsingDeclaration(state, node, depth + 1);
 	if (rule == rules.namespaceDeclaration) return creek.emit_ns.emitNamespaceDeclaration(state, node, depth + 1);
+	if (rule == rules.importDeclaration) return creek.emit_interop.emitImportDeclaration(state, node);
+	if (rule == rules.languageBlock) return creek.emit_interop.emitLanguageBlock(state, node, depth + 1);
 	if (rule == rules.comptimeStatement) return creek.emit_comptime.emitComptimeStatement(state, node, depth + 1);
 	if (rule == rules.deferStatement) return emitDeferStatement(state, node, depth + 1);
 	if (rule == rules.blockExpression) return emitBlockBody(state, node, false, depth + 1);

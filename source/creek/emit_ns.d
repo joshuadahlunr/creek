@@ -100,7 +100,7 @@ bool emitNamespaceDeclaration(ref creek.emit_state.EmitState state, ecrs.registr
 	const pathText = creek.emit_types.extractIdentifierText(state, qualNode);
 	if (aliasIdent != ecrs.registry.invalidEntity && !fp.string.contains(raw, "{")) {
 		const aliasName = creek.emit_types.extractIdentifierText(state, aliasIdent);
-		immutable targetNs = resolveNamespacePath(state, pathText);
+		immutable targetNs = resolveNamespacePathOrPassthrough(state, pathText);
 		if (targetNs == fp.pointer.notFound)
 			return creek.emit_state.failEmit(state, "unknown target namespace in `namespace` alias");
 		return registerNamespaceAlias(state, aliasName, targetNs);
@@ -158,7 +158,7 @@ bool emitUsingDeclaration(ref creek.emit_state.EmitState state, ecrs.registry.En
 	const pathText = creek.emit_types.extractIdentifierText(state, qualNode);
 
 	if (isUsingNamespaceForm(raw)) {
-		immutable targetNs = resolveNamespacePath(state, pathText);
+		immutable targetNs = resolveNamespacePathOrPassthrough(state, pathText);
 		if (targetNs == fp.pointer.notFound)
 			return creek.emit_state.failEmit(state, "unknown namespace in `using namespace` directive");
 		return registerUsedNamespace(state, targetNs);
@@ -168,10 +168,10 @@ bool emitUsingDeclaration(ref creek.emit_state.EmitState state, ecrs.registry.En
 	const(char)[] leaf;
 	if (!splitQualifiedTail(pathText, prefix, leaf))
 		return creek.emit_state.failEmit(state, "`using` declaration requires a qualified name");
-	immutable targetNs = prefix.length == 0 ? 0 : resolveNamespacePath(state, prefix);
+	immutable targetNs = prefix.length == 0 ? 0 : resolveNamespacePathOrPassthrough(state, prefix);
 	if (targetNs == fp.pointer.notFound)
 		return creek.emit_state.failEmit(state, "unknown namespace in `using` declaration");
-	if (!namespaceDefinesName(state, targetNs, leaf))
+	if (!state.namespaces[targetNs].isDoirPassthrough && !namespaceDefinesName(state, targetNs, leaf))
 		return creek.emit_state.failEmit(state, "target symbol or type not found in `using` declaration");
 	return registerUsingBinding(state, leaf, targetNs);
 }
@@ -202,6 +202,142 @@ fp.string.String buildQualifiedDoirName(ref const creek.emit_state.EmitState sta
 	const nsDoir = fp.string.slice(state.namespaces[ownerNs].doirPath);
 	const joined = fp.string.joined(nsDoir, ".", leafName);
 	return joined.isNull ? fp.string.String.init : cast(fp.string.String) joined.get;
+}
+
+/// Opens or creates a Creek namespace `name` under `state.currentNamespace` (for macro-free `import <hdr.h> as ns;`).
+///
+/// Params:
+///   state = Emitter state.
+///   name = Leaf namespace identifier.
+///
+/// Returns: Namespace index in `state.namespaces`, or `fp.pointer.notFound` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.emit_state;
+/// static import fp.pointer;
+/// creek.emit_state.EmitState state;
+/// assert(openCreekNamespaceAtCurrent(state, "") == fp.pointer.notFound);
+/// ---
+size_t openCreekNamespaceAtCurrent(ref creek.emit_state.EmitState state, const(char)[] name) @trusted {
+	if (name.length == 0 || state.store is null) return fp.pointer.notFound;
+	return getOrCreateNamespace(state, state.currentNamespace, name);
+}
+
+/// Registers a virtual DOIR passthrough namespace `aliasName` mapping `aliasName::x` directly to `<doirRootPath>.x` (for `import "mod.doir" as ns;`).
+///
+/// Params:
+///   state = Emitter state.
+///   aliasName = Creek namespace identifier visible in the current scope.
+///   doirRootPath = DOIR namespace path backing this import.
+///
+/// Returns: Namespace index in `state.namespaces`, or `fp.pointer.notFound` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.emit_state;
+/// static import fp.pointer;
+/// creek.emit_state.EmitState state;
+/// assert(registerDoirPassthroughNamespace(state, "", "") == fp.pointer.notFound);
+/// ---
+size_t registerDoirPassthroughNamespace(ref creek.emit_state.EmitState state, const(char)[] aliasName, const(char)[] doirRootPath) {
+	if (aliasName.length == 0) return fp.pointer.notFound;
+	immutable parentIdx = state.currentNamespace;
+	foreach (index, ref existing; fp.dynarray.slice(state.namespaces)) {
+		if (index != 0 && existing.parentIndex == parentIdx && fp.string.slice(existing.name) == aliasName) {
+			existing.isDoirPassthrough = true;
+			fp.string.free(existing.doirPath);
+			const pathCopy = fp.string.clone(doirRootPath);
+			if (!pathCopy.isNull) existing.doirPath = cast(fp.string.String) pathCopy.get;
+			return index;
+		}
+	}
+	creek.emit_state.NamespaceEntry created;
+	created.parentIndex = parentIdx;
+	created.isDoirPassthrough = true;
+	const nameCopy = fp.string.clone(aliasName);
+	const fullCopy = fp.string.clone(aliasName);
+	const doirCopy = fp.string.clone(doirRootPath);
+	if (nameCopy.isNull || fullCopy.isNull || doirCopy.isNull) {
+		if (!nameCopy.isNull) { auto owned = cast(fp.string.String) nameCopy.get; fp.string.free(owned); }
+		if (!fullCopy.isNull) { auto owned = cast(fp.string.String) fullCopy.get; fp.string.free(owned); }
+		if (!doirCopy.isNull) { auto owned = cast(fp.string.String) doirCopy.get; fp.string.free(owned); }
+		return fp.pointer.notFound;
+	}
+	created.name = cast(fp.string.String) nameCopy.get;
+	created.fullPath = cast(fp.string.String) fullCopy.get;
+	created.doirPath = cast(fp.string.String) doirCopy.get;
+	immutable newIdx = fp.dynarray.size(state.namespaces);
+	if (!fp.dynarray.pushBack(state.namespaces, created)) {
+		fp.string.free(created.name);
+		fp.string.free(created.fullPath);
+		fp.string.free(created.doirPath);
+		return fp.pointer.notFound;
+	}
+	return newIdx;
+}
+
+/// Resolves `identText` through built-in `doir::`, `namespace alias = doir::...`, `using`, or `import "mod.doir"` passthrough namespaces into a dot-separated DOIR path.
+///
+/// Params:
+///   state = Emitter state.
+///   identText = Qualified or unqualified Creek identifier text.
+///   doirDotOut = Output string receiving the mapped DOIR path when matched.
+///
+/// Returns: True if `identText` resolves to a DOIR passthrough path, or false otherwise.
+///
+/// Examples:
+/// ---
+/// static import creek.emit_state;
+/// static import fp.string;
+/// creek.emit_state.EmitState state;
+/// fp.string.String mapped;
+/// scope(exit) fp.string.free(mapped);
+/// assert(!resolveDoirPassthroughPath(state, "plain", mapped));
+/// ---
+bool resolveDoirPassthroughPath(ref const creek.emit_state.EmitState state, const(char)[] identText, ref fp.string.String doirDotOut) {
+	fp.string.free(doirDotOut);
+	if (identText.length == 0 || fp.dynarray.size(state.namespaces) == 0) return false;
+	if (fp.string.contains(identText, "::"))
+		return resolveQualifiedDoirPassthrough(state, identText, doirDotOut);
+	immutable depth = fp.dynarray.size(state.scopes);
+	for (size_t index = depth; index > 0; --index) {
+		const frame = &fp.dynarray.slice(state.scopes)[index - 1];
+		foreach (ref item; fp.dynarray.slice(frame.usingBindings)) {
+			if (fp.string.slice(item.name) == identText && item.targetNamespace < fp.dynarray.size(state.namespaces) && state.namespaces[item.targetNamespace].isDoirPassthrough)
+				return joinDoirPassthroughLeaf(fp.string.slice(state.namespaces[item.targetNamespace].doirPath), identText, doirDotOut);
+		}
+		foreach (nsIdx; fp.dynarray.slice(frame.usedNamespaces)) {
+			if (nsIdx < fp.dynarray.size(state.namespaces) && state.namespaces[nsIdx].isDoirPassthrough)
+				return joinDoirPassthroughLeaf(fp.string.slice(state.namespaces[nsIdx].doirPath), identText, doirDotOut);
+		}
+	}
+	return false;
+}
+
+/// Resolves `identText` as a `doir::` passthrough type (`doir::std::meta::entity`, `doir::compiler::level`, `doir::std::c_string`, etc.) into a canonical `TypeKind.doirType`.
+///
+/// Params:
+///   state = Emitter state.
+///   identText = Qualified or unqualified type identifier.
+///
+/// Returns: Canonical `TypeId`, or `creek.types.invalidType` if not a DOIR type.
+///
+/// Examples:
+/// ---
+/// static import creek.emit_state;
+/// static import creek.types;
+/// creek.emit_state.EmitState state;
+/// assert(lookupDoirPassthroughType(state, "int") == creek.types.invalidType);
+/// ---
+creek.types.TypeId lookupDoirPassthroughType(ref creek.emit_state.EmitState state, const(char)[] identText) {
+	fp.string.String doirPath;
+	scope(exit) fp.string.free(doirPath);
+	if (!resolveDoirPassthroughPath(state, identText, doirPath))
+		return creek.types.invalidType;
+	const full = fp.string.slice(doirPath);
+	if (!isKnownDoirTypePath(full)) return creek.types.invalidType;
+	return creek.types.makeDoirType(*state.types, full);
 }
 
 
@@ -911,6 +1047,127 @@ private size_t resolveNamespacePath(ref const creek.emit_state.EmitState state, 
 		pos = end < pathText.length ? end + 2 : pathText.length;
 	}
 	return cursor;
+}
+
+private size_t resolveNamespacePathOrPassthrough(ref creek.emit_state.EmitState state, const(char)[] pathText) {
+	if (pathText.length == 0) return fp.pointer.notFound;
+	bool rooted = false;
+	size_t pos = 0;
+	if (fp.string.startsWith(pathText, "::")) { rooted = true; pos = 2; }
+	size_t colonPos = pos;
+	while (colonPos + 1 < pathText.length && !(pathText[colonPos] == ':' && pathText[colonPos + 1] == ':')) ++colonPos;
+	immutable firstEnd = (colonPos + 1 < pathText.length && pathText[colonPos] == ':' && pathText[colonPos + 1] == ':') ? colonPos : pathText.length;
+	const firstSeg = pathText[pos .. firstEnd];
+	if (firstSeg.length == 0) return fp.pointer.notFound;
+
+	size_t cursor = rooted ? findChildNamespace(state, 0, firstSeg) : resolveFirstNamespaceSegment(state, firstSeg);
+	if (cursor == fp.pointer.notFound) return fp.pointer.notFound;
+
+	pos = firstEnd < pathText.length ? firstEnd + 2 : pathText.length;
+	while (pos < pathText.length) {
+		size_t nextSep = pos;
+		while (nextSep + 1 < pathText.length && !(pathText[nextSep] == ':' && pathText[nextSep + 1] == ':')) ++nextSep;
+		immutable end = (nextSep + 1 < pathText.length && pathText[nextSep] == ':' && pathText[nextSep + 1] == ':') ? nextSep : pathText.length;
+		const segment = pathText[pos .. end];
+		if (state.namespaces[cursor].isDoirPassthrough) {
+			cursor = getOrCreatePassthroughChild(state, cursor, segment);
+		} else {
+			cursor = findChildNamespace(state, cursor, segment);
+		}
+		if (cursor == fp.pointer.notFound) return fp.pointer.notFound;
+		pos = end < pathText.length ? end + 2 : pathText.length;
+	}
+	return cursor;
+}
+
+private size_t getOrCreatePassthroughChild(ref creek.emit_state.EmitState state, size_t parentIdx, const(char)[] segment) {
+	immutable existing = findChildNamespace(state, parentIdx, segment);
+	if (existing != fp.pointer.notFound) return existing;
+	creek.emit_state.NamespaceEntry created;
+	created.parentIndex = parentIdx;
+	created.isDoirPassthrough = true;
+	const nameCopy = fp.string.clone(segment);
+	const parentDoir = fp.string.slice(state.namespaces[parentIdx].doirPath);
+	const doirJoined = parentDoir.length == 0 ? fp.string.clone(segment) : fp.string.joined(parentDoir, ".", segment);
+	const fullJoined = fp.string.joined(fp.string.slice(state.namespaces[parentIdx].fullPath), "::", segment);
+	if (nameCopy.isNull || doirJoined.isNull || fullJoined.isNull) {
+		if (!nameCopy.isNull) { auto owned = cast(fp.string.String) nameCopy.get; fp.string.free(owned); }
+		if (!doirJoined.isNull) { auto owned = cast(fp.string.String) doirJoined.get; fp.string.free(owned); }
+		if (!fullJoined.isNull) { auto owned = cast(fp.string.String) fullJoined.get; fp.string.free(owned); }
+		return fp.pointer.notFound;
+	}
+	created.name = cast(fp.string.String) nameCopy.get;
+	created.doirPath = cast(fp.string.String) doirJoined.get;
+	created.fullPath = cast(fp.string.String) fullJoined.get;
+	immutable newIdx = fp.dynarray.size(state.namespaces);
+	if (!fp.dynarray.pushBack(state.namespaces, created)) {
+		fp.string.free(created.name);
+		fp.string.free(created.doirPath);
+		fp.string.free(created.fullPath);
+		return fp.pointer.notFound;
+	}
+	return newIdx;
+}
+
+private bool resolveQualifiedDoirPassthrough(ref const creek.emit_state.EmitState state, const(char)[] pathText, ref fp.string.String doirDotOut) {
+	bool rooted = false;
+	size_t pos = 0;
+	if (fp.string.startsWith(pathText, "::")) { rooted = true; pos = 2; }
+	size_t colonPos = pos;
+	while (colonPos + 1 < pathText.length && !(pathText[colonPos] == ':' && pathText[colonPos + 1] == ':')) ++colonPos;
+	if (colonPos + 1 >= pathText.length) return false;
+	const firstSeg = pathText[pos .. colonPos];
+	size_t cursor = rooted ? findChildNamespace(state, 0, firstSeg) : resolveFirstNamespaceSegment(state, firstSeg);
+	if (cursor == fp.pointer.notFound) return false;
+
+	pos = colonPos + 2;
+	while (pos < pathText.length && !state.namespaces[cursor].isDoirPassthrough) {
+		size_t nextSep = pos;
+		while (nextSep + 1 < pathText.length && !(pathText[nextSep] == ':' && pathText[nextSep + 1] == ':')) ++nextSep;
+		if (nextSep + 1 >= pathText.length) return false;
+		cursor = findChildNamespace(state, cursor, pathText[pos .. nextSep]);
+		if (cursor == fp.pointer.notFound) return false;
+		pos = nextSep + 2;
+	}
+	if (!state.namespaces[cursor].isDoirPassthrough || pos >= pathText.length) return false;
+
+	const baseDoir = fp.string.slice(state.namespaces[cursor].doirPath);
+	if (baseDoir.length > 0 && !fp.string.concatenate(doirDotOut, baseDoir)) return false;
+	while (pos < pathText.length) {
+		size_t nextSep = pos;
+		while (nextSep + 1 < pathText.length && !(pathText[nextSep] == ':' && pathText[nextSep + 1] == ':')) ++nextSep;
+		immutable end = (nextSep + 1 < pathText.length && pathText[nextSep] == ':' && pathText[nextSep + 1] == ':') ? nextSep : pathText.length;
+		if (fp.string.size(doirDotOut) > 0 && !fp.string.concatenate(doirDotOut, ".")) return false;
+		if (!fp.string.concatenate(doirDotOut, pathText[pos .. end])) return false;
+		pos = end < pathText.length ? end + 2 : pathText.length;
+	}
+	return fp.string.size(doirDotOut) > 0;
+}
+
+private bool joinDoirPassthroughLeaf(const(char)[] baseDoir, const(char)[] leaf, ref fp.string.String doirDotOut) {
+	if (baseDoir.length == 0) {
+		const copy = fp.string.clone(leaf);
+		if (copy.isNull) return false;
+		doirDotOut = cast(fp.string.String) copy.get;
+		return true;
+	}
+	const joined = fp.string.joined(baseDoir, ".", leaf);
+	if (joined.isNull) return false;
+	doirDotOut = cast(fp.string.String) joined.get;
+	return true;
+}
+
+private bool isKnownDoirTypePath(const(char)[] path) @safe {
+	size_t lastDot = path.length;
+	foreach (index, byteChar; path)
+		if (byteChar == '.') lastDot = index;
+	const leaf = lastDot < path.length ? path[lastDot + 1 .. $] : path;
+	return leaf == "entity" || leaf == "level" || leaf == "c_string" || leaf == "byte_pointer"
+		|| leaf == "pointer_sized" || leaf == "pointer_difference" || leaf == "pack"
+		|| leaf == "location" || leaf == "library" || leaf == "label"
+		|| leaf == "u1" || leaf == "u8" || leaf == "u16" || leaf == "u32" || leaf == "u64" || leaf == "u128"
+		|| leaf == "i8" || leaf == "i16" || leaf == "i32" || leaf == "i64" || leaf == "i128"
+		|| leaf == "f32" || leaf == "f64" || leaf == "f80";
 }
 
 private size_t resolveFirstNamespaceSegment(ref const creek.emit_state.EmitState state, const(char)[] segment) {

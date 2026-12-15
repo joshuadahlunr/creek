@@ -53,6 +53,7 @@ struct RuleIds {
 	parse.grammar.RuleId staticAssertDeclaration = parse.grammar.invalidRule; /// `static_assert_declaration` rule id.
 	parse.grammar.RuleId declarationSpecifiers = parse.grammar.invalidRule; /// `declaration_specifiers` rule id.
 	parse.grammar.RuleId storageClassSpecifier = parse.grammar.invalidRule; /// `storage_class_specifier` rule id.
+	parse.grammar.RuleId functionSpecifier = parse.grammar.invalidRule; /// `function_specifier` rule id.
 	parse.grammar.RuleId alignmentSpecifier = parse.grammar.invalidRule; /// `alignment_specifier` rule id.
 	parse.grammar.RuleId concreteTypeSpecifier = parse.grammar.invalidRule; /// `concrete_type_specifier` rule id.
 	parse.grammar.RuleId bitintSpecifier = parse.grammar.invalidRule; /// `bitint_specifier` rule id.
@@ -129,6 +130,7 @@ struct RuleIds {
 	parse.grammar.RuleId namespaceDeclaration = parse.grammar.invalidRule; /// `namespace_declaration` rule id.
 	parse.grammar.RuleId usingDeclaration = parse.grammar.invalidRule; /// `using_declaration` rule id.
 	parse.grammar.RuleId languageBlock = parse.grammar.invalidRule; /// `language_block` rule id.
+	parse.grammar.RuleId matchingBraces = parse.grammar.invalidRule; /// `matching_braces` rule id.
 	parse.grammar.RuleId unittestDeclaration = parse.grammar.invalidRule; /// `unittest_declaration` rule id.
 	parse.grammar.RuleId standaloneTypeDefinition = parse.grammar.invalidRule; /// `standalone_type_definition` rule id.
 	parse.grammar.RuleId comptimeTopItem = parse.grammar.invalidRule; /// `comptime_top_item` rule id.
@@ -377,6 +379,7 @@ private void cacheDeclarationRuleIds(ref const parse.grammar.CompiledGrammar com
 	rules.staticAssertDeclaration = parse.grammar.findCompiledRule(compiled, "static_assert_declaration");
 	rules.declarationSpecifiers = parse.grammar.findCompiledRule(compiled, "declaration_specifiers");
 	rules.storageClassSpecifier = parse.grammar.findCompiledRule(compiled, "storage_class_specifier");
+	rules.functionSpecifier = parse.grammar.findCompiledRule(compiled, "function_specifier");
 	rules.alignmentSpecifier = parse.grammar.findCompiledRule(compiled, "alignment_specifier");
 	rules.concreteTypeSpecifier = parse.grammar.findCompiledRule(compiled, "concrete_type_specifier");
 	rules.bitintSpecifier = parse.grammar.findCompiledRule(compiled, "bitint_specifier");
@@ -456,6 +459,7 @@ private void cacheStatementAndExprRuleIds(ref const parse.grammar.CompiledGramma
 	rules.namespaceDeclaration = parse.grammar.findCompiledRule(compiled, "namespace_declaration");
 	rules.usingDeclaration = parse.grammar.findCompiledRule(compiled, "using_declaration");
 	rules.languageBlock = parse.grammar.findCompiledRule(compiled, "language_block");
+	rules.matchingBraces = parse.grammar.findCompiledRule(compiled, "matching_braces");
 	rules.unittestDeclaration = parse.grammar.findCompiledRule(compiled, "unittest_declaration");
 	rules.standaloneTypeDefinition = parse.grammar.findCompiledRule(compiled, "standalone_type_definition");
 	rules.comptimeTopItem = parse.grammar.findCompiledRule(compiled, "comptime_top_item");

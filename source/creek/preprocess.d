@@ -210,6 +210,67 @@ PreprocessResult preprocessSource(ref ecrs.context.Context store, const(char)[] 
 	return result;
 }
 
+/// Result of resolving a C/Creek header include specification (`<stdio.h>` or `"foo.h"`).
+/// Release with `scope(exit) freeResolvedHeaderFile(resolved)`.
+struct ResolvedHeaderFile {
+	fp.string.String canonicalPath; /// Resolved file path (or `<builtin>/...`); owned.
+	fp.string.String ownedText; /// Owned UTF-8 bytes when loaded from disk; empty for builtins.
+	const(char)[] textSlice; /// Borrowed slice of header contents (valid while `ownedText` lives).
+	creek.components.source.SourceOriginKind originKind = creek.components.source.SourceOriginKind.diskFile; /// Disk vs embedded builtin header.
+	size_t searchIndex = 0; /// Include search slot index for `#include_next`.
+}
+
+/// Releases owned buffers inside `resolved`.
+///
+/// Params:
+///   resolved = Resolved header record to free.
+///
+/// Examples:
+/// ---
+/// ResolvedHeaderFile resolved;
+/// freeResolvedHeaderFile(resolved);
+/// assert(resolved.textSlice.length == 0);
+/// ---
+void freeResolvedHeaderFile(ref ResolvedHeaderFile resolved) {
+	fp.string.free(resolved.canonicalPath);
+	fp.string.free(resolved.ownedText);
+	resolved = ResolvedHeaderFile.init;
+}
+
+/// Locates and reads a header specified as `<name.h>` or `"name.h"` using `currentFile`, embedded freestanding headers, `includeDirs`, and standard system paths.
+///
+/// Params:
+///   spec = Header specifier including enclosing `<...>` or `"..."`.
+///   currentFile = Path of the importing file for relative `"..."` resolution.
+///   includeDirs = User `-I` search directories.
+///   resolvedOut = Populated `ResolvedHeaderFile` on success.
+///
+/// Returns: True if the header was located and loaded, or false otherwise.
+///
+/// Examples:
+/// ---
+/// ResolvedHeaderFile found;
+/// scope(exit) freeResolvedHeaderFile(found);
+/// assert(resolveHeaderSpec("<stddef.h>", "app.ck", null, found));
+/// assert(found.textSlice.length > 0);
+/// ---
+bool resolveHeaderSpec(const(char)[] spec, const(char)[] currentFile, const(char[])[] includeDirs, ref ResolvedHeaderFile resolvedOut) {
+	freeResolvedHeaderFile(resolvedOut);
+	PreprocessOptions options;
+	options.includeDirs = includeDirs;
+	PreprocessContext context;
+	context.options = &options;
+	ResolvedHeader internal;
+	if (!resolveHeaderTarget(context, spec, currentFile, 0, false, internal))
+		return false;
+	resolvedOut.canonicalPath = internal.canonicalPath;
+	resolvedOut.ownedText = internal.ownedDiskText;
+	resolvedOut.textSlice = internal.textSlice;
+	resolvedOut.originKind = internal.originKind;
+	resolvedOut.searchIndex = internal.searchIndex;
+	return true;
+}
+
 /// Detects whether a header file text `source` has a top-level `#pragma once` or classic `#ifndef GUARD` include guard (`PP-Headers`).
 ///
 /// Params:

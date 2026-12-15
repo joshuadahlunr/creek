@@ -3,6 +3,7 @@ module creek.emit_expr;
 
 static import creek.emit_comptime;
 static import creek.emit_init;
+static import creek.emit_interop;
 static import creek.emit_ns;
 static import creek.emit_state;
 static import creek.emit_stmt;
@@ -360,6 +361,10 @@ private creek.emit_state.EmittedValue emitIdentifierRef(ref creek.emit_state.Emi
 	auto sym = creek.emit_state.lookupSymbol(state, name);
 	if (sym is null) {
 		if (state.failed) return creek.emit_state.EmittedValue.init;
+		creek.emit_state.EmittedValue doirVal;
+		immutable passthrough = creek.emit_interop.tryEmitDoirPassthroughValue(state, name, doirVal);
+		if (passthrough == creek.emit_interop.DoirInteropOutcome.matched) return doirVal;
+		if (passthrough == creek.emit_interop.DoirInteropOutcome.failed) return creek.emit_state.EmittedValue.init;
 		fp.string.String message;
 		scope(exit) fp.string.free(message);
 		cast(void) fp.string.append(message, "undeclared identifier `", name, "`");
@@ -369,6 +374,13 @@ private creek.emit_state.EmittedValue emitIdentifierRef(ref creek.emit_state.Emi
 	const resolvedDoirName = (sym.moduleBlock != ecrs.registry.invalidEntity && sym.moduleBlock == state.rootBlock.block)
 		? fp.string.slice(sym.name)
 		: fp.string.slice(sym.doirName);
+	if (sym.kind == creek.emit_state.SymbolKind.doirSymbol) {
+		immutable refId = doir.core.strings.intern(*state.strings, resolvedDoirName);
+		if (state.emitPureComptime || state.inComptimeExpr || !state.inFunction)
+			return creek.emit_state.EmittedValue(refId, sym.typeId, false, false, true);
+		immutable crossed = creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "_"), "std.comptime_to_runtime", refId);
+		return creek.emit_state.EmittedValue(crossed, sym.typeId, false, false, crossed != doir.core.strings.refused);
+	}
 	if (sym.kind == creek.emit_state.SymbolKind.comptimeParam || sym.kind == creek.emit_state.SymbolKind.enumConstant || sym.kind == creek.emit_state.SymbolKind.comptimeConstant)
 		return emitComptimeSymbolValue(state, *sym, resolvedDoirName);
 	if (sym.kind == creek.emit_state.SymbolKind.localSlot) {
@@ -427,6 +439,12 @@ private creek.emit_state.EmittedValue emitPostfix(ref creek.emit_state.EmitState
 			current = emitBuiltinCall(state, builtinName, children[1], depth + 1);
 			if (!current.valid) return current;
 			suffixStart = 2;
+		} else {
+			immutable doirOutcome = creek.emit_interop.tryEmitDoirPassthroughCall(state, children[0], children[1], depth + 1, current);
+			if (doirOutcome == creek.emit_interop.DoirInteropOutcome.matched)
+				suffixStart = 2;
+			else if (doirOutcome == creek.emit_interop.DoirInteropOutcome.failed)
+				return creek.emit_state.EmittedValue.init;
 		}
 	}
 	if (suffixStart == 1) {
@@ -1192,11 +1210,15 @@ private bool isBuiltinCallName(const(char)[] name) @safe {
 		|| name == "creall" || name == "cimagl"
 		|| name == "creek::loop_size" || name == "::creek::loop_size"
 		|| name == "creek::free_loop_result" || name == "::creek::free_loop_result"
+		|| name == "creek::expect" || name == "::creek::expect"
+		|| name == "creek::expect_equal" || name == "::creek::expect_equal"
 		|| fp.string.startsWith(name, "__creek_atomic_");
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, compiler builtin calls (`va_*`, `_Complex`, `<stdatomic.h>`, `creek::loop_*`)
+// bounded: `creek.emit_state.maxEmitDepth`, compiler builtin calls (`va_*`, `_Complex`, `<stdatomic.h>`, `creek::loop_*`, `creek::expect*`)
 private creek.emit_state.EmittedValue emitBuiltinCall(ref creek.emit_state.EmitState state, const(char)[] name, ecrs.registry.EntityId suffixNode, size_t depth) @trusted {
+	if (name == "creek::expect" || name == "::creek::expect" || name == "creek::expect_equal" || name == "::creek::expect_equal")
+		return creek.emit_interop.emitCreekExpectCall(state, name, suffixNode, depth);
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) argNodes;
 	scope(exit) fp.dynarray.free(argNodes);
 	collectCallArguments(state, suffixNode, argNodes);

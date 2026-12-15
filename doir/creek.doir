@@ -954,4 +954,60 @@ creek : namespace = {
 		}
 	}
 	export memory : namespace = {}
+
+	export testing : namespace = {
+		// DOIR Wave-F-compatible unit test metadata component (`AT-Type`, `CK-Unittest`).
+		export unit_test : type = {
+			name : std.c_string
+			is_comptime : std.numbers.u8
+		}
+
+		fail_count_ptr_t : type = std.types.pointer(creek.types.c_int)
+		export fail_count : fail_count_ptr_t = std.static.allocate(creek.types.c_int)
+
+		reset_t : type = () -> void
+		_ : type = std.functions.always_inline(reset_t)
+		export reset_failures : reset_t = {
+			slot : fail_count_ptr_t = std.comptime_to_runtime(fail_count)
+			zero_c : creek.types.c_int = 0
+			zero_r : creek.types.c_int = std.comptime_to_runtime(zero_c)
+			_ : creek.types.c_int = std.pointers.store(slot, zero_r)
+			_ : _ = std.return(std.nothing)
+		}
+
+		get_t : type = () -> creek.types.c_int
+		_ : type = std.functions.always_inline(get_t)
+		export get_failures : get_t = {
+			slot : fail_count_ptr_t = std.comptime_to_runtime(fail_count)
+			cur : creek.types.c_int = std.pointers.load(slot)
+			_ : _ = std.return(cur)
+		}
+
+		expect_rt_t : type = (cond: std.numbers.u1) -> void
+		_ : type = std.functions.always_inline(expect_rt_t)
+		export expect_runtime : expect_rt_t = {
+			ok_b : block = {
+				_ : _ = std.block_result(std.nothing)
+			}
+			fail_b : block = {
+				slot : fail_count_ptr_t = std.comptime_to_runtime(fail_count)
+				cur : creek.types.c_int = std.pointers.load(slot)
+				one_c : creek.types.c_int = 1
+				one_r : creek.types.c_int = std.comptime_to_runtime(one_c)
+				nxt : creek.types.c_int = std.integer.add(cur, one_r)
+				_ : creek.types.c_int = std.pointers.store(slot, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(cond, ok_b, fail_b)
+			_ : _ = std.return(std.nothing)
+		}
+
+		expect_ct_t : type = (cond: std.numbers.u1) -> void
+		_ : type = std.types.always_comptime(expect_ct_t)
+		export expect_comptime : expect_ct_t = {
+			msg : std.c_string = "creek::expect failed at compile time"
+			_ : void = std.diagnostics.assert(cond, msg)
+			_ : _ = std.return(std.nothing)
+		}
+	}
 }
