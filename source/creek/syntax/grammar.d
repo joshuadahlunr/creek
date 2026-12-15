@@ -22,13 +22,15 @@ enum string creekPegSource = import("creek.peg");
 
 /// Strict C23 dialect overlay keeping plain Creek extension words as ordinary C identifiers.
 enum string strictC23Overlay =
-	"CreekOnlyKeywords <- !.\n" ~
+	"CreekOnlyKeywords <- !. .\n" ~
+	"standalone_type_definition <- !. .\n" ~
 	"kw_comptime <- '_Comptime' !IdentContinue _\n" ~
 	"kw_defer <- '_Defer' !IdentContinue _\n" ~
-	"kw_doir <- '_Doir' !IdentContinue _\n" ~
 	"kw_import <- '_Import' !IdentContinue _\n" ~
+	"kw_language <- '_Language' !IdentContinue _\n" ~
 	"kw_namespace <- '_Namespace' !IdentContinue _\n" ~
 	"kw_type <- '_Type' !IdentContinue _\n" ~
+	"kw_unittest <- '_Unittest' !IdentContinue _\n" ~
 	"kw_using <- '_Using' !IdentContinue _\n";
 
 /// Start rule selector for parsing a Creek or C23 source buffer.
@@ -58,11 +60,14 @@ struct RuleIds {
 	parse.grammar.RuleId typeofSpecifier = parse.grammar.invalidRule; /// `typeof_specifier` rule id.
 	parse.grammar.RuleId typedefOrTypeCall = parse.grammar.invalidRule; /// `typedef_or_type_call` rule id.
 	parse.grammar.RuleId structOrUnionSpecifier = parse.grammar.invalidRule; /// `struct_or_union_specifier` rule id.
+	parse.grammar.RuleId structOrUnionDefinition = parse.grammar.invalidRule; /// `struct_or_union_definition` rule id.
 	parse.grammar.RuleId structOrUnion = parse.grammar.invalidRule; /// `struct_or_union` rule id.
 	parse.grammar.RuleId memberDeclaration = parse.grammar.invalidRule; /// `member_declaration` rule id.
 	parse.grammar.RuleId memberDeclarator = parse.grammar.invalidRule; /// `member_declarator` rule id.
 	parse.grammar.RuleId specifierQualifierList = parse.grammar.invalidRule; /// `specifier_qualifier_list` rule id.
 	parse.grammar.RuleId enumSpecifier = parse.grammar.invalidRule; /// `enum_specifier` rule id.
+	parse.grammar.RuleId enumDefinition = parse.grammar.invalidRule; /// `enum_definition` rule id.
+	parse.grammar.RuleId enumTypeSpecifier = parse.grammar.invalidRule; /// `enum_type_specifier` rule id.
 	parse.grammar.RuleId enumerator = parse.grammar.invalidRule; /// `enumerator` rule id.
 	parse.grammar.RuleId typeQualifier = parse.grammar.invalidRule; /// `type_qualifier` rule id.
 	parse.grammar.RuleId declarator = parse.grammar.invalidRule; /// `declarator` rule id.
@@ -113,12 +118,21 @@ struct RuleIds {
 	parse.grammar.RuleId genericSelection = parse.grammar.invalidRule; /// `generic_selection` rule id.
 	parse.grammar.RuleId genericAssociation = parse.grammar.invalidRule; /// `generic_association` rule id.
 	parse.grammar.RuleId ifExpression = parse.grammar.invalidRule; /// `if_expression` rule id.
+	parse.grammar.RuleId branchExpression = parse.grammar.invalidRule; /// `branch_expression` rule id.
 	parse.grammar.RuleId loopExpression = parse.grammar.invalidRule; /// `loop_expression` rule id.
+	parse.grammar.RuleId labeledExpression = parse.grammar.invalidRule; /// `labeled_expression` rule id.
 	parse.grammar.RuleId deferStatement = parse.grammar.invalidRule; /// `defer_statement` rule id.
 	parse.grammar.RuleId importDeclaration = parse.grammar.invalidRule; /// `import_declaration` rule id.
 	parse.grammar.RuleId namespaceDeclaration = parse.grammar.invalidRule; /// `namespace_declaration` rule id.
 	parse.grammar.RuleId usingDeclaration = parse.grammar.invalidRule; /// `using_declaration` rule id.
-	parse.grammar.RuleId doirBlock = parse.grammar.invalidRule; /// `doir_block` rule id.
+	parse.grammar.RuleId languageBlock = parse.grammar.invalidRule; /// `language_block` rule id.
+	parse.grammar.RuleId unittestDeclaration = parse.grammar.invalidRule; /// `unittest_declaration` rule id.
+	parse.grammar.RuleId standaloneTypeDefinition = parse.grammar.invalidRule; /// `standalone_type_definition` rule id.
+	parse.grammar.RuleId comptimeTopItem = parse.grammar.invalidRule; /// `comptime_top_item` rule id.
+	parse.grammar.RuleId comptimeStatement = parse.grammar.invalidRule; /// `comptime_statement` rule id.
+	parse.grammar.RuleId comptimeMemberItem = parse.grammar.invalidRule; /// `comptime_member_item` rule id.
+	parse.grammar.RuleId typeExpression = parse.grammar.invalidRule; /// `type_expression` rule id.
+	parse.grammar.RuleId attributeSpecifier = parse.grammar.invalidRule; /// `attribute_specifier` rule id.
 	parse.grammar.RuleId qualifiedIdentifier = parse.grammar.invalidRule; /// `qualified_identifier` rule id.
 	parse.grammar.RuleId identifier = parse.grammar.invalidRule; /// `Identifier` rule id.
 	parse.grammar.RuleId rawIdentifier = parse.grammar.invalidRule; /// `RawIdentifier` token rule id.
@@ -363,11 +377,14 @@ private void cacheDeclarationRuleIds(ref const parse.grammar.CompiledGrammar com
 	rules.typeofSpecifier = parse.grammar.findCompiledRule(compiled, "typeof_specifier");
 	rules.typedefOrTypeCall = parse.grammar.findCompiledRule(compiled, "typedef_or_type_call");
 	rules.structOrUnionSpecifier = parse.grammar.findCompiledRule(compiled, "struct_or_union_specifier");
+	rules.structOrUnionDefinition = parse.grammar.findCompiledRule(compiled, "struct_or_union_definition");
 	rules.structOrUnion = parse.grammar.findCompiledRule(compiled, "struct_or_union");
 	rules.memberDeclaration = parse.grammar.findCompiledRule(compiled, "member_declaration");
 	rules.memberDeclarator = parse.grammar.findCompiledRule(compiled, "member_declarator");
 	rules.specifierQualifierList = parse.grammar.findCompiledRule(compiled, "specifier_qualifier_list");
 	rules.enumSpecifier = parse.grammar.findCompiledRule(compiled, "enum_specifier");
+	rules.enumDefinition = parse.grammar.findCompiledRule(compiled, "enum_definition");
+	rules.enumTypeSpecifier = parse.grammar.findCompiledRule(compiled, "enum_type_specifier");
 	rules.enumerator = parse.grammar.findCompiledRule(compiled, "enumerator");
 	rules.typeQualifier = parse.grammar.findCompiledRule(compiled, "type_qualifier");
 	rules.declarator = parse.grammar.findCompiledRule(compiled, "declarator");
@@ -421,12 +438,21 @@ private void cacheStatementAndExprRuleIds(ref const parse.grammar.CompiledGramma
 	rules.genericSelection = parse.grammar.findCompiledRule(compiled, "generic_selection");
 	rules.genericAssociation = parse.grammar.findCompiledRule(compiled, "generic_association");
 	rules.ifExpression = parse.grammar.findCompiledRule(compiled, "if_expression");
+	rules.branchExpression = parse.grammar.findCompiledRule(compiled, "branch_expression");
 	rules.loopExpression = parse.grammar.findCompiledRule(compiled, "loop_expression");
+	rules.labeledExpression = parse.grammar.findCompiledRule(compiled, "labeled_expression");
 	rules.deferStatement = parse.grammar.findCompiledRule(compiled, "defer_statement");
 	rules.importDeclaration = parse.grammar.findCompiledRule(compiled, "import_declaration");
 	rules.namespaceDeclaration = parse.grammar.findCompiledRule(compiled, "namespace_declaration");
 	rules.usingDeclaration = parse.grammar.findCompiledRule(compiled, "using_declaration");
-	rules.doirBlock = parse.grammar.findCompiledRule(compiled, "doir_block");
+	rules.languageBlock = parse.grammar.findCompiledRule(compiled, "language_block");
+	rules.unittestDeclaration = parse.grammar.findCompiledRule(compiled, "unittest_declaration");
+	rules.standaloneTypeDefinition = parse.grammar.findCompiledRule(compiled, "standalone_type_definition");
+	rules.comptimeTopItem = parse.grammar.findCompiledRule(compiled, "comptime_top_item");
+	rules.comptimeStatement = parse.grammar.findCompiledRule(compiled, "comptime_statement");
+	rules.comptimeMemberItem = parse.grammar.findCompiledRule(compiled, "comptime_member_item");
+	rules.typeExpression = parse.grammar.findCompiledRule(compiled, "type_expression");
+	rules.attributeSpecifier = parse.grammar.findCompiledRule(compiled, "attribute_specifier");
 	rules.qualifiedIdentifier = parse.grammar.findCompiledRule(compiled, "qualified_identifier");
 	rules.identifier = parse.grammar.findCompiledRule(compiled, "Identifier");
 	rules.rawIdentifier = parse.grammar.findCompiledRule(compiled, "RawIdentifier");
@@ -533,11 +559,13 @@ version(unittest) {
 		"comptime type Slice(comptime type Element) { struct { Element *data; unsigned long length; } }\n",
 		// creek_expression_loops_collection_and_break
 		"int loop_forms(int count, const int *items, int target) {\n" ~
-		"	int squares[4] = for (int i = 0; i < 4; i++) { i * i };\n" ~
+		"	int squares[4] = for (int i = 0; i < 4; i++) { if (i == 0) continue 100; i * i };\n" ~
 		"	int *dynamic_values = for (int i = 0; i < count; i++) { items[i] + 1 };\n" ~
 		"	int found = while (count > 0) { count--; if (items[count] == target) break count; } else -1;\n" ~
 		"	int retry = do { if (found >= 0) break found; } while (false) else 0;\n" ~
-		"	return squares[2] + dynamic_values[0] + retry;\n" ~
+		"	int early = blk: { if (count < 0) break blk: -1; count + 1 };\n" ~
+		"	int grid = outer: for (int r = 0; r < 3; ++r) { for (int c = 0; c < 3; ++c) { if (r == 1 && c == 2) break outer: r * 10 + c; if (c == 0) continue outer:; } } else -1;\n" ~
+		"	return squares[2] + dynamic_values[0] + retry + early + grid;\n" ~
 		"}\n",
 		// creek_defer_statements
 		"void close_fd(int fd); void unlock_all(void);\n" ~
@@ -551,19 +579,21 @@ version(unittest) {
 		"T pick_max(comptime type T, T left, T right) { comptime if (sizeof(T) >= 4) { return if (left > right) left else right; } else { return left; } }\n" ~
 		"comptime if (sizeof(void *) == 8) { typedef long word_t; } else { typedef int word_t; }\n" ~
 		"void use_generics(void) { Vec(int) numbers = {}; int best = pick_max(int, 10, 20); comptime for (int i = 0; i < 3; i++) { best += i; } int computed = comptime { int acc = 1; acc + 2 }; (void)numbers; (void)best; (void)computed; }\n",
-		// creek_namespaces_using_import_and_doir
+		// creek_namespaces_using_import_language_and_unittest
 		"import \"std/math.doir\" as doir_math;\n" ~
 		"import <stdio.h> as stdio;\n" ~
-		"namespace engine::math { struct Vec2 { float x; float y; }; float dot(Vec2 a, Vec2 b) { return a.x * b.x + a.y * b.y; } }\n" ~
+		"namespace engine::math { struct [[creek::cxx_class]] Vec2 { float x; float y; } [[creek::method(Vec2)]] float dot(const Vec2 *self, const Vec2 *other) { self->x * other->x + self->y * other->y } }\n" ~
 		"namespace em = engine::math;\n" ~
 		"using engine::math::Vec2;\n" ~
 		"using Scalar = float;\n" ~
-		"doir { export answer : std.i32 = 42 }\n" ~
-		"float run_math(void) { using namespace em; Vec2 u = { .x = 1.0f, .y = 2.0f }; Vec2 v = { .x = 3.0f, .y = 4.0f }; Scalar direct = em::dot(u, v); Scalar global_call = ::engine::math::dot(u, v); return direct + global_call + doir_math::sin(0.0f); }\n",
+		"language \"doir\" { export answer : std.i32 = 42 }\n" ~
+		"unittest \"dot product\" { Vec2 u = { .x = 1.0f, .y = 2.0f }; (void)u; }\n" ~
+		"float run_math(void) { using namespace em; Vec2 u = { .x = 1.0f, .y = 2.0f }; Vec2 v = { .x = 3.0f, .y = 4.0f }; Scalar direct = em::dot(&u, &v); Scalar ufcs = u.dot(&v); return direct + ufcs + doir_math::sin(0.0f); }\n",
 		// strict_c23_underscore_aliases
 		"_Namespace util { _Comptime int limit = 4; }\n" ~
 		"_Using util::limit;\n" ~
-		"_Doir { noop : () -> void = {} }\n" ~
+		"_Language \"doir\" { noop : () -> void = {} }\n" ~
+		"_Unittest \"strict\" { (void)limit; }\n" ~
 		"void cleanup(void);\n" ~
 		"int strict_example(int as) { _Defer cleanup(); return as + limit; }\n",
 		// c23_complex_declarators_bitfields_switch_and_atomics
@@ -573,8 +603,10 @@ version(unittest) {
 		"_Complex double z = 1.0 + 2.0;\n" ~
 		"struct FlexPacket { int tag : 4; int : 0; comptime if (sizeof(void *) == 8) { long payload; } else { int payload; } unsigned char data[]; };\n" ~
 		"int classify(int code) { switch (code) { case 0: [[fallthrough]]; case 1: return 10; default: return 0; } }\n",
-		// creek_chained_if_expr_forever_loop_and_doir_strings
-		"doir { // braces inside comments } { and strings \"}\" stay balanced\n msg : std.c_string = \"literal } { braces\" }\n" ~
+		// creek_chained_if_expr_forever_loop_and_language_strings
+		"language \"doir\" { // braces inside comments } { and strings \"}\" stay balanced\n msg : std.c_string = \"literal } { braces\" }\n" ~
+		"enum Flag : int { OFF = 0, ON = 1 }\n" ~
+		"T pick_deduced(auto type T, T a, T b) { if (a > b) a else b }\n" ~
 		"int sign_and_find(int x) { int sign = if (x > 0) 1 else if (x < 0) -1 else 0; int hit = for (;;) { break sign; }; int deep = (((((((((1 + 2) * 3) - 4) / 5) << 1) & 0xff) | 1) ^ 2)); return hit + deep; }\n",
 	];
 
@@ -600,7 +632,7 @@ version(unittest) {
 		"int x = 1 int y = 2;",
 		"[[deprecated(]] int x;",
 		"namespace a:::b { int x; }",
-		"doir { x : std.i32 = 1",
+		"language \"doir\" { x : std.i32 = 1",
 		"int x = 1; @@@",
 	];
 	foreach (source; rejectCases) {
@@ -641,8 +673,8 @@ version(unittest) {
 		"__extension__ typedef struct { long long int quot; long long int rem; } lldiv_t;\n" ~
 		"extern int fscanf(void *__restrict __stream, const char *__restrict __format, ...) __asm__(\"\" \"__isoc23_fscanf\") __attribute__((__nonnull__(1)));\n" ~
 		"extern char *tmpnam(char[20]) __attribute__((__nothrow__, __leaf__));\n" ~
-		"int use_creek_words(int type, int import, int defer, int namespace, int using, int comptime, int doir) {\n" ~
-		"	return type + import + defer + namespace + using + comptime + doir;\n" ~
+		"int use_creek_words(int type, int import, int defer, int namespace, int using, int comptime, int language, int unittest, int doir) {\n" ~
+		"	return type + import + defer + namespace + using + comptime + language + unittest + doir;\n" ~
 		"}\n";
 	auto parsed = parseDocument(strictGrammar, strictAndGnu);
 	scope(exit) parse.vm.free(parsed);

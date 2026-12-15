@@ -3,6 +3,7 @@ module creek.emit_init;
 
 static import creek.emit_expr;
 static import creek.emit_state;
+static import creek.emit_stmt;
 static import creek.emit_types;
 static import creek.syntax.grammar;
 static import creek.types;
@@ -146,8 +147,18 @@ bool emitLocalInitializer(ref creek.emit_state.EmitState state, doir.core.string
 		return creek.emit_state.failEmit(state, "initializer nesting limit exceeded");
 
 	immutable kind = creek.types.typeOf(*state.types, varType).kind;
-	if (kind == creek.types.TypeKind.array && tryEmitLocalCharArrayString(state, slotPtr, varType, initNode))
-		return !state.failed;
+	if (kind == creek.types.TypeKind.array) {
+		if (tryEmitLocalCharArrayString(state, slotPtr, varType, initNode))
+			return !state.failed;
+		immutable loopExpr = findDirectLoopInitializer(state, initNode);
+		if (loopExpr != ecrs.registry.invalidEntity) {
+			immutable rule = parse.cst.syntaxNodeOf(*state.store, loopExpr).ruleId;
+			immutable emitted = rule == state.grammar.rules.labeledExpression
+				? creek.emit_stmt.emitLabeledExprValue(state, loopExpr, varType, slotPtr, depth + 1)
+				: creek.emit_stmt.emitLoopExprValue(state, loopExpr, null, varType, slotPtr, depth + 1);
+			return emitted.valid;
+		}
+	}
 
 	immutable braced = findBracedInitializer(state, initNode);
 	if (braced != ecrs.registry.invalidEntity)
@@ -155,6 +166,8 @@ bool emitLocalInitializer(ref creek.emit_state.EmitState state, doir.core.string
 
 	immutable initValue = creek.emit_expr.emitRvalue(state, initNode, depth + 1);
 	if (!initValue.valid) return false;
+	if (initValue.isVoid || initValue.doirName == doir.core.strings.unnamed)
+		return creek.emit_state.failEmit(state, "cannot initialize variable from a `void` expression");
 	immutable converted = creek.emit_state.emitConvert(state, initValue.doirName, initValue.typeId, varType);
 	immutable valDoir = creek.types.ensureDoirType(*state.types, varType, state.typesBlock, *state.strings);
 	return creek.emit_state.emitBinaryCall(state, valDoir, "std.pointers.store", slotPtr, converted) != doir.core.strings.refused;
@@ -339,6 +352,24 @@ private ecrs.registry.EntityId findBracedInitializer(ref const creek.emit_state.
 	const rules = &state.grammar.rules;
 	if (parse.cst.syntaxNodeOf(*state.store, node).ruleId == rules.bracedInitializer) return node;
 	return creek.emit_types.findDirectChild(state, node, rules.bracedInitializer);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, unwrapping single-child expression wrappers to detect `T a[N] = [lbl:] for/while (...) { ... };`
+private ecrs.registry.EntityId findDirectLoopInitializer(ref const creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth = 0) @trusted {
+	if (node == ecrs.registry.invalidEntity || depth >= creek.emit_state.maxEmitDepth)
+		return ecrs.registry.invalidEntity;
+	const rules = &state.grammar.rules;
+	immutable rule = parse.cst.syntaxNodeOf(*state.store, node).ruleId;
+	if (rule == rules.loopExpression) return node;
+	if (rule == rules.labeledExpression) {
+		if (creek.emit_types.findDirectChild(state, node, rules.loopExpression) != ecrs.registry.invalidEntity)
+			return node;
+		return ecrs.registry.invalidEntity;
+	}
+	const children = parse.cst.childrenOf(*state.store, node);
+	if (children.length == 1)
+		return findDirectLoopInitializer(state, children[0], depth + 1);
+	return ecrs.registry.invalidEntity;
 }
 
 private void collectInitializerItems(ref const creek.emit_state.EmitState state, ecrs.registry.EntityId bracedNode, ref fp.dynarray.DynamicArray!InitItem output) @trusted {

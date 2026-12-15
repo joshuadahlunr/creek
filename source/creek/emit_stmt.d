@@ -1,6 +1,7 @@
 /// Statement, block, declaration, function, and translation-unit lowering over `libparse` CSTs (`SYN-Typedef`, `CK-Store`).
 module creek.emit_stmt;
 
+static import creek.driver;
 static import creek.emit_expr;
 static import creek.emit_init;
 static import creek.emit_state;
@@ -214,6 +215,250 @@ bool emitProgramEntry(ref creek.emit_state.EmitState state) {
 	return true;
 }
 
+// bounded: `creek.emit_state.maxEmitDepth`, lowering Creek expression block `{ ... tail }` (`CK-Block`)
+/// Lowers a Creek `block_expression` in expression position into DOIR `std.run_block` (or labeled/freestanding early-break form).
+///
+/// Params:
+///   state = Emitter state.
+///   blockNode = `block_expression` CST entity.
+///   labelName = Optional Creek label (`blk:`), empty when unlabeled.
+///   expectedType = Optional destination type hint (`invalidType` if unconstrained).
+///   depth = Recursion depth counter.
+///
+/// Returns: Resulting `EmittedValue` with `valid == true` on success.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.emit_state;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.creek));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// creek.emit_state.EmitState state;
+/// scope(exit) creek.emit_state.free(state);
+/// assert(creek.emit_state.initializeEmitState(state, store, strings, grammar, types, root, creek.emit_state.EmitMode.executable));
+/// assert(!emitBlockExprValue(state, ecrs.registry.invalidEntity, null, creek.types.invalidType).valid);
+/// ---
+creek.emit_state.EmittedValue emitBlockExprValue(ref creek.emit_state.EmitState state, ecrs.registry.EntityId blockNode, const(char)[] labelName, creek.types.TypeId expectedType, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || blockNode == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	if (!requireCreekDialect(state, "expression blocks"))
+		return creek.emit_state.EmittedValue.init;
+
+	immutable info = creek.emit_types.analyzeControlBody(state, blockNode, labelName, creek.emit_types.ControlAnalysisMode.blockBody, depth + 1);
+	immutable hasEarlyBreak = info.hasValueBreak || (labelName.length > 0 && info.hasBareBreak);
+	if (hasEarlyBreak)
+		return emitBreakableBlockExpr(state, blockNode, labelName, info, expectedType, depth + 1);
+	return emitSimpleBlockExpr(state, blockNode, info.tailNode, expectedType, depth + 1);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, lowering Creek expression `if` (`CK-If`)
+/// Lowers a Creek `if_expression` (or trailing value-producing `selection_statement`) directly to DOIR `std.if`.
+///
+/// Params:
+///   state = Emitter state.
+///   ifNode = `if_expression` or `selection_statement` CST entity.
+///   expectedType = Optional destination type hint (`invalidType` if unconstrained).
+///   depth = Recursion depth counter.
+///
+/// Returns: Resulting `EmittedValue` with `valid == true` on success.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.emit_state;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.creek));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// creek.emit_state.EmitState state;
+/// scope(exit) creek.emit_state.free(state);
+/// assert(creek.emit_state.initializeEmitState(state, store, strings, grammar, types, root, creek.emit_state.EmitMode.executable));
+/// assert(!emitIfExprValue(state, ecrs.registry.invalidEntity, creek.types.invalidType).valid);
+/// ---
+creek.emit_state.EmittedValue emitIfExprValue(ref creek.emit_state.EmitState state, ecrs.registry.EntityId ifNode, creek.types.TypeId expectedType, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || ifNode == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	if (!requireCreekDialect(state, "expression `if`"))
+		return creek.emit_state.EmittedValue.init;
+
+	const rules = &state.grammar.rules;
+	ecrs.registry.EntityId condNode = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId thenNode = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId elseNode = ecrs.registry.invalidEntity;
+	foreach (child; parse.cst.childrenOf(*state.store, ifNode)) {
+		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (rule == rules.expression && condNode == ecrs.registry.invalidEntity) condNode = child;
+		else if (rule == rules.branchExpression || rule == rules.statement) {
+			if (thenNode == ecrs.registry.invalidEntity) thenNode = child;
+			else elseNode = child;
+		}
+	}
+	if (condNode == ecrs.registry.invalidEntity || thenNode == ecrs.registry.invalidEntity) {
+		cast(void) creek.emit_state.failEmit(state, "malformed `if` expression");
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable condVal = creek.emit_expr.emitRvalue(state, condNode, depth + 1);
+	if (!condVal.valid) return creek.emit_state.EmittedValue.init;
+	immutable condFlag = creek.emit_state.emitToU1(state, condVal.doirName, condVal.typeId);
+	if (condFlag == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
+	if (elseNode == ecrs.registry.invalidEntity)
+		return emitVoidIfExpr(state, condFlag, thenNode, depth + 1);
+	return emitTwoBranchIfExpr(state, condFlag, thenNode, elseNode, expectedType, depth + 1);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, lowering Creek expression loop (`CK-LoopCollect`, `CK-LoopBreak`, `CK-LoopMix`)
+/// Lowers a Creek `loop_expression` (or value-position `iteration_statement`) as either a value-collecting loop (`CK-LoopCollect`), a `break expr;` loop (`CK-LoopBreak`), or a void loop.
+///
+/// Params:
+///   state = Emitter state.
+///   loopNode = `loop_expression` or `iteration_statement` CST entity.
+///   labelName = Optional Creek loop label (`outer:`), empty when unlabeled.
+///   expectedType = Destination type hint (`array(T, N)` for inline fixed array, `pointer(T)` for heap, or `invalidType`).
+///   destArraySlot = Stack slot pointer when collecting directly into a fixed `T[N]` local array (`unnamed` otherwise).
+///   depth = Recursion depth counter.
+///
+/// Returns: Resulting `EmittedValue` with `valid == true` on success.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.emit_state;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.creek));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// creek.emit_state.EmitState state;
+/// scope(exit) creek.emit_state.free(state);
+/// assert(creek.emit_state.initializeEmitState(state, store, strings, grammar, types, root, creek.emit_state.EmitMode.executable));
+/// assert(!emitLoopExprValue(state, ecrs.registry.invalidEntity, null, creek.types.invalidType, doir.core.strings.unnamed).valid);
+/// ---
+creek.emit_state.EmittedValue emitLoopExprValue(ref creek.emit_state.EmitState state, ecrs.registry.EntityId loopNode, const(char)[] labelName, creek.types.TypeId expectedType, doir.core.strings.StringId destArraySlot, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || loopNode == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	if (!requireCreekDialect(state, "expression loops"))
+		return creek.emit_state.EmittedValue.init;
+
+	immutable parts = extractLoopParts(state, loopNode);
+	if (parts.bodyNode == ecrs.registry.invalidEntity) {
+		cast(void) creek.emit_state.failEmit(state, "malformed loop expression");
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable info = analyzeLoopWithHeader(state, parts, labelName, depth + 1);
+	immutable isCollect = info.hasTailValue || info.hasValueContinue;
+	if (isCollect && info.hasValueBreak) {
+		cast(void) creek.emit_state.failEmit(state, "loop cannot both collect iteration values and `break` with a value (CK-LoopMix)");
+		return creek.emit_state.EmittedValue.init;
+	}
+	if (isCollect)
+		return emitCollectingLoop(state, parts, info, labelName, expectedType, destArraySlot, depth + 1);
+	immutable elseType = parts.elseNode != ecrs.registry.invalidEntity
+		? inferIfBranchForEmit(state, parts.elseNode, depth + 1)
+		: creek.types.invalidType;
+	immutable hasValueElse = elseType != creek.types.invalidType
+		&& creek.types.typeOf(*state.types, elseType).kind != creek.types.TypeKind.void_;
+	if (info.hasValueBreak || hasValueElse)
+		return emitBreakValueLoop(state, parts, info, labelName, expectedType, depth + 1);
+	if (!emitVoidLoopWithParts(state, parts, labelName, depth + 1))
+		return creek.emit_state.EmittedValue.init;
+	return creek.emit_state.EmittedValue(doir.core.strings.unnamed, creek.types.builtinType(*state.types, creek.types.TypeKind.void_), false, true, true);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, lowering Creek `labeled_expression` (`blk: { ... }` / `outer: for (...)`)
+/// Lowers a Creek `labeled_expression` (`label: loop_expression` or `label: block_expression`) in expression position.
+///
+/// Params:
+///   state = Emitter state.
+///   labeledNode = `labeled_expression` CST entity.
+///   expectedType = Optional destination type hint.
+///   destArraySlot = Optional stack array slot for fixed-array loop collection (`unnamed` otherwise).
+///   depth = Recursion depth counter.
+///
+/// Returns: Resulting `EmittedValue` with `valid == true` on success.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.emit_state;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.creek));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// creek.emit_state.EmitState state;
+/// scope(exit) creek.emit_state.free(state);
+/// assert(creek.emit_state.initializeEmitState(state, store, strings, grammar, types, root, creek.emit_state.EmitMode.executable));
+/// assert(!emitLabeledExprValue(state, ecrs.registry.invalidEntity, creek.types.invalidType, doir.core.strings.unnamed).valid);
+/// ---
+creek.emit_state.EmittedValue emitLabeledExprValue(ref creek.emit_state.EmitState state, ecrs.registry.EntityId labeledNode, creek.types.TypeId expectedType, doir.core.strings.StringId destArraySlot, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || labeledNode == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	if (!requireCreekDialect(state, "labeled expressions"))
+		return creek.emit_state.EmittedValue.init;
+
+	const rules = &state.grammar.rules;
+	const labelName = creek.emit_types.extractLabeledExprName(state, labeledNode);
+	foreach (child; parse.cst.childrenOf(*state.store, labeledNode)) {
+		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (rule == rules.blockExpression) return emitBlockExprValue(state, child, labelName, expectedType, depth + 1);
+		if (rule == rules.loopExpression) return emitLoopExprValue(state, child, labelName, expectedType, destArraySlot, depth + 1);
+	}
+	cast(void) creek.emit_state.failEmit(state, "malformed labeled expression");
+	return creek.emit_state.EmittedValue.init;
+}
+
 
 // --- top-level declarations --------------------------------------------------
 
@@ -227,6 +472,8 @@ private bool emitExternalDeclaration(ref creek.emit_state.EmitState state, ecrs.
 			return emitFunctionDefinition(state, child);
 		if (childRule == rules.declaration)
 			return emitFileDeclaration(state, child);
+		if (childRule == rules.standaloneTypeDefinition)
+			return creek.emit_types.resolveStandaloneTypeDef(state, child, 0) != creek.types.invalidType;
 	}
 	return true;
 }
@@ -519,10 +766,13 @@ private bool emitFunctionBody(ref creek.emit_state.EmitState state, doir.core.bu
 		if (!spillParameterToSlot(state, index, cName, paramType)) return false;
 	}
 	if (!emitBlockBody(state, bodyNode, true, 0)) return false;
+	if (!creek.emit_state.validateFunctionGotos(state)) return false;
 
 	if (!state.blockTerminated) {
 		immutable retKind = creek.types.typeOf(*state.types, state.currentReturnType).kind;
 		if (retKind == creek.types.TypeKind.void_) return emitVoidReturn(state);
+		if (state.grammar.dialect == creek.driver.Dialect.creek && !isMain)
+			return creek.emit_state.failEmit(state, "non-void function in Creek mode must return a value or end with a tail expression (CK-TailReturn)");
 		if (creek.types.isFloatKind(retKind)) {
 			immutable zeroF = creek.emit_state.emitRuntimeFloat(state, state.currentReturnType, 0.0);
 			return emitValueReturn(state, zeroF);
@@ -583,27 +833,94 @@ private bool spillParameterToSlot(ref creek.emit_state.EmitState state, size_t i
 private bool emitBlockBody(ref creek.emit_state.EmitState state, ecrs.registry.EntityId blockNode, bool isFunctionBody, size_t depth) @trusted {
 	if (depth >= creek.emit_state.maxEmitDepth)
 		return creek.emit_state.failEmit(state, "statement nesting limit exceeded");
+	if (!isFunctionBody && directBlockContainsDefer(state, blockNode))
+		return emitScopedDeferRunBlock(state, blockNode, depth + 1);
+
 	if (!creek.emit_state.pushScope(state)) return false;
 	scope(exit) creek.emit_state.popScope(state);
 
 	const rules = &state.grammar.rules;
+	immutable isCreek = state.grammar.dialect == creek.driver.Dialect.creek;
+	immutable valueTail = (isFunctionBody && isCreek)
+		? creek.emit_types.findBlockValueTail(state, blockNode)
+		: ecrs.registry.invalidEntity;
+
 	foreach (child; parse.cst.childrenOf(*state.store, blockNode)) {
-		if (state.blockTerminated && !subtreeContainsLabel(state, child)) continue;
+		if (shouldSkipDeadItem(state, child)) continue;
 		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (rule == rules.tailExpression && !isCreek)
+			return requireCreekDialect(state, "implicit tail expressions");
+		if (child == valueTail && isFunctionBody && !state.blockTerminated) {
+			if (!emitFunctionTailReturn(state, child, depth + 1)) return false;
+			continue;
+		}
 		if (rule == rules.blockItem) {
 			if (!emitBlockItem(state, child, depth + 1)) return false;
-		} else if (rule == rules.tailExpression && isFunctionBody && !state.blockTerminated) {
-			immutable tailVal = creek.emit_expr.emitRvalue(state, child, depth + 1);
-			if (!tailVal.valid) return false;
-			if (creek.types.typeOf(*state.types, state.currentReturnType).kind == creek.types.TypeKind.void_) {
-				if (!emitVoidReturn(state)) return false;
-			} else {
-				immutable converted = creek.emit_state.emitConvert(state, tailVal.doirName, tailVal.typeId, state.currentReturnType);
-				if (!emitValueReturn(state, converted)) return false;
-			}
+		} else if (rule == rules.tailExpression && !state.blockTerminated) {
+			if (!creek.emit_expr.emitExpression(state, child, depth + 1).valid) return false;
 		}
 	}
 	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, wrapping a compound block containing `defer` in `std.run_block` (`B-Defer`)
+private bool emitScopedDeferRunBlock(ref creek.emit_state.EmitState state, ecrs.registry.EntityId blockNode, size_t depth) @trusted {
+	immutable blkName = creek.emit_state.freshName(state, "_blk_");
+	immutable blkType = doir.core.strings.intern(*state.strings, "block");
+	immutable innerBlockId = doir.core.builders.pushBlock(state.activeBlock, blkName, blkType).block;
+	if (innerBlockId == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting scoped defer block");
+
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock.block = innerBlockId;
+	state.blockTerminated = false;
+
+	bool ok = true;
+	if (!creek.emit_state.pushScope(state)) {
+		ok = false;
+	} else {
+		scope(exit) creek.emit_state.popScope(state);
+		const rules = &state.grammar.rules;
+		foreach (child; parse.cst.childrenOf(*state.store, blockNode)) {
+			if (shouldSkipDeadItem(state, child)) continue;
+			immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+			if (rule == rules.blockItem) {
+				if (!emitBlockItem(state, child, depth + 1)) { ok = false; break; }
+			} else if (rule == rules.tailExpression && !state.blockTerminated) {
+				if (!requireCreekDialect(state, "implicit tail expressions") || !creek.emit_expr.emitExpression(state, child, depth + 1).valid) {
+					ok = false;
+					break;
+				}
+			}
+		}
+		if (ok && !state.blockTerminated)
+			ok = emitNothingBlockResult(state);
+	}
+	immutable innerTerminated = state.blockTerminated;
+	state.activeBlock.block = savedBlock;
+	state.blockTerminated = savedTerm;
+	if (!ok) return false;
+
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	immutable runCallee = doir.core.strings.intern(*state.strings, "std.run_block");
+	immutable doir.core.strings.StringId[1] runArgs = [blkName];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, runCallee, runArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting std.run_block");
+	if (innerTerminated) return emitHaltTerminator(state);
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, emitting a Creek function's implicit tail return (`CK-TailReturn`)
+private bool emitFunctionTailReturn(ref creek.emit_state.EmitState state, ecrs.registry.EntityId tailNode, size_t depth) @trusted {
+	immutable tailVal = emitTailNodeValue(state, tailNode, state.currentReturnType, depth);
+	if (!tailVal.valid) return false;
+	if (state.blockTerminated) return true;
+	immutable retKind = creek.types.typeOf(*state.types, state.currentReturnType).kind;
+	if (retKind == creek.types.TypeKind.void_) return emitVoidReturn(state);
+	if (tailVal.isVoid) return true;
+	immutable converted = creek.emit_state.emitConvert(state, tailVal.doirName, tailVal.typeId, state.currentReturnType);
+	return emitValueReturn(state, converted);
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, block item lowering
@@ -612,6 +929,8 @@ private bool emitBlockItem(ref creek.emit_state.EmitState state, ecrs.registry.E
 	foreach (child; parse.cst.childrenOf(*state.store, itemNode)) {
 		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
 		if (rule == rules.declaration) return emitLocalDeclaration(state, child, depth + 1);
+		if (rule == rules.standaloneTypeDefinition)
+			return creek.emit_types.resolveStandaloneTypeDef(state, child, depth + 1) != creek.types.invalidType;
 		return emitStatement(state, child, depth + 1);
 	}
 	return true;
@@ -626,6 +945,7 @@ private bool emitStatement(ref creek.emit_state.EmitState state, ecrs.registry.E
 	if (rule == rules.labeledItem) return emitLabeledItem(state, node, depth + 1);
 	if (state.blockTerminated && !subtreeContainsLabel(state, node)) return true;
 
+	if (rule == rules.deferStatement) return emitDeferStatement(state, node, depth + 1);
 	if (rule == rules.blockExpression) return emitBlockBody(state, node, false, depth + 1);
 	if (rule == rules.expressionStatement) return emitExpressionStatement(state, node, depth + 1);
 	if (rule == rules.selectionStatement) return emitSelectionStatement(state, node, depth + 1);
@@ -635,6 +955,84 @@ private bool emitStatement(ref creek.emit_state.EmitState state, ecrs.registry.E
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
 		if (state.blockTerminated && !subtreeContainsLabel(state, child)) continue;
 		if (!emitStatement(state, child, depth + 1)) return false;
+	}
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, lowering `defer stmt;` / `defer { ... }` onto `std.defer` (`CK-Defer`)
+private bool emitDeferStatement(ref creek.emit_state.EmitState state, ecrs.registry.EntityId deferNode, size_t depth) @trusted {
+	assert(fp.dynarray.size(state.scopes) > 0, "defer requires active scope");
+	++state.scopes[fp.dynarray.size(state.scopes) - 1].deferCount;
+
+	immutable defName = creek.emit_state.freshName(state, "_def_");
+	immutable blkType = doir.core.strings.intern(*state.strings, "block");
+	immutable defBlockId = doir.core.builders.pushBlock(state.activeBlock, defName, blkType).block;
+	if (defBlockId == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting defer cleanup block");
+
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	immutable savedDeferId = state.activeDeferId;
+	immutable savedLoopFloor = state.deferLoopFloor;
+	state.activeBlock.block = defBlockId;
+	state.blockTerminated = false;
+	state.activeDeferId = state.nextDeferId++;
+	state.deferLoopFloor = fp.dynarray.size(state.loopStack);
+
+	bool ok = true;
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, deferNode)) {
+		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (rule == rules.blockExpression) {
+			ok = emitDeferBlockItems(state, child, depth + 1);
+		} else {
+			ok = emitStatement(state, child, depth + 1);
+		}
+		if (!ok) break;
+	}
+	if (ok && !state.blockTerminated)
+		ok = emitNothingBlockResult(state);
+
+	state.activeBlock.block = savedBlock;
+	state.blockTerminated = savedTerm;
+	state.activeDeferId = savedDeferId;
+	state.deferLoopFloor = savedLoopFloor;
+	if (!ok) return false;
+
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	immutable deferCallee = doir.core.strings.intern(*state.strings, "std.defer");
+	immutable doir.core.strings.StringId[1] deferArgs = [defName];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, deferCallee, deferArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting std.defer");
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, emitting items directly inside a `defer { ... }` block
+private bool emitDeferBlockItems(ref creek.emit_state.EmitState state, ecrs.registry.EntityId blockNode, size_t depth) @trusted {
+	if (!creek.emit_state.pushScope(state)) return false;
+	scope(exit) creek.emit_state.popScope(state);
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, blockNode)) {
+		if (shouldSkipDeadItem(state, child)) continue;
+		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (rule == rules.blockItem) {
+			if (!emitBlockItem(state, child, depth + 1)) return false;
+		} else if (rule == rules.tailExpression && !state.blockTerminated) {
+			if (!requireCreekDialect(state, "implicit tail expressions") || !creek.emit_expr.emitExpression(state, child, depth + 1).valid)
+				return false;
+		}
+	}
+	return true;
+}
+
+private bool shouldSkipDeadItem(ref creek.emit_state.EmitState state, ecrs.registry.EntityId child) @trusted {
+	if (!state.blockTerminated || subtreeContainsLabel(state, child)) return false;
+	const rules = &state.grammar.rules;
+	immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+	if (rule == rules.deferStatement
+		|| (rule == rules.blockItem && creek.emit_types.findDirectChild(state, child, rules.deferStatement) != ecrs.registry.invalidEntity)) {
+		if (fp.dynarray.size(state.scopes) > 0)
+			++state.scopes[fp.dynarray.size(state.scopes) - 1].deferCount;
 	}
 	return true;
 }
@@ -649,15 +1047,33 @@ private bool subtreeContainsLabel(ref const creek.emit_state.EmitState state, ec
 	return false;
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, `case`, `default`, and `goto` labeled statements
+// bounded: `creek.emit_state.maxEmitDepth`, `case`, `default`, `goto`, and Creek labeled loop/block statements
 private bool emitLabeledItem(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
 	const rules = &state.grammar.rules;
+	const(char)[] placedLabelName;
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
 		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
 		if (rule == rules.label) {
-			if (!placeCstLabel(state, child)) return false;
+			if (!placeCstLabel(state, child, placedLabelName)) return false;
 		} else if (rule == rules.declaration) {
 			if (!emitLocalDeclaration(state, child, depth + 1)) return false;
+		} else if (placedLabelName.length > 0 && state.grammar.dialect == creek.driver.Dialect.creek) {
+			immutable inner = creek.emit_types.unwrapControlStatement(state, child);
+			immutable innerRule = parse.cst.syntaxNodeOf(*state.store, inner).ruleId;
+			if (innerRule == rules.iterationStatement) {
+				immutable parts = extractLoopParts(state, inner);
+				if (!emitVoidLoopWithParts(state, parts, placedLabelName, depth + 1)) return false;
+			} else if (innerRule == rules.blockExpression) {
+				immutable info = creek.emit_types.analyzeControlBody(state, inner, placedLabelName, creek.emit_types.ControlAnalysisMode.blockBody, depth + 1);
+				if (info.hasBareBreak || info.hasValueBreak) {
+					if (!emitBlockExprValue(state, inner, placedLabelName, creek.types.builtinType(*state.types, creek.types.TypeKind.void_), depth + 1).valid)
+						return false;
+				} else if (!emitStatement(state, child, depth + 1)) {
+					return false;
+				}
+			} else if (!emitStatement(state, child, depth + 1)) {
+				return false;
+			}
 		} else {
 			if (!emitStatement(state, child, depth + 1)) return false;
 		}
@@ -665,9 +1081,12 @@ private bool emitLabeledItem(ref creek.emit_state.EmitState state, ecrs.registry
 	return true;
 }
 
-private bool placeCstLabel(ref creek.emit_state.EmitState state, ecrs.registry.EntityId labelNode) @trusted {
+private bool placeCstLabel(ref creek.emit_state.EmitState state, ecrs.registry.EntityId labelNode, ref const(char)[] placedNameOut) @trusted {
+	placedNameOut = null;
 	const raw = creek.emit_types.cstTrimmedText(state, labelNode);
 	if (fp.string.startsWith(raw, "case") || fp.string.startsWith(raw, "default")) {
+		if (creek.emit_state.switchHasActiveDefer(state))
+			return creek.emit_state.failEmit(state, "`case`/`default` cannot jump past a `defer` registration (CK-DeferJump)");
 		immutable swLabel = creek.emit_state.lookupSwitchLabel(state, labelNode);
 		if (swLabel == doir.core.strings.refused)
 			return creek.emit_state.failEmit(state, "`case`/`default` label outside switch statement");
@@ -680,8 +1099,10 @@ private bool placeCstLabel(ref creek.emit_state.EmitState state, ecrs.registry.E
 	if (labelName.length == 0) return creek.emit_state.failEmit(state, "malformed statement label");
 	immutable doirLabel = creek.emit_state.getOrCreateGotoLabel(state, labelName);
 	if (doirLabel == doir.core.strings.refused) return creek.emit_state.failEmit(state, "out of memory registering goto label");
+	if (!creek.emit_state.markGotoLabelPlaced(state, labelName)) return false;
 	emitPlaceLabel(state, doirLabel);
 	state.blockTerminated = false;
+	placedNameOut = labelName;
 	return true;
 }
 
@@ -1030,14 +1451,14 @@ private bool emitSelectionStatement(ref creek.emit_state.EmitState state, ecrs.r
 	immutable endLabel = elseNode != ecrs.registry.invalidEntity ? creek.emit_state.freshName(state, "_if_end_") : falseLabel;
 
 	cast(void) creek.emit_state.emitBinaryCall(state, doir.core.strings.intern(*state.strings, "std.byte_pointer"), "std.jump_to_if", notFlag, falseLabel);
-	if (!emitStatement(state, thenNode, depth + 1)) return false;
+	if (!emitSingleStatementBranch(state, thenNode, depth + 1)) return false;
 	immutable thenTerminated = state.blockTerminated;
 
 	if (elseNode != ecrs.registry.invalidEntity) {
 		if (!thenTerminated) emitJumpTo(state, endLabel);
 		emitPlaceLabel(state, falseLabel);
 		state.blockTerminated = false;
-		if (!emitStatement(state, elseNode, depth + 1)) return false;
+		if (!emitSingleStatementBranch(state, elseNode, depth + 1)) return false;
 		immutable elseTerminated = state.blockTerminated;
 		if (!thenTerminated || !elseTerminated) {
 			emitPlaceLabel(state, endLabel);
@@ -1072,6 +1493,7 @@ private bool emitSwitchStatement(ref creek.emit_state.EmitState state, ecrs.regi
 	immutable switchVal = creek.emit_state.emitConvert(state, rawVal.doirName, rawVal.typeId, promotedType);
 
 	creek.emit_state.SwitchFrame frame;
+	frame.entryScopeDepth = fp.dynarray.size(state.scopes);
 	fp.dynarray.DynamicArray!SwitchDispatchArm arms;
 	scope(exit) fp.dynarray.free(arms);
 	doir.core.strings.StringId defaultLabel = doir.core.strings.refused;
@@ -1101,11 +1523,19 @@ private bool emitSwitchStatement(ref creek.emit_state.EmitState state, ecrs.regi
 		fp.dynarray.free(state.switchStack[lastIdx].bindings);
 		fp.dynarray.removeAt(state.switchStack, lastIdx);
 	}
-	if (!fp.dynarray.pushBack(state.loopStack, creek.emit_state.LoopTargets(endLabel, doir.core.strings.refused, true)))
-		return creek.emit_state.failEmit(state, "out of memory pushing switch break target");
-	scope(exit) fp.dynarray.removeAt(state.loopStack, fp.dynarray.size(state.loopStack) - 1);
+	creek.emit_state.LoopTargets swTarget;
+	swTarget.breakLabel = endLabel;
+	swTarget.continueLabel = doir.core.strings.refused;
+	swTarget.kind = creek.emit_state.LoopKind.switchStmt;
+	if (!creek.emit_state.pushLoopTarget(state, swTarget)) return false;
+	scope(exit) creek.emit_state.popLoopTarget(state);
 
-	if (!emitStatement(state, bodyNode, depth + 1)) return false;
+	immutable unwrappedBody = creek.emit_types.unwrapControlStatement(state, bodyNode);
+	if (parse.cst.syntaxNodeOf(*state.store, unwrappedBody).ruleId == rules.blockExpression) {
+		if (!emitBlockItemsFlat(state, unwrappedBody, depth + 1)) return false;
+	} else {
+		if (!emitStatement(state, bodyNode, depth + 1)) return false;
+	}
 	emitPlaceLabel(state, endLabel);
 	state.blockTerminated = false;
 	return true;
@@ -1146,82 +1576,102 @@ private bool collectSwitchLabels(ref creek.emit_state.EmitState state, ecrs.regi
 
 // bounded: `creek.emit_state.maxEmitDepth`, `while`, `for`, `do ... while` lowering
 private bool emitIterationStatement(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
-	const raw = creek.emit_types.cstTrimmedText(state, node);
-	if (fp.string.startsWith(raw, "while")) return emitWhileLoop(state, node, depth);
-	if (fp.string.startsWith(raw, "for")) return emitForLoop(state, node, depth);
-	if (fp.string.startsWith(raw, "do")) return emitDoWhileLoop(state, node, depth);
-	return creek.emit_state.failEmit(state, "unsupported iteration statement");
+	immutable parts = extractLoopParts(state, node);
+	if (parts.bodyNode == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "unsupported iteration statement");
+	if (parts.elseNode != ecrs.registry.invalidEntity && !requireCreekDialect(state, "loop `else` clause"))
+		return false;
+	return emitVoidLoopWithParts(state, parts, null, depth);
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, `while` loop lowering
-private bool emitWhileLoop(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
-	const rules = &state.grammar.rules;
-	immutable condNode = creek.emit_types.findDirectChild(state, node, rules.expression);
-	immutable bodyNode = creek.emit_types.findDirectChild(state, node, rules.statement);
+// bounded: `creek.emit_state.maxEmitDepth`, statement-position `while`/`for`/`do` loop with optional label and `else`
+private bool emitVoidLoopWithParts(ref creek.emit_state.EmitState state, ref const LoopParts parts, const(char)[] labelName, size_t depth) @trusted {
+	if (parts.kind == LoopForm.forLoop)
+		return emitForLoopCore(state, parts, labelName, doir.core.strings.unnamed, creek.types.invalidType, false, depth);
+	if (parts.kind == LoopForm.whileLoop)
+		return emitWhileLoopCore(state, parts, labelName, doir.core.strings.unnamed, creek.types.invalidType, false, depth);
+	return emitDoWhileLoopCore(state, parts, labelName, doir.core.strings.unnamed, creek.types.invalidType, false, depth);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, `while` loop lowering (void or `break expr;` value form)
+private bool emitWhileLoopCore(ref creek.emit_state.EmitState state, ref const LoopParts parts, const(char)[] labelName, doir.core.strings.StringId resultSlot, creek.types.TypeId resultType, bool yieldsValue, size_t depth) @trusted {
 	immutable condLabel = creek.emit_state.freshName(state, "_wh_cond_");
+	immutable elseLabel = parts.elseNode != ecrs.registry.invalidEntity ? creek.emit_state.freshName(state, "_wh_else_") : doir.core.strings.refused;
 	immutable endLabel = creek.emit_state.freshName(state, "_wh_end_");
+	immutable naturalExit = elseLabel != doir.core.strings.refused ? elseLabel : endLabel;
 
 	emitPlaceLabel(state, condLabel);
-	immutable condVal = creek.emit_expr.emitRvalue(state, condNode, depth);
+	immutable condVal = creek.emit_expr.emitRvalue(state, parts.condNode, depth);
 	if (!condVal.valid) return false;
 	immutable flag = creek.emit_state.emitToU1(state, condVal.doirName, condVal.typeId);
 	immutable notFlag = creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "std.numbers.u1"), "std.logical_not", flag);
-	cast(void) creek.emit_state.emitBinaryCall(state, doir.core.strings.intern(*state.strings, "std.byte_pointer"), "std.jump_to_if", notFlag, endLabel);
+	cast(void) creek.emit_state.emitBinaryCall(state, doir.core.strings.intern(*state.strings, "std.byte_pointer"), "std.jump_to_if", notFlag, naturalExit);
 
-	if (!fp.dynarray.pushBack(state.loopStack, creek.emit_state.LoopTargets(endLabel, condLabel)))
-		return creek.emit_state.failEmit(state, "out of memory pushing loop targets");
-	scope(exit) fp.dynarray.removeAt(state.loopStack, fp.dynarray.size(state.loopStack) - 1);
+	creek.emit_state.LoopTargets target;
+	target.breakLabel = endLabel;
+	target.continueLabel = condLabel;
+	target.resultSlot = resultSlot;
+	target.resultType = resultType;
+	target.kind = yieldsValue ? creek.emit_state.LoopKind.breakValueLoop : creek.emit_state.LoopKind.statementLoop;
+	target.hasValueResult = yieldsValue;
+	if (!creek.emit_state.pushLoopTarget(state, target, labelName)) return false;
+	scope(exit) creek.emit_state.popLoopTarget(state);
 
-	if (!emitStatement(state, bodyNode, depth + 1)) return false;
+	if (!emitSingleStatementBranch(state, parts.bodyNode, depth + 1)) return false;
 	if (!state.blockTerminated) emitJumpTo(state, condLabel);
+	if (elseLabel != doir.core.strings.refused) {
+		emitPlaceLabel(state, elseLabel);
+		state.blockTerminated = false;
+		if (!emitLoopElseClause(state, parts.elseNode, resultSlot, resultType, yieldsValue, depth + 1)) return false;
+	}
 	emitPlaceLabel(state, endLabel);
 	state.blockTerminated = false;
 	return true;
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, `for` loop lowering
-private bool emitForLoop(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
-	const rules = &state.grammar.rules;
-	immutable headerNode = creek.emit_types.findDirectChild(state, node, rules.forHeader);
-	immutable bodyNode = creek.emit_types.findDirectChild(state, node, rules.statement);
-	if (headerNode == ecrs.registry.invalidEntity || bodyNode == ecrs.registry.invalidEntity)
-		return creek.emit_state.failEmit(state, "malformed for loop");
-
+// bounded: `creek.emit_state.maxEmitDepth`, `for` loop lowering (void or `break expr;` value form)
+private bool emitForLoopCore(ref creek.emit_state.EmitState state, ref const LoopParts parts, const(char)[] labelName, doir.core.strings.StringId resultSlot, creek.types.TypeId resultType, bool yieldsValue, size_t depth) @trusted {
 	if (!creek.emit_state.pushScope(state)) return false;
 	scope(exit) creek.emit_state.popScope(state);
 
-	ecrs.registry.EntityId initNode = ecrs.registry.invalidEntity;
-	ecrs.registry.EntityId condNode = ecrs.registry.invalidEntity;
-	ecrs.registry.EntityId stepNode = ecrs.registry.invalidEntity;
-	splitForHeader(state, headerNode, initNode, condNode, stepNode);
-
-	if (initNode != ecrs.registry.invalidEntity) {
-		if (!emitForInit(state, initNode, depth + 1)) return false;
-	}
+	if (parts.initNode != ecrs.registry.invalidEntity && !emitForInit(state, parts.initNode, depth + 1))
+		return false;
 	immutable condLabel = creek.emit_state.freshName(state, "_for_cond_");
 	immutable stepLabel = creek.emit_state.freshName(state, "_for_step_");
+	immutable elseLabel = parts.elseNode != ecrs.registry.invalidEntity ? creek.emit_state.freshName(state, "_for_else_") : doir.core.strings.refused;
 	immutable endLabel = creek.emit_state.freshName(state, "_for_end_");
+	immutable naturalExit = elseLabel != doir.core.strings.refused ? elseLabel : endLabel;
 
 	emitPlaceLabel(state, condLabel);
-	if (condNode != ecrs.registry.invalidEntity) {
-		immutable condVal = creek.emit_expr.emitRvalue(state, condNode, depth + 1);
+	if (parts.condNode != ecrs.registry.invalidEntity) {
+		immutable condVal = creek.emit_expr.emitRvalue(state, parts.condNode, depth + 1);
 		if (!condVal.valid) return false;
 		immutable flag = creek.emit_state.emitToU1(state, condVal.doirName, condVal.typeId);
 		immutable notFlag = creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "std.numbers.u1"), "std.logical_not", flag);
-		cast(void) creek.emit_state.emitBinaryCall(state, doir.core.strings.intern(*state.strings, "std.byte_pointer"), "std.jump_to_if", notFlag, endLabel);
+		cast(void) creek.emit_state.emitBinaryCall(state, doir.core.strings.intern(*state.strings, "std.byte_pointer"), "std.jump_to_if", notFlag, naturalExit);
 	}
 
-	if (!fp.dynarray.pushBack(state.loopStack, creek.emit_state.LoopTargets(endLabel, stepLabel)))
-		return creek.emit_state.failEmit(state, "out of memory pushing for-loop targets");
-	scope(exit) fp.dynarray.removeAt(state.loopStack, fp.dynarray.size(state.loopStack) - 1);
+	creek.emit_state.LoopTargets target;
+	target.breakLabel = endLabel;
+	target.continueLabel = stepLabel;
+	target.resultSlot = resultSlot;
+	target.resultType = resultType;
+	target.kind = yieldsValue ? creek.emit_state.LoopKind.breakValueLoop : creek.emit_state.LoopKind.statementLoop;
+	target.hasValueResult = yieldsValue;
+	if (!creek.emit_state.pushLoopTarget(state, target, labelName)) return false;
+	scope(exit) creek.emit_state.popLoopTarget(state);
 
-	if (!emitStatement(state, bodyNode, depth + 1)) return false;
+	if (!emitSingleStatementBranch(state, parts.bodyNode, depth + 1)) return false;
 	emitPlaceLabel(state, stepLabel);
 	state.blockTerminated = false;
-	if (stepNode != ecrs.registry.invalidEntity) {
-		if (!creek.emit_expr.emitExpression(state, stepNode, depth + 1).valid) return false;
-	}
+	if (parts.stepNode != ecrs.registry.invalidEntity && !creek.emit_expr.emitExpression(state, parts.stepNode, depth + 1).valid)
+		return false;
 	emitJumpTo(state, condLabel);
+	if (elseLabel != doir.core.strings.refused) {
+		emitPlaceLabel(state, elseLabel);
+		state.blockTerminated = false;
+		if (!emitLoopElseClause(state, parts.elseNode, resultSlot, resultType, yieldsValue, depth + 1)) return false;
+	}
 	emitPlaceLabel(state, endLabel);
 	state.blockTerminated = false;
 	return true;
@@ -1262,27 +1712,33 @@ private bool emitForInit(ref creek.emit_state.EmitState state, ecrs.registry.Ent
 	return true;
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, `do ... while` loop lowering
-private bool emitDoWhileLoop(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
-	const rules = &state.grammar.rules;
-	immutable bodyNode = creek.emit_types.findDirectChild(state, node, rules.statement);
-	immutable condNode = creek.emit_types.findDirectChild(state, node, rules.expression);
+// bounded: `creek.emit_state.maxEmitDepth`, `do ... while` loop lowering (void or `break expr;` value form)
+private bool emitDoWhileLoopCore(ref creek.emit_state.EmitState state, ref const LoopParts parts, const(char)[] labelName, doir.core.strings.StringId resultSlot, creek.types.TypeId resultType, bool yieldsValue, size_t depth) @trusted {
 	immutable topLabel = creek.emit_state.freshName(state, "_do_top_");
 	immutable condLabel = creek.emit_state.freshName(state, "_do_cond_");
 	immutable endLabel = creek.emit_state.freshName(state, "_do_end_");
 
 	emitPlaceLabel(state, topLabel);
-	if (!fp.dynarray.pushBack(state.loopStack, creek.emit_state.LoopTargets(endLabel, condLabel)))
-		return creek.emit_state.failEmit(state, "out of memory pushing do-while targets");
-	scope(exit) fp.dynarray.removeAt(state.loopStack, fp.dynarray.size(state.loopStack) - 1);
+	creek.emit_state.LoopTargets target;
+	target.breakLabel = endLabel;
+	target.continueLabel = condLabel;
+	target.resultSlot = resultSlot;
+	target.resultType = resultType;
+	target.kind = yieldsValue ? creek.emit_state.LoopKind.breakValueLoop : creek.emit_state.LoopKind.statementLoop;
+	target.hasValueResult = yieldsValue;
+	if (!creek.emit_state.pushLoopTarget(state, target, labelName)) return false;
+	scope(exit) creek.emit_state.popLoopTarget(state);
 
-	if (!emitStatement(state, bodyNode, depth + 1)) return false;
+	if (!emitSingleStatementBranch(state, parts.bodyNode, depth + 1)) return false;
 	emitPlaceLabel(state, condLabel);
 	state.blockTerminated = false;
-	immutable condVal = creek.emit_expr.emitRvalue(state, condNode, depth + 1);
+	immutable condVal = creek.emit_expr.emitRvalue(state, parts.condNode, depth + 1);
 	if (!condVal.valid) return false;
 	immutable flag = creek.emit_state.emitToU1(state, condVal.doirName, condVal.typeId);
 	cast(void) creek.emit_state.emitBinaryCall(state, doir.core.strings.intern(*state.strings, "std.byte_pointer"), "std.jump_to_if", flag, topLabel);
+	if (parts.elseNode != ecrs.registry.invalidEntity) {
+		if (!emitLoopElseClause(state, parts.elseNode, resultSlot, resultType, yieldsValue, depth + 1)) return false;
+	}
 	emitPlaceLabel(state, endLabel);
 	state.blockTerminated = false;
 	return true;
@@ -1291,43 +1747,105 @@ private bool emitDoWhileLoop(ref creek.emit_state.EmitState state, ecrs.registry
 // bounded: `creek.emit_state.maxEmitDepth`, `return`, `break`, `continue`, `goto`
 private bool emitJumpStatement(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
 	const raw = creek.emit_types.cstTrimmedText(state, node);
-	if (fp.string.startsWith(raw, "goto")) {
-		immutable identNode = creek.emit_types.findDirectChild(state, node, state.grammar.rules.identifier);
-		const targetName = creek.emit_types.extractIdentifierText(state, identNode);
-		if (targetName.length == 0) return creek.emit_state.failEmit(state, "malformed `goto` target");
-		immutable doirLabel = creek.emit_state.getOrCreateGotoLabel(state, targetName);
-		if (doirLabel == doir.core.strings.refused) return creek.emit_state.failEmit(state, "out of memory registering goto target");
-		emitJumpTo(state, doirLabel);
-		return true;
-	}
-	if (fp.string.startsWith(raw, "break")) {
-		immutable loopDepth = fp.dynarray.size(state.loopStack);
-		if (loopDepth == 0) return creek.emit_state.failEmit(state, "`break` outside loop or switch");
-		emitJumpTo(state, state.loopStack[loopDepth - 1].breakLabel);
-		return true;
-	}
-	if (fp.string.startsWith(raw, "continue")) {
-		for (size_t index = fp.dynarray.size(state.loopStack); index > 0; --index) {
-			if (!state.loopStack[index - 1].isSwitch) {
-				emitJumpTo(state, state.loopStack[index - 1].continueLabel);
-				return true;
-			}
-		}
-		return creek.emit_state.failEmit(state, "`continue` outside loop");
-	}
-	if (fp.string.startsWith(raw, "return")) {
-		immutable exprNode = creek.emit_types.findDirectChild(state, node, state.grammar.rules.expression);
-		if (exprNode == ecrs.registry.invalidEntity || creek.types.typeOf(*state.types, state.currentReturnType).kind == creek.types.TypeKind.void_) {
-			if (exprNode != ecrs.registry.invalidEntity && !creek.emit_expr.emitExpression(state, exprNode, depth).valid)
-				return false;
-			return emitVoidReturn(state);
-		}
-		immutable returnValue = creek.emit_expr.emitRvalue(state, exprNode, depth);
-		if (!returnValue.valid) return false;
-		immutable converted = creek.emit_state.emitConvert(state, returnValue.doirName, returnValue.typeId, state.currentReturnType);
-		return emitValueReturn(state, converted);
-	}
+	if (fp.string.startsWith(raw, "goto"))
+		return emitGotoJump(state, node);
+	if (fp.string.startsWith(raw, "break"))
+		return emitBreakJump(state, node, depth);
+	if (fp.string.startsWith(raw, "continue"))
+		return emitContinueJump(state, node, depth);
+	if (fp.string.startsWith(raw, "return"))
+		return emitReturnJump(state, node, depth);
 	return creek.emit_state.failEmit(state, "unsupported jump statement");
+}
+
+private bool emitGotoJump(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node) @trusted {
+	immutable identNode = creek.emit_types.findDirectChild(state, node, state.grammar.rules.identifier);
+	const targetName = creek.emit_types.extractIdentifierText(state, identNode);
+	if (targetName.length == 0) return creek.emit_state.failEmit(state, "malformed `goto` target");
+	immutable doirLabel = creek.emit_state.getOrCreateGotoLabel(state, targetName);
+	if (doirLabel == doir.core.strings.refused) return creek.emit_state.failEmit(state, "out of memory registering goto target");
+	if (!creek.emit_state.recordGotoJump(state, targetName)) return false;
+	emitJumpTo(state, doirLabel);
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, `break [label:] [expr];`
+private bool emitBreakJump(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
+	const(char)[] jumpLabel;
+	ecrs.registry.EntityId jumpExpr = ecrs.registry.invalidEntity;
+	creek.emit_types.extractJumpLabelAndExpr(state, node, jumpLabel, jumpExpr);
+	if ((jumpLabel.length > 0 || jumpExpr != ecrs.registry.invalidEntity) && !requireCreekDialect(state, "labeled or value-bearing `break`"))
+		return false;
+
+	immutable targetIdx = resolveJumpTarget(state, jumpLabel, jumpExpr != ecrs.registry.invalidEntity, true);
+	if (targetIdx == fp.pointer.notFound)
+		return creek.emit_state.failEmit(state, jumpLabel.length > 0 ? "unknown `break` target label" : "`break` outside loop, switch, or breakable block");
+	if (state.activeDeferId != 0 && targetIdx < state.deferLoopFloor)
+		return creek.emit_state.failEmit(state, "`break` cannot escape a `defer` body (CK-DeferEscape)");
+	if (crossesDynamicCollectingLoop(state, targetIdx))
+		return creek.emit_state.failEmit(state, "cannot `break` across a dynamic-size value-collecting loop (CK-LoopEscape)");
+
+	const target = &state.loopStack[targetIdx];
+	if (target.kind == creek.emit_state.LoopKind.collectDynamicLoop || target.kind == creek.emit_state.LoopKind.collectFixedLoop)
+		return creek.emit_state.failEmit(state, "cannot `break` out of a value-collecting loop (CK-LoopCollect)");
+	if (jumpExpr != ecrs.registry.invalidEntity) {
+		if (!target.hasValueResult)
+			return creek.emit_state.failEmit(state, "`break` with a value targets a non-value loop or block");
+		if (!storeYieldIntoSlot(state, jumpExpr, target.resultSlot, target.resultType, depth + 1))
+			return false;
+	} else if (target.hasValueResult) {
+		return creek.emit_state.failEmit(state, "value-yielding loop or block requires `break` with a value");
+	}
+	emitJumpTo(state, target.breakLabel);
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, `continue [label:] [expr];`
+private bool emitContinueJump(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
+	const(char)[] jumpLabel;
+	ecrs.registry.EntityId jumpExpr = ecrs.registry.invalidEntity;
+	creek.emit_types.extractJumpLabelAndExpr(state, node, jumpLabel, jumpExpr);
+	if ((jumpLabel.length > 0 || jumpExpr != ecrs.registry.invalidEntity) && !requireCreekDialect(state, "labeled or value-bearing `continue`"))
+		return false;
+
+	immutable targetIdx = resolveJumpTarget(state, jumpLabel, jumpExpr != ecrs.registry.invalidEntity, false);
+	if (targetIdx == fp.pointer.notFound)
+		return creek.emit_state.failEmit(state, jumpLabel.length > 0 ? "unknown `continue` target label" : "`continue` outside loop");
+	if (state.activeDeferId != 0 && targetIdx < state.deferLoopFloor)
+		return creek.emit_state.failEmit(state, "`continue` cannot escape a `defer` body (CK-DeferEscape)");
+	if (crossesDynamicCollectingLoop(state, targetIdx))
+		return creek.emit_state.failEmit(state, "cannot `continue` across a dynamic-size value-collecting loop (CK-LoopEscape)");
+
+	const target = &state.loopStack[targetIdx];
+	if (target.kind == creek.emit_state.LoopKind.switchStmt || target.kind == creek.emit_state.LoopKind.valueBlock)
+		return creek.emit_state.failEmit(state, "`continue` cannot target a `switch` or block");
+	immutable isCollect = target.kind == creek.emit_state.LoopKind.collectFixedLoop || target.kind == creek.emit_state.LoopKind.collectDynamicLoop;
+	if (isCollect) {
+		if (jumpExpr == ecrs.registry.invalidEntity)
+			return creek.emit_state.failEmit(state, "`continue` in a value-collecting loop must provide a value (CK-LoopCollect)");
+		if (!storeYieldIntoSlot(state, jumpExpr, target.resultSlot, target.resultType, depth + 1))
+			return false;
+	} else if (jumpExpr != ecrs.registry.invalidEntity) {
+		return creek.emit_state.failEmit(state, "`continue` with a value is only valid in a value-collecting loop");
+	}
+	emitJumpTo(state, target.continueLabel);
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, `return [expr];`
+private bool emitReturnJump(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
+	if (state.activeDeferId != 0)
+		return creek.emit_state.failEmit(state, "`return` cannot escape a `defer` body (CK-DeferEscape)");
+	immutable exprNode = creek.emit_types.findDirectChild(state, node, state.grammar.rules.expression);
+	if (exprNode == ecrs.registry.invalidEntity || creek.types.typeOf(*state.types, state.currentReturnType).kind == creek.types.TypeKind.void_) {
+		if (exprNode != ecrs.registry.invalidEntity && !creek.emit_expr.emitExpression(state, exprNode, depth).valid)
+			return false;
+		return emitVoidReturn(state);
+	}
+	immutable returnValue = creek.emit_expr.emitRvalue(state, exprNode, depth);
+	if (!returnValue.valid) return false;
+	immutable converted = creek.emit_state.emitConvert(state, returnValue.doirName, returnValue.typeId, state.currentReturnType);
+	return emitValueReturn(state, converted);
 }
 
 private void emitPlaceLabel(ref creek.emit_state.EmitState state, doir.core.strings.StringId labelName) {
@@ -1362,6 +1880,1119 @@ private bool emitValueReturn(ref creek.emit_state.EmitState state, doir.core.str
 		return creek.emit_state.failEmit(state, "out of memory emitting return");
 	state.blockTerminated = true;
 	return true;
+}
+
+
+// --- Creek expression blocks, expression `if`, expression loops, and `defer` -
+
+private enum LoopForm : ubyte {
+	forLoop,
+	whileLoop,
+	doWhileLoop,
+}
+
+private struct LoopParts {
+	LoopForm kind = LoopForm.forLoop;
+	ecrs.registry.EntityId initNode = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId condNode = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId stepNode = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId bodyNode = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId elseNode = ecrs.registry.invalidEntity;
+}
+
+private struct DeferredLocalInit {
+	doir.core.strings.StringId slotId = doir.core.strings.unnamed;
+	creek.types.TypeId varType = creek.types.invalidType;
+	ecrs.registry.EntityId initNode = ecrs.registry.invalidEntity;
+}
+
+private bool requireCreekDialect(ref creek.emit_state.EmitState state, const(char)[] feature) {
+	if (state.grammar.dialect == creek.driver.Dialect.creek) return true;
+	fp.string.String message;
+	scope(exit) fp.string.free(message);
+	cast(void) fp.string.append(message, feature, " requires Creek dialect mode (--std=creek or .ck)");
+	return creek.emit_state.failEmit(state, fp.string.slice(message));
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, checking whether a `block_expression` has a direct `defer` item (without crossing nested blocks)
+private bool directBlockContainsDefer(ref const creek.emit_state.EmitState state, ecrs.registry.EntityId blockNode) @trusted {
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, blockNode)) {
+		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId != rules.blockItem) continue;
+		if (creek.emit_types.findDirectChild(state, child, rules.deferStatement) != ecrs.registry.invalidEntity)
+			return true;
+	}
+	return false;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, emitting a `switch` block's items flat so `case` labels stay in the switch block
+private bool emitBlockItemsFlat(ref creek.emit_state.EmitState state, ecrs.registry.EntityId blockNode, size_t depth) @trusted {
+	if (!creek.emit_state.pushScope(state)) return false;
+	scope(exit) creek.emit_state.popScope(state);
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, blockNode)) {
+		if (shouldSkipDeadItem(state, child)) continue;
+		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId == rules.blockItem) {
+			if (!emitBlockItem(state, child, depth + 1)) return false;
+		}
+	}
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, wrapping an unbraced `defer` branch/body in `std.run_block`
+private bool emitSingleStatementBranch(ref creek.emit_state.EmitState state, ecrs.registry.EntityId stmtNode, size_t depth) @trusted {
+	immutable unwrapped = creek.emit_types.unwrapControlStatement(state, stmtNode);
+	if (parse.cst.syntaxNodeOf(*state.store, unwrapped).ruleId != state.grammar.rules.deferStatement)
+		return emitStatement(state, stmtNode, depth);
+
+	immutable blkName = creek.emit_state.freshName(state, "_defwrap_");
+	immutable wrapBlockId = doir.core.builders.pushBlock(state.activeBlock, blkName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (wrapBlockId == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting unbraced defer wrapper");
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock.block = wrapBlockId;
+	state.blockTerminated = false;
+	bool ok = creek.emit_state.pushScope(state);
+	if (ok) {
+		scope(exit) creek.emit_state.popScope(state);
+		ok = emitDeferStatement(state, unwrapped, depth + 1) && emitNothingBlockResult(state);
+	}
+	state.activeBlock.block = savedBlock;
+	state.blockTerminated = savedTerm;
+	if (!ok) return false;
+	immutable doir.core.strings.StringId[1] runArgs = [blkName];
+	return doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, doir.core.strings.intern(*state.strings, "void"), doir.core.strings.intern(*state.strings, "std.run_block"), runArgs[]) != ecrs.registry.invalidEntity;
+}
+
+private bool emitNothingBlockResult(ref creek.emit_state.EmitState state) {
+	immutable deduced = doir.core.strings.intern(*state.strings, "_");
+	immutable brCallee = doir.core.strings.intern(*state.strings, "std.block_result");
+	immutable doir.core.strings.StringId[1] resultArgs = [doir.core.strings.intern(*state.strings, "std.nothing")];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, deduced, brCallee, resultArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting void block_result");
+	return true;
+}
+
+private bool emitValueBlockResult(ref creek.emit_state.EmitState state, doir.core.strings.StringId valueName) {
+	if (valueName == doir.core.strings.refused) return false;
+	immutable deduced = doir.core.strings.intern(*state.strings, "_");
+	immutable brCallee = doir.core.strings.intern(*state.strings, "std.block_result");
+	immutable doir.core.strings.StringId[1] resultArgs = [valueName];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, deduced, brCallee, resultArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting value block_result");
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, emitting a block's trailing value node (`tail_expression` or trailing braced item)
+private creek.emit_state.EmittedValue emitTailNodeValue(ref creek.emit_state.EmitState state, ecrs.registry.EntityId tailNode, creek.types.TypeId expectedType, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	immutable rule = parse.cst.syntaxNodeOf(*state.store, tailNode).ruleId;
+	if (rule == rules.tailExpression)
+		return creek.emit_expr.emitRvalue(state, tailNode, depth + 1);
+	if (rule == rules.blockItem) {
+		foreach (child; parse.cst.childrenOf(*state.store, tailNode)) {
+			immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+			if (childRule == rules.labeledItem)
+				return emitLabeledItemAsValue(state, child, expectedType, depth + 1);
+			if (childRule == rules.unlabeledStatement) {
+				immutable inner = creek.emit_types.unwrapControlStatement(state, child);
+				immutable innerRule = parse.cst.syntaxNodeOf(*state.store, inner).ruleId;
+				if (innerRule == rules.blockExpression)
+					return emitBlockExprValue(state, inner, null, expectedType, depth + 1);
+				if (innerRule == rules.selectionStatement)
+					return emitIfExprValue(state, inner, expectedType, depth + 1);
+				if (innerRule == rules.iterationStatement)
+					return emitLoopExprValue(state, inner, null, expectedType, doir.core.strings.unnamed, depth + 1);
+			}
+		}
+	}
+	return creek.emit_expr.emitRvalue(state, tailNode, depth + 1);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, emitting a trailing labeled loop or block as a value expression
+private creek.emit_state.EmittedValue emitLabeledItemAsValue(ref creek.emit_state.EmitState state, ecrs.registry.EntityId itemNode, creek.types.TypeId expectedType, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	const(char)[] labelName;
+	foreach (child; parse.cst.childrenOf(*state.store, itemNode)) {
+		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (rule == rules.label) {
+			if (!placeCstLabel(state, child, labelName)) return creek.emit_state.EmittedValue.init;
+		} else if (rule == rules.unlabeledStatement) {
+			immutable inner = creek.emit_types.unwrapControlStatement(state, child);
+			immutable innerRule = parse.cst.syntaxNodeOf(*state.store, inner).ruleId;
+			if (innerRule == rules.blockExpression)
+				return emitBlockExprValue(state, inner, labelName, expectedType, depth + 1);
+			if (innerRule == rules.iterationStatement)
+				return emitLoopExprValue(state, inner, labelName, expectedType, doir.core.strings.unnamed, depth + 1);
+			if (innerRule == rules.selectionStatement)
+				return emitIfExprValue(state, inner, expectedType, depth + 1);
+		}
+	}
+	return creek.emit_state.EmittedValue(doir.core.strings.unnamed, creek.types.builtinType(*state.types, creek.types.TypeKind.void_), false, true, true);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, straight-line expression block lowering directly to `std.run_block` (`CK-Block`)
+private creek.emit_state.EmittedValue emitSimpleBlockExpr(ref creek.emit_state.EmitState state, ecrs.registry.EntityId blockNode, ecrs.registry.EntityId tailNode, creek.types.TypeId expectedType, size_t depth) @trusted {
+	immutable blkName = creek.emit_state.freshName(state, "_eblk_");
+	immutable innerBlockId = doir.core.builders.pushBlock(state.activeBlock, blkName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (innerBlockId == ecrs.registry.invalidEntity) {
+		cast(void) creek.emit_state.failEmit(state, "out of memory creating expression block");
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock.block = innerBlockId;
+	state.blockTerminated = false;
+
+	creek.types.TypeId resultType = creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+	bool isVoid = true;
+	bool ok = creek.emit_state.pushScope(state);
+	if (ok) {
+		scope(exit) creek.emit_state.popScope(state);
+		const rules = &state.grammar.rules;
+		foreach (child; parse.cst.childrenOf(*state.store, blockNode)) {
+			if (child == tailNode) continue;
+			if (shouldSkipDeadItem(state, child)) continue;
+			if (parse.cst.syntaxNodeOf(*state.store, child).ruleId == rules.blockItem) {
+				if (!emitBlockItem(state, child, depth + 1)) { ok = false; break; }
+			}
+		}
+		if (ok && tailNode != ecrs.registry.invalidEntity && !state.blockTerminated) {
+			immutable tailVal = emitTailNodeValue(state, tailNode, expectedType, depth + 1);
+			if (!tailVal.valid) {
+				ok = false;
+			} else if (!state.blockTerminated && !tailVal.isVoid) {
+				immutable destType = (expectedType != creek.types.invalidType && creek.types.typeOf(*state.types, expectedType).kind != creek.types.TypeKind.void_)
+					? expectedType
+					: tailVal.typeId;
+				immutable conv = creek.emit_state.emitConvert(state, tailVal.doirName, tailVal.typeId, destType);
+				resultType = destType;
+				isVoid = false;
+				ok = emitValueBlockResult(state, conv);
+			} else if (!state.blockTerminated) {
+				ok = emitNothingBlockResult(state);
+			}
+		} else if (ok && !state.blockTerminated) {
+			ok = emitNothingBlockResult(state);
+		}
+	}
+	immutable innerTerminated = state.blockTerminated;
+	state.activeBlock.block = savedBlock;
+	state.blockTerminated = savedTerm;
+	if (!ok) return creek.emit_state.EmittedValue.init;
+
+	immutable resDoir = isVoid
+		? doir.core.strings.intern(*state.strings, "void")
+		: creek.types.ensureDoirType(*state.types, resultType, state.typesBlock, *state.strings);
+	immutable resName = isVoid ? doir.core.strings.unnamed : creek.emit_state.freshName(state, "_ebres_");
+	immutable doir.core.strings.StringId[1] runArgs = [blkName];
+	if (doir.core.builders.pushCall(state.activeBlock, resName, resDoir, doir.core.strings.intern(*state.strings, "std.run_block"), runArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	if (innerTerminated && !emitHaltTerminator(state))
+		return creek.emit_state.EmittedValue.init;
+	return creek.emit_state.EmittedValue(resName, resultType, false, isVoid, true);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, labeled or freestanding early-break expression block (`blk: { if (c) break blk: -1; val }`)
+private creek.emit_state.EmittedValue emitBreakableBlockExpr(ref creek.emit_state.EmitState state, ecrs.registry.EntityId blockNode, const(char)[] labelName, ref const creek.emit_types.ControlBodyAnalysis info, creek.types.TypeId expectedType, size_t depth) @trusted {
+	creek.types.TypeId resType = creek.emit_types.unifyBranchTypes(*state.types, info.tailType, info.breakType);
+	if (resType == creek.types.invalidType && expectedType != creek.types.invalidType)
+		resType = expectedType;
+	immutable isVoid = resType == creek.types.invalidType || creek.types.typeOf(*state.types, resType).kind == creek.types.TypeKind.void_;
+	if (isVoid) resType = creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+
+	doir.core.strings.StringId resSlot = doir.core.strings.unnamed;
+	doir.core.strings.StringId resDoir = doir.core.strings.intern(*state.strings, "void");
+	if (!isVoid) {
+		resDoir = creek.types.ensureDoirType(*state.types, resType, state.typesBlock, *state.strings);
+		immutable ptrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, resType), state.typesBlock, *state.strings);
+		resSlot = creek.emit_state.emitUnaryCall(state, ptrDoir, "std.stack.allocate", resDoir);
+		if (resSlot == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
+	}
+
+	immutable endLabel = creek.emit_state.freshName(state, "_blk_end_");
+	immutable blkName = creek.emit_state.freshName(state, "_bblk_");
+	immutable innerBlockId = doir.core.builders.pushBlock(state.activeBlock, blkName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (innerBlockId == ecrs.registry.invalidEntity) return creek.emit_state.EmittedValue.init;
+
+	creek.emit_state.LoopTargets target;
+	target.breakLabel = endLabel;
+	target.continueLabel = doir.core.strings.refused;
+	target.resultSlot = resSlot;
+	target.resultType = resType;
+	target.kind = creek.emit_state.LoopKind.valueBlock;
+	target.hasValueResult = !isVoid;
+	if (!creek.emit_state.pushLoopTarget(state, target, labelName)) return creek.emit_state.EmittedValue.init;
+
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock.block = innerBlockId;
+	state.blockTerminated = false;
+
+	bool ok = creek.emit_state.pushScope(state);
+	if (ok) {
+		scope(exit) creek.emit_state.popScope(state);
+		const rules = &state.grammar.rules;
+		foreach (child; parse.cst.childrenOf(*state.store, blockNode)) {
+			if (child == info.tailNode) continue;
+			if (shouldSkipDeadItem(state, child)) continue;
+			if (parse.cst.syntaxNodeOf(*state.store, child).ruleId == rules.blockItem) {
+				if (!emitBlockItem(state, child, depth + 1)) { ok = false; break; }
+			}
+		}
+		if (ok && info.tailNode != ecrs.registry.invalidEntity && !state.blockTerminated) {
+			immutable tailVal = emitTailNodeValue(state, info.tailNode, isVoid ? creek.types.invalidType : resType, depth + 1);
+			if (!tailVal.valid) {
+				ok = false;
+			} else if (!isVoid && !state.blockTerminated && !tailVal.isVoid) {
+				immutable conv = creek.emit_state.emitConvert(state, tailVal.doirName, tailVal.typeId, resType);
+				ok = creek.emit_state.emitBinaryCall(state, resDoir, "std.pointers.store", resSlot, conv) != doir.core.strings.refused;
+			}
+		}
+		if (ok && !state.blockTerminated)
+			ok = emitNothingBlockResult(state);
+	}
+	state.activeBlock.block = savedBlock;
+	state.blockTerminated = savedTerm;
+	creek.emit_state.popLoopTarget(state);
+	if (!ok) return creek.emit_state.EmittedValue.init;
+
+	immutable doir.core.strings.StringId[1] runArgs = [blkName];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, doir.core.strings.intern(*state.strings, "void"), doir.core.strings.intern(*state.strings, "std.run_block"), runArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	emitPlaceLabel(state, endLabel);
+	state.blockTerminated = false;
+	if (isVoid) return creek.emit_state.EmittedValue(doir.core.strings.unnamed, resType, false, true, true);
+	immutable loaded = creek.emit_state.emitUnaryCall(state, resDoir, "std.pointers.load", resSlot);
+	return creek.emit_state.EmittedValue(loaded, resType, false, false, loaded != doir.core.strings.refused);
+}
+
+private struct BranchEmitOutcome {
+	bool ok = false;
+	bool terminated = false;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, void single-branch `if` expression (`CK-If`)
+private creek.emit_state.EmittedValue emitVoidIfExpr(ref creek.emit_state.EmitState state, doir.core.strings.StringId condFlag, ecrs.registry.EntityId thenNode, size_t depth) @trusted {
+	immutable voidType = creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+	immutable thenName = creek.emit_state.freshName(state, "_ift_");
+	immutable elseName = creek.emit_state.freshName(state, "_ife_");
+	if (!emitIfBranchBlock(state, thenName, thenNode, voidType, true, depth + 1).ok)
+		return creek.emit_state.EmittedValue.init;
+
+	immutable elseBlkId = doir.core.builders.pushBlock(state.activeBlock, elseName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (elseBlkId == ecrs.registry.invalidEntity) return creek.emit_state.EmittedValue.init;
+	immutable savedBlock = state.activeBlock.block;
+	state.activeBlock.block = elseBlkId;
+	immutable elseOk = emitNothingBlockResult(state);
+	state.activeBlock.block = savedBlock;
+	if (!elseOk) return creek.emit_state.EmittedValue.init;
+
+	immutable doir.core.strings.StringId[3] ifArgs = [condFlag, thenName, elseName];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, doir.core.strings.intern(*state.strings, "void"), doir.core.strings.intern(*state.strings, "std.if"), ifArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	return creek.emit_state.EmittedValue(doir.core.strings.unnamed, voidType, false, true, true);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, value-producing two-branch `if`/`else` expression (`CK-If`)
+private creek.emit_state.EmittedValue emitTwoBranchIfExpr(ref creek.emit_state.EmitState state, doir.core.strings.StringId condFlag, ecrs.registry.EntityId thenNode, ecrs.registry.EntityId elseNode, creek.types.TypeId expectedType, size_t depth) @trusted {
+	immutable thenRaw = inferIfBranchForEmit(state, thenNode, depth + 1);
+	immutable elseRaw = inferIfBranchForEmit(state, elseNode, depth + 1);
+	immutable voidType = creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+
+	creek.types.TypeId resType = creek.types.invalidType;
+	bool isVoid = false;
+	if (thenRaw == creek.types.invalidType && elseRaw == creek.types.invalidType) {
+		resType = voidType;
+		isVoid = true;
+	} else {
+		resType = creek.emit_types.unifyBranchTypes(*state.types, thenRaw, elseRaw);
+		if (resType == creek.types.invalidType) {
+			cast(void) creek.emit_state.failEmit(state, "incompatible branch types in `if` expression (CK-If)");
+			return creek.emit_state.EmittedValue.init;
+		}
+		isVoid = creek.types.typeOf(*state.types, resType).kind == creek.types.TypeKind.void_;
+	}
+	if (!isVoid && expectedType != creek.types.invalidType && creek.types.typeOf(*state.types, expectedType).kind == creek.types.TypeKind.void_)
+		isVoid = true;
+
+	immutable thenName = creek.emit_state.freshName(state, "_ift_");
+	immutable elseName = creek.emit_state.freshName(state, "_ife_");
+	immutable thenOutcome = emitIfBranchBlock(state, thenName, thenNode, resType, isVoid, depth + 1);
+	if (!thenOutcome.ok) return creek.emit_state.EmittedValue.init;
+	immutable elseOutcome = emitIfBranchBlock(state, elseName, elseNode, resType, isVoid, depth + 1);
+	if (!elseOutcome.ok) return creek.emit_state.EmittedValue.init;
+
+	immutable resDoir = isVoid
+		? doir.core.strings.intern(*state.strings, "void")
+		: creek.types.ensureDoirType(*state.types, resType, state.typesBlock, *state.strings);
+	immutable resName = isVoid ? doir.core.strings.unnamed : creek.emit_state.freshName(state, "_ifres_");
+	immutable doir.core.strings.StringId[3] ifArgs = [condFlag, thenName, elseName];
+	if (doir.core.builders.pushCall(state.activeBlock, resName, resDoir, doir.core.strings.intern(*state.strings, "std.if"), ifArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	if (thenOutcome.terminated && elseOutcome.terminated && !emitHaltTerminator(state))
+		return creek.emit_state.EmittedValue.init;
+	return creek.emit_state.EmittedValue(resName, isVoid ? voidType : resType, false, isVoid, true);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, inferring one `if` branch type while treating diverging branches as `invalidType`
+private creek.types.TypeId inferIfBranchForEmit(ref creek.emit_state.EmitState state, ecrs.registry.EntityId branchNode, size_t depth) @trusted {
+	immutable unwrapped = creek.emit_types.unwrapControlStatement(state, branchNode);
+	const rules = &state.grammar.rules;
+	immutable rule = parse.cst.syntaxNodeOf(*state.store, unwrapped).ruleId;
+	if (rule == rules.jumpStatement) return creek.types.invalidType;
+	if (rule == rules.blockExpression) {
+		immutable tail = creek.emit_types.findBlockValueTail(state, unwrapped);
+		if (tail == ecrs.registry.invalidEntity && blockEndsWithJump(state, unwrapped))
+			return creek.types.invalidType;
+	}
+	return creek.emit_types.inferExpressionType(state, unwrapped, depth + 1);
+}
+
+private bool blockEndsWithJump(ref const creek.emit_state.EmitState state, ecrs.registry.EntityId blockNode) @trusted {
+	const rules = &state.grammar.rules;
+	ecrs.registry.EntityId lastItem = ecrs.registry.invalidEntity;
+	foreach (child; parse.cst.childrenOf(*state.store, blockNode)) {
+		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId == rules.blockItem)
+			lastItem = child;
+	}
+	if (lastItem == ecrs.registry.invalidEntity) return false;
+	immutable unwrapped = creek.emit_types.unwrapControlStatement(state, lastItem);
+	return parse.cst.syntaxNodeOf(*state.store, unwrapped).ruleId == rules.jumpStatement;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, emitting one `std.if` branch block (`then` or `else`)
+private BranchEmitOutcome emitIfBranchBlock(ref creek.emit_state.EmitState state, doir.core.strings.StringId blkName, ecrs.registry.EntityId branchNode, creek.types.TypeId resultType, bool isVoid, size_t depth) @trusted {
+	BranchEmitOutcome outcome;
+	immutable branchBlkId = doir.core.builders.pushBlock(state.activeBlock, blkName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (branchBlkId == ecrs.registry.invalidEntity) {
+		cast(void) creek.emit_state.failEmit(state, "out of memory creating `if` branch block");
+		return outcome;
+	}
+
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock.block = branchBlkId;
+	state.blockTerminated = false;
+
+	bool ok = true;
+	immutable unwrapped = creek.emit_types.unwrapControlStatement(state, branchNode);
+	const rules = &state.grammar.rules;
+	immutable rule = parse.cst.syntaxNodeOf(*state.store, unwrapped).ruleId;
+	if (rule == rules.jumpStatement || rule == rules.deferStatement) {
+		ok = emitStatement(state, unwrapped, depth + 1);
+		if (ok && !state.blockTerminated)
+			ok = emitNothingBlockResult(state);
+	} else if (rule == rules.blockExpression) {
+		ok = emitDirectBranchBlock(state, unwrapped, resultType, isVoid, depth + 1);
+	} else {
+		immutable branchVal = emitBranchNodeValue(state, unwrapped, isVoid ? creek.types.invalidType : resultType, depth + 1);
+		if (!branchVal.valid) {
+			ok = false;
+		} else if (!state.blockTerminated) {
+			if (isVoid || branchVal.isVoid) {
+				ok = emitNothingBlockResult(state);
+			} else {
+				immutable conv = creek.emit_state.emitConvert(state, branchVal.doirName, branchVal.typeId, resultType);
+				ok = emitValueBlockResult(state, conv);
+			}
+		}
+	}
+	outcome.ok = ok;
+	outcome.terminated = state.blockTerminated;
+	state.activeBlock.block = savedBlock;
+	state.blockTerminated = savedTerm;
+	return outcome;
+}
+
+private bool emitHaltTerminator(ref creek.emit_state.EmitState state) {
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	immutable haltCallee = doir.core.strings.intern(*state.strings, "std.halt");
+	immutable doir.core.strings.StringId[0] emptyArgs;
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, haltCallee, emptyArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting std.halt");
+	state.blockTerminated = true;
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, emitting a `block_expression` directly into an `if` branch block so `return` terminates cleanly (`WF-Term`)
+private bool emitDirectBranchBlock(ref creek.emit_state.EmitState state, ecrs.registry.EntityId blockNode, creek.types.TypeId resultType, bool isVoid, size_t depth) @trusted {
+	immutable info = creek.emit_types.analyzeControlBody(state, blockNode, null, creek.emit_types.ControlAnalysisMode.blockBody, depth + 1);
+	if (info.hasValueBreak) {
+		immutable blockVal = emitBreakableBlockExpr(state, blockNode, null, info, isVoid ? creek.types.invalidType : resultType, depth + 1);
+		if (!blockVal.valid) return false;
+		if (state.blockTerminated) return true;
+		if (isVoid || blockVal.isVoid) return emitNothingBlockResult(state);
+		immutable conv = creek.emit_state.emitConvert(state, blockVal.doirName, blockVal.typeId, resultType);
+		return emitValueBlockResult(state, conv);
+	}
+	if (!creek.emit_state.pushScope(state)) return false;
+	scope(exit) creek.emit_state.popScope(state);
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, blockNode)) {
+		if (child == info.tailNode) continue;
+		if (shouldSkipDeadItem(state, child)) continue;
+		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId == rules.blockItem) {
+			if (!emitBlockItem(state, child, depth + 1)) return false;
+		}
+	}
+	if (info.tailNode != ecrs.registry.invalidEntity && !state.blockTerminated) {
+		immutable tailVal = emitTailNodeValue(state, info.tailNode, isVoid ? creek.types.invalidType : resultType, depth + 1);
+		if (!tailVal.valid) return false;
+		if (state.blockTerminated) return true;
+		if (isVoid || tailVal.isVoid) return emitNothingBlockResult(state);
+		immutable conv = creek.emit_state.emitConvert(state, tailVal.doirName, tailVal.typeId, resultType);
+		return emitValueBlockResult(state, conv);
+	}
+	return state.blockTerminated ? true : emitNothingBlockResult(state);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, emitting an `if` branch expression or block without redundant nesting
+private creek.emit_state.EmittedValue emitBranchNodeValue(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, creek.types.TypeId expectedType, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	immutable rule = parse.cst.syntaxNodeOf(*state.store, node).ruleId;
+	if (rule == rules.blockExpression)
+		return emitBlockExprValue(state, node, null, expectedType, depth + 1);
+	if (rule == rules.ifExpression || rule == rules.selectionStatement)
+		return emitIfExprValue(state, node, expectedType, depth + 1);
+	if (rule == rules.loopExpression || rule == rules.iterationStatement)
+		return emitLoopExprValue(state, node, null, expectedType, doir.core.strings.unnamed, depth + 1);
+	if (rule == rules.labeledExpression)
+		return emitLabeledExprValue(state, node, expectedType, doir.core.strings.unnamed, depth + 1);
+	if (rule == rules.expressionStatement) {
+		if (!emitExpressionStatement(state, node, depth + 1)) return creek.emit_state.EmittedValue.init;
+		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, creek.types.builtinType(*state.types, creek.types.TypeKind.void_), false, true, true);
+	}
+	return creek.emit_expr.emitRvalue(state, node, depth + 1);
+}
+
+private LoopParts extractLoopParts(ref const creek.emit_state.EmitState state, ecrs.registry.EntityId loopNode) @trusted {
+	LoopParts parts;
+	const rules = &state.grammar.rules;
+	const raw = creek.emit_types.cstTrimmedText(state, loopNode);
+	if (fp.string.startsWith(raw, "while")) parts.kind = LoopForm.whileLoop;
+	else if (fp.string.startsWith(raw, "do")) parts.kind = LoopForm.doWhileLoop;
+	else parts.kind = LoopForm.forLoop;
+
+	foreach (child; parse.cst.childrenOf(*state.store, loopNode)) {
+		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (rule == rules.forHeader) {
+			splitForHeader(state, child, parts.initNode, parts.condNode, parts.stepNode);
+		} else if (rule == rules.expression && parts.condNode == ecrs.registry.invalidEntity) {
+			parts.condNode = child;
+		} else if (rule == rules.blockExpression || rule == rules.statement || rule == rules.branchExpression) {
+			if (parts.bodyNode == ecrs.registry.invalidEntity) parts.bodyNode = child;
+			else parts.elseNode = child;
+		}
+	}
+	return parts;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, analyzing a loop body with any `for_init` declarations visible in scope
+private creek.emit_types.ControlBodyAnalysis analyzeLoopWithHeader(ref creek.emit_state.EmitState state, ref const LoopParts parts, const(char)[] labelName, size_t depth) @trusted {
+	if (!creek.emit_state.pushScope(state)) return creek.emit_types.ControlBodyAnalysis.init;
+	scope(exit) creek.emit_state.popScope(state);
+
+	if (parts.initNode != ecrs.registry.invalidEntity) {
+		immutable declNode = creek.emit_types.findDirectChild(state, parts.initNode, state.grammar.rules.declaration);
+		if (declNode != ecrs.registry.invalidEntity)
+			registerSpeculativeForInit(state, declNode, depth + 1);
+	}
+	return creek.emit_types.analyzeControlBody(state, parts.bodyNode, labelName, creek.emit_types.ControlAnalysisMode.loopBody, depth + 1);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, registering `for (int i = 0; ...)` types temporarily during loop analysis
+private void registerSpeculativeForInit(ref creek.emit_state.EmitState state, ecrs.registry.EntityId declNode, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	immutable specNode = creek.emit_types.findDirectChild(state, declNode, rules.declarationSpecifiers);
+	if (specNode == ecrs.registry.invalidEntity) return;
+	immutable savedFailed = state.failed;
+	immutable spec = creek.emit_types.resolveDeclSpecifiers(state, specNode, depth + 1);
+	state.failed = savedFailed;
+	if (!spec.ok) return;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) initDecls;
+	scope(exit) fp.dynarray.free(initDecls);
+	collectInitDeclarators(state, declNode, initDecls);
+	foreach (initDecl; fp.dynarray.slice(initDecls)) {
+		immutable declaratorNode = creek.emit_types.findDirectChild(state, initDecl, rules.declarator);
+		if (declaratorNode == ecrs.registry.invalidEntity) continue;
+		auto resolved = creek.emit_types.resolveDeclarator(state, declaratorNode, spec.baseType, depth + 1, creek.emit_types.specQualifiers(spec));
+		scope(exit) creek.emit_types.freeDeclarator(resolved);
+		if (!resolved.ok || fp.string.size(resolved.name) == 0) continue;
+		creek.types.TypeId varType = resolved.fullType;
+		if (spec.isAuto && !spec.hasTypeSpec) {
+			immutable initNode = creek.emit_types.findDirectChild(state, initDecl, rules.initializer);
+			if (initNode != ecrs.registry.invalidEntity)
+				varType = creek.emit_types.decayType(*state.types, creek.emit_types.inferExpressionType(state, initNode, depth + 1));
+		}
+		if (varType == creek.types.invalidType) continue;
+		creek.emit_state.SymbolEntry entry;
+		const copy = fp.string.clone(fp.string.slice(resolved.name));
+		if (!copy.isNull) {
+			entry.name = cast(fp.string.String) copy.get;
+			entry.typeId = varType;
+			entry.kind = creek.emit_state.SymbolKind.localSlot;
+			cast(void) creek.emit_state.registerSymbol(state, entry);
+		}
+	}
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, lowering a value-collecting loop (`CK-LoopCollect`) onto `creek.control.collect_*`
+private creek.emit_state.EmittedValue emitCollectingLoop(ref creek.emit_state.EmitState state, ref const LoopParts parts, ref const creek.emit_types.ControlBodyAnalysis info, const(char)[] labelName, creek.types.TypeId expectedType, doir.core.strings.StringId destArraySlot, size_t depth) @trusted {
+	if (parts.elseNode != ecrs.registry.invalidEntity) {
+		cast(void) creek.emit_state.failEmit(state, "value-collecting loop cannot have an `else` clause");
+		return creek.emit_state.EmittedValue.init;
+	}
+	if (info.hasBareBreak) {
+		cast(void) creek.emit_state.failEmit(state, "cannot `break` out of a value-collecting loop (CK-LoopCollect)");
+		return creek.emit_state.EmittedValue.init;
+	}
+	if (info.hasBareContinue) {
+		cast(void) creek.emit_state.failEmit(state, "`continue` in a value-collecting loop must provide a value (CK-LoopCollect)");
+		return creek.emit_state.EmittedValue.init;
+	}
+
+	immutable isFixedArray = destArraySlot != doir.core.strings.unnamed
+		&& expectedType != creek.types.invalidType
+		&& creek.types.typeOf(*state.types, expectedType).kind == creek.types.TypeKind.array;
+	creek.types.TypeId elemType = creek.emit_types.unifyBranchTypes(*state.types, info.tailType, info.continueType);
+	if (isFixedArray) {
+		elemType = creek.types.typeOf(*state.types, expectedType).inner;
+	} else if (expectedType != creek.types.invalidType && creek.types.typeOf(*state.types, expectedType).kind == creek.types.TypeKind.pointer) {
+		elemType = creek.types.typeOf(*state.types, expectedType).inner;
+	}
+	if (elemType == creek.types.invalidType) {
+		cast(void) creek.emit_state.failEmit(state, "cannot deduce element type for value-collecting loop");
+		return creek.emit_state.EmittedValue.init;
+	}
+	if (isFixedArray && !validateFixedLoopTripCount(state, parts, creek.types.typeOf(*state.types, expectedType).arraySize, depth + 1))
+		return creek.emit_state.EmittedValue.init;
+
+	if (parts.kind == LoopForm.forLoop)
+		return emitCollectingForLoop(state, parts, info, labelName, elemType, expectedType, destArraySlot, isFixedArray, depth + 1);
+	return emitCollectingWhileOrDoLoop(state, parts, info, labelName, elemType, expectedType, destArraySlot, isFixedArray, depth + 1);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, lowering a value-collecting `for` loop (`creek.control.collect_for_{array,heap}`)
+private creek.emit_state.EmittedValue emitCollectingForLoop(ref creek.emit_state.EmitState state, ref const LoopParts parts, ref const creek.emit_types.ControlBodyAnalysis info, const(char)[] labelName, creek.types.TypeId elemType, creek.types.TypeId expectedType, doir.core.strings.StringId destArraySlot, bool isFixedArray, size_t depth) @trusted {
+	if (!creek.emit_state.pushScope(state)) return creek.emit_state.EmittedValue.init;
+	scope(exit) creek.emit_state.popScope(state);
+
+	fp.dynarray.DynamicArray!DeferredLocalInit deferredInits;
+	scope(exit) fp.dynarray.free(deferredInits);
+	ecrs.registry.EntityId initExprNode = ecrs.registry.invalidEntity;
+	if (parts.initNode != ecrs.registry.invalidEntity) {
+		immutable declNode = creek.emit_types.findDirectChild(state, parts.initNode, state.grammar.rules.declaration);
+		if (declNode != ecrs.registry.invalidEntity) {
+			if (!allocateForInitSlots(state, declNode, deferredInits, depth + 1))
+				return creek.emit_state.EmittedValue.init;
+		} else {
+			initExprNode = creek.emit_types.findDirectChild(state, parts.initNode, state.grammar.rules.expression);
+		}
+	}
+
+	immutable initBlkName = creek.emit_state.freshName(state, "_linit_");
+	immutable condBlkName = creek.emit_state.freshName(state, "_lcond_");
+	immutable stepBlkName = creek.emit_state.freshName(state, "_lstep_");
+	immutable bodyBlkName = creek.emit_state.freshName(state, "_lbody_");
+
+	if (!emitCollectingInitBlock(state, initBlkName, fp.dynarray.slice(deferredInits), initExprNode, depth + 1))
+		return creek.emit_state.EmittedValue.init;
+	if (!emitCollectingCondBlock(state, condBlkName, parts.condNode, doir.core.strings.unnamed, depth + 1))
+		return creek.emit_state.EmittedValue.init;
+	if (!emitCollectingStepBlock(state, stepBlkName, parts.stepNode, depth + 1))
+		return creek.emit_state.EmittedValue.init;
+	if (!emitCollectingBodyBlock(state, bodyBlkName, parts.bodyNode, info, labelName, elemType, isFixedArray, depth + 1))
+		return creek.emit_state.EmittedValue.init;
+
+	if (isFixedArray) {
+		immutable doir.core.strings.StringId[5] collectArgs = [destArraySlot, initBlkName, condBlkName, stepBlkName, bodyBlkName];
+		if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, doir.core.strings.intern(*state.strings, "void"), doir.core.strings.intern(*state.strings, "creek.control.collect_for_array"), collectArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.EmittedValue.init;
+		return creek.emit_state.EmittedValue(destArraySlot, expectedType, true, false, true);
+	}
+	immutable ptrType = creek.types.makePointer(*state.types, elemType);
+	immutable ptrDoir = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
+	immutable resName = creek.emit_state.freshName(state, "_lvals_");
+	immutable doir.core.strings.StringId[4] heapArgs = [initBlkName, condBlkName, stepBlkName, bodyBlkName];
+	if (doir.core.builders.pushCall(state.activeBlock, resName, ptrDoir, doir.core.strings.intern(*state.strings, "creek.control.collect_for_heap"), heapArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	return creek.emit_state.EmittedValue(resName, ptrType, false, false, true);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, lowering a value-collecting `while` or `do ... while` loop
+private creek.emit_state.EmittedValue emitCollectingWhileOrDoLoop(ref creek.emit_state.EmitState state, ref const LoopParts parts, ref const creek.emit_types.ControlBodyAnalysis info, const(char)[] labelName, creek.types.TypeId elemType, creek.types.TypeId expectedType, doir.core.strings.StringId destArraySlot, bool isFixedArray, size_t depth) @trusted {
+	doir.core.strings.StringId doFirstSlot = doir.core.strings.unnamed;
+	if (parts.kind == LoopForm.doWhileLoop) {
+		immutable boolType = creek.types.builtinType(*state.types, creek.types.TypeKind.bool_);
+		immutable boolDoir = creek.types.ensureDoirType(*state.types, boolType, state.typesBlock, *state.strings);
+		immutable ptrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, boolType), state.typesBlock, *state.strings);
+		doFirstSlot = creek.emit_state.emitUnaryCall(state, ptrDoir, "std.stack.allocate", boolDoir);
+		immutable oneVal = creek.emit_state.emitRuntimeInteger(state, boolType, 1UL, creek.emit_state.SignKind.positive);
+		if (doFirstSlot == doir.core.strings.refused || creek.emit_state.emitBinaryCall(state, boolDoir, "std.pointers.store", doFirstSlot, oneVal) == doir.core.strings.refused)
+			return creek.emit_state.EmittedValue.init;
+	}
+
+	immutable condBlkName = creek.emit_state.freshName(state, "_lcond_");
+	immutable bodyBlkName = creek.emit_state.freshName(state, "_lbody_");
+	if (!emitCollectingCondBlock(state, condBlkName, parts.condNode, doFirstSlot, depth + 1))
+		return creek.emit_state.EmittedValue.init;
+	if (!emitCollectingBodyBlock(state, bodyBlkName, parts.bodyNode, info, labelName, elemType, isFixedArray, depth + 1))
+		return creek.emit_state.EmittedValue.init;
+
+	if (isFixedArray) {
+		immutable doir.core.strings.StringId[3] collectArgs = [destArraySlot, condBlkName, bodyBlkName];
+		if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, doir.core.strings.intern(*state.strings, "void"), doir.core.strings.intern(*state.strings, "creek.control.collect_while_array"), collectArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.EmittedValue.init;
+		return creek.emit_state.EmittedValue(destArraySlot, expectedType, true, false, true);
+	}
+	immutable ptrType = creek.types.makePointer(*state.types, elemType);
+	immutable ptrDoir = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
+	immutable resName = creek.emit_state.freshName(state, "_lvals_");
+	immutable doir.core.strings.StringId[2] heapArgs = [condBlkName, bodyBlkName];
+	if (doir.core.builders.pushCall(state.activeBlock, resName, ptrDoir, doir.core.strings.intern(*state.strings, "creek.control.collect_while_heap"), heapArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	return creek.emit_state.EmittedValue(resName, ptrType, false, false, true);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, allocating `for (int i = 0; ...)` stack slots outside `init` block (`B-Scope`)
+private bool allocateForInitSlots(ref creek.emit_state.EmitState state, ecrs.registry.EntityId declNode, ref fp.dynarray.DynamicArray!DeferredLocalInit deferredInits, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	immutable specNode = creek.emit_types.findDirectChild(state, declNode, rules.declarationSpecifiers);
+	if (specNode == ecrs.registry.invalidEntity) return true;
+	immutable spec = creek.emit_types.resolveDeclSpecifiers(state, specNode, depth + 1);
+	if (!spec.ok) return creek.emit_state.failEmit(state, "invalid `for`-init declaration specifiers");
+
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) initDecls;
+	scope(exit) fp.dynarray.free(initDecls);
+	collectInitDeclarators(state, declNode, initDecls);
+	foreach (initDecl; fp.dynarray.slice(initDecls)) {
+		immutable declaratorNode = creek.emit_types.findDirectChild(state, initDecl, rules.declarator);
+		if (declaratorNode == ecrs.registry.invalidEntity) continue;
+		auto resolved = creek.emit_types.resolveDeclarator(state, declaratorNode, spec.baseType, depth + 1, creek.emit_types.specQualifiers(spec));
+		scope(exit) creek.emit_types.freeDeclarator(resolved);
+		if (!resolved.ok) return creek.emit_state.failEmit(state, "invalid `for`-init declarator");
+		const nameSlice = fp.string.slice(resolved.name);
+		if (nameSlice.length == 0) continue;
+		immutable initNode = creek.emit_types.findDirectChild(state, initDecl, rules.initializer);
+		creek.types.TypeId fullType = resolved.fullType;
+		if (spec.isAuto && !spec.hasTypeSpec) {
+			if (initNode == ecrs.registry.invalidEntity)
+				return creek.emit_state.failEmit(state, "`auto` declaration requires an initializer");
+			fullType = creek.emit_types.decayType(*state.types, creek.emit_types.inferExpressionType(state, initNode, depth + 1));
+		}
+		immutable valDoir = creek.types.ensureDoirType(*state.types, fullType, state.typesBlock, *state.strings);
+		immutable ptrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, fullType), state.typesBlock, *state.strings);
+		immutable slotId = creek.emit_state.emitUnaryCall(state, ptrDoir, "std.stack.allocate", valDoir);
+		if (slotId == doir.core.strings.refused) return creek.emit_state.failEmit(state, "out of memory allocating `for`-init slot");
+		creek.emit_state.SymbolEntry entry;
+		const nameCopy = fp.string.clone(nameSlice);
+		const slotCopy = fp.string.clone(doir.core.strings.text(*state.strings, slotId));
+		if (nameCopy.isNull || slotCopy.isNull) {
+			if (!nameCopy.isNull) { auto owned = cast(fp.string.String) nameCopy.get; fp.string.free(owned); }
+			if (!slotCopy.isNull) { auto owned = cast(fp.string.String) slotCopy.get; fp.string.free(owned); }
+			return creek.emit_state.failEmit(state, "out of memory registering `for`-init symbol");
+		}
+		entry.name = cast(fp.string.String) nameCopy.get;
+		entry.doirName = cast(fp.string.String) slotCopy.get;
+		entry.typeId = fullType;
+		entry.kind = creek.emit_state.SymbolKind.localSlot;
+		entry.doirMaterialized = true;
+		if (creek.emit_state.registerSymbol(state, entry) is null) return false;
+		if (initNode != ecrs.registry.invalidEntity && !fp.dynarray.pushBack(deferredInits, DeferredLocalInit(slotId, fullType, initNode)))
+			return creek.emit_state.failEmit(state, "out of memory recording deferred `for` init");
+	}
+	return true;
+}
+
+private bool emitCollectingInitBlock(ref creek.emit_state.EmitState state, doir.core.strings.StringId blkName, const(DeferredLocalInit)[] deferredInits, ecrs.registry.EntityId initExprNode, size_t depth) {
+	immutable blkId = doir.core.builders.pushBlock(state.activeBlock, blkName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (blkId == ecrs.registry.invalidEntity) return creek.emit_state.failEmit(state, "out of memory emitting loop init block");
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock.block = blkId;
+	state.blockTerminated = false;
+	bool ok = true;
+	foreach (ref item; deferredInits) {
+		if (!creek.emit_init.emitLocalInitializer(state, item.slotId, item.varType, item.initNode, depth + 1)) {
+			ok = false;
+			break;
+		}
+	}
+	if (ok && initExprNode != ecrs.registry.invalidEntity && !creek.emit_expr.emitExpression(state, initExprNode, depth + 1).valid)
+		ok = false;
+	if (ok) ok = emitNothingBlockResult(state);
+	state.activeBlock.block = savedBlock;
+	state.blockTerminated = savedTerm;
+	return ok;
+}
+
+private bool emitCollectingCondBlock(ref creek.emit_state.EmitState state, doir.core.strings.StringId blkName, ecrs.registry.EntityId condNode, doir.core.strings.StringId doFirstSlot, size_t depth) {
+	immutable blkId = doir.core.builders.pushBlock(state.activeBlock, blkName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (blkId == ecrs.registry.invalidEntity) return creek.emit_state.failEmit(state, "out of memory emitting loop condition block");
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock.block = blkId;
+	state.blockTerminated = false;
+	bool ok = true;
+	immutable u1Doir = doir.core.strings.intern(*state.strings, "std.numbers.u1");
+	if (doFirstSlot != doir.core.strings.unnamed) {
+		ok = emitDoWhileFirstFlagCond(state, doFirstSlot, condNode, depth + 1);
+	} else if (condNode != ecrs.registry.invalidEntity) {
+		immutable condVal = creek.emit_expr.emitRvalue(state, condNode, depth + 1);
+		ok = condVal.valid;
+		if (ok) {
+			immutable flag = creek.emit_state.emitToU1(state, condVal.doirName, condVal.typeId);
+			ok = emitValueBlockResult(state, flag);
+		}
+	} else {
+		immutable trueComp = creek.emit_state.freshName(state, "_ltrue_");
+		ok = doir.core.builders.pushConstant(state.activeBlock, trueComp, u1Doir, doir.core.components.ast.integerConstant(1UL)) != ecrs.registry.invalidEntity;
+		if (ok) {
+			immutable trueRt = creek.emit_state.emitUnaryCall(state, u1Doir, "std.comptime_to_runtime", trueComp);
+			ok = emitValueBlockResult(state, trueRt);
+		}
+	}
+	state.activeBlock.block = savedBlock;
+	state.blockTerminated = savedTerm;
+	return ok;
+}
+
+private bool emitDoWhileFirstFlagCond(ref creek.emit_state.EmitState state, doir.core.strings.StringId doFirstSlot, ecrs.registry.EntityId condNode, size_t depth) {
+	immutable boolType = creek.types.builtinType(*state.types, creek.types.TypeKind.bool_);
+	immutable boolDoir = creek.types.ensureDoirType(*state.types, boolType, state.typesBlock, *state.strings);
+	immutable u1Doir = doir.core.strings.intern(*state.strings, "std.numbers.u1");
+	immutable loaded = creek.emit_state.emitUnaryCall(state, boolDoir, "std.pointers.load", doFirstSlot);
+	immutable isFirst = creek.emit_state.emitToU1(state, loaded, boolType);
+
+	immutable firstName = creek.emit_state.freshName(state, "_dof_");
+	immutable nextName = creek.emit_state.freshName(state, "_don_");
+	immutable firstBlkId = doir.core.builders.pushBlock(state.activeBlock, firstName, doir.core.strings.intern(*state.strings, "block")).block;
+	immutable nextBlkId = doir.core.builders.pushBlock(state.activeBlock, nextName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (firstBlkId == ecrs.registry.invalidEntity || nextBlkId == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting do-while condition blocks");
+
+	immutable savedBlock = state.activeBlock.block;
+	state.activeBlock.block = firstBlkId;
+	immutable zeroVal = creek.emit_state.emitRuntimeInteger(state, boolType, 0UL, creek.emit_state.SignKind.positive);
+	bool ok = creek.emit_state.emitBinaryCall(state, boolDoir, "std.pointers.store", doFirstSlot, zeroVal) != doir.core.strings.refused;
+	immutable trueComp = creek.emit_state.freshName(state, "_dotr_");
+	ok = ok && doir.core.builders.pushConstant(state.activeBlock, trueComp, u1Doir, doir.core.components.ast.integerConstant(1UL)) != ecrs.registry.invalidEntity;
+	if (ok) ok = emitValueBlockResult(state, creek.emit_state.emitUnaryCall(state, u1Doir, "std.comptime_to_runtime", trueComp));
+
+	state.activeBlock.block = nextBlkId;
+	if (ok) {
+		immutable condVal = creek.emit_expr.emitRvalue(state, condNode, depth + 1);
+		ok = condVal.valid && emitValueBlockResult(state, creek.emit_state.emitToU1(state, condVal.doirName, condVal.typeId));
+	}
+	state.activeBlock.block = savedBlock;
+	if (!ok) return false;
+	immutable goName = creek.emit_state.freshName(state, "_dogo_");
+	immutable doir.core.strings.StringId[3] ifArgs = [isFirst, firstName, nextName];
+	if (doir.core.builders.pushCall(state.activeBlock, goName, u1Doir, doir.core.strings.intern(*state.strings, "std.if"), ifArgs[]) == ecrs.registry.invalidEntity)
+		return false;
+	return emitValueBlockResult(state, goName);
+}
+
+private bool emitCollectingStepBlock(ref creek.emit_state.EmitState state, doir.core.strings.StringId blkName, ecrs.registry.EntityId stepNode, size_t depth) {
+	immutable blkId = doir.core.builders.pushBlock(state.activeBlock, blkName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (blkId == ecrs.registry.invalidEntity) return creek.emit_state.failEmit(state, "out of memory emitting loop step block");
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock.block = blkId;
+	state.blockTerminated = false;
+	bool ok = true;
+	if (stepNode != ecrs.registry.invalidEntity && !creek.emit_expr.emitExpression(state, stepNode, depth + 1).valid)
+		ok = false;
+	if (ok) ok = emitNothingBlockResult(state);
+	state.activeBlock.block = savedBlock;
+	state.blockTerminated = savedTerm;
+	return ok;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, straight-line body block for a value-collecting loop without `continue expr;`
+private bool emitCollectingStraightBody(ref creek.emit_state.EmitState state, ecrs.registry.EntityId bodyNode, ref const creek.emit_types.ControlBodyAnalysis info, const(char)[] labelName, creek.types.TypeId elemType, creek.emit_state.LoopKind loopKind, size_t depth) @trusted {
+	creek.emit_state.LoopTargets target;
+	target.breakLabel = doir.core.strings.refused;
+	target.continueLabel = doir.core.strings.refused;
+	target.resultType = elemType;
+	target.kind = loopKind;
+	target.hasValueResult = true;
+	if (!creek.emit_state.pushLoopTarget(state, target, labelName)) return false;
+	scope(exit) creek.emit_state.popLoopTarget(state);
+
+	if (!creek.emit_state.pushScope(state)) return false;
+	scope(exit) creek.emit_state.popScope(state);
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, bodyNode)) {
+		if (child == info.tailNode) continue;
+		if (shouldSkipDeadItem(state, child)) continue;
+		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId == rules.blockItem) {
+			if (!emitBlockItem(state, child, depth + 1)) return false;
+		}
+	}
+	if (!state.blockTerminated) {
+		immutable tailVal = emitTailNodeValue(state, info.tailNode, elemType, depth + 1);
+		if (!tailVal.valid) return false;
+		if (!state.blockTerminated) {
+			immutable conv = creek.emit_state.emitConvert(state, tailVal.doirName, tailVal.typeId, elemType);
+			return emitValueBlockResult(state, conv);
+		}
+	}
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, lowering the body block of a value-collecting loop (supporting both trailing yield and `continue [label:] expr;`)
+private bool emitCollectingBodyBlock(ref creek.emit_state.EmitState state, doir.core.strings.StringId blkName, ecrs.registry.EntityId bodyNode, ref const creek.emit_types.ControlBodyAnalysis info, const(char)[] labelName, creek.types.TypeId elemType, bool isFixedArray, size_t depth) @trusted {
+	immutable bodyBlkId = doir.core.builders.pushBlock(state.activeBlock, blkName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (bodyBlkId == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting collecting loop body");
+
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	immutable savedDynId = state.activeDynamicLoopId;
+	state.activeBlock.block = bodyBlkId;
+	state.blockTerminated = false;
+	if (!isFixedArray) state.activeDynamicLoopId = state.nextDynamicLoopId++;
+	scope(exit) {
+		state.activeBlock.block = savedBlock;
+		state.blockTerminated = savedTerm;
+		state.activeDynamicLoopId = savedDynId;
+	}
+
+	immutable loopKind = isFixedArray ? creek.emit_state.LoopKind.collectFixedLoop : creek.emit_state.LoopKind.collectDynamicLoop;
+	immutable unwrappedBody = creek.emit_types.unwrapControlStatement(state, bodyNode);
+	if (!info.hasValueContinue)
+		return emitCollectingStraightBody(state, unwrappedBody, info, labelName, elemType, loopKind, depth + 1);
+
+	immutable elemDoir = creek.types.ensureDoirType(*state.types, elemType, state.typesBlock, *state.strings);
+	immutable ptrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, elemType), state.typesBlock, *state.strings);
+	immutable cvalSlot = creek.emit_state.emitUnaryCall(state, ptrDoir, "std.stack.allocate", elemDoir);
+	if (cvalSlot == doir.core.strings.refused) return false;
+	immutable yieldLabel = creek.emit_state.freshName(state, "_iter_yield_");
+
+	creek.emit_state.LoopTargets target;
+	target.breakLabel = doir.core.strings.refused;
+	target.continueLabel = yieldLabel;
+	target.resultSlot = cvalSlot;
+	target.resultType = elemType;
+	target.kind = loopKind;
+	target.hasValueResult = true;
+	if (!creek.emit_state.pushLoopTarget(state, target, labelName)) return false;
+	scope(exit) creek.emit_state.popLoopTarget(state);
+
+	if (!emitCollectingInnerContinueBody(state, unwrappedBody, info, cvalSlot, elemType, elemDoir, depth + 1))
+		return false;
+	emitPlaceLabel(state, yieldLabel);
+	state.blockTerminated = false;
+	immutable loaded = creek.emit_state.emitUnaryCall(state, elemDoir, "std.pointers.load", cvalSlot);
+	return emitValueBlockResult(state, loaded);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, inner `std.run_block` inside a `continue expr;` collecting loop body so `defer` unwinds before `_iter_yield_`
+private bool emitCollectingInnerContinueBody(ref creek.emit_state.EmitState state, ecrs.registry.EntityId bodyNode, ref const creek.emit_types.ControlBodyAnalysis info, doir.core.strings.StringId cvalSlot, creek.types.TypeId elemType, doir.core.strings.StringId elemDoir, size_t depth) @trusted {
+	immutable innerName = creek.emit_state.freshName(state, "_icbody_");
+	immutable innerBlkId = doir.core.builders.pushBlock(state.activeBlock, innerName, doir.core.strings.intern(*state.strings, "block")).block;
+	if (innerBlkId == ecrs.registry.invalidEntity) return false;
+
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock.block = innerBlkId;
+	state.blockTerminated = false;
+
+	bool ok = creek.emit_state.pushScope(state);
+	if (ok) {
+		scope(exit) creek.emit_state.popScope(state);
+		const rules = &state.grammar.rules;
+		foreach (child; parse.cst.childrenOf(*state.store, bodyNode)) {
+			if (child == info.tailNode) continue;
+			if (shouldSkipDeadItem(state, child)) continue;
+			if (parse.cst.syntaxNodeOf(*state.store, child).ruleId == rules.blockItem) {
+				if (!emitBlockItem(state, child, depth + 1)) { ok = false; break; }
+			}
+		}
+		if (ok && !state.blockTerminated) {
+			if (!info.hasTailValue || info.tailNode == ecrs.registry.invalidEntity) {
+				ok = creek.emit_state.failEmit(state, "value-collecting loop body may exit an iteration without yielding a value or `continue expr;`");
+			} else {
+				immutable tailVal = emitTailNodeValue(state, info.tailNode, elemType, depth + 1);
+				if (!tailVal.valid) {
+					ok = false;
+				} else if (!state.blockTerminated) {
+					immutable conv = creek.emit_state.emitConvert(state, tailVal.doirName, tailVal.typeId, elemType);
+					ok = creek.emit_state.emitBinaryCall(state, elemDoir, "std.pointers.store", cvalSlot, conv) != doir.core.strings.refused;
+				}
+			}
+		}
+		if (ok && !state.blockTerminated)
+			ok = emitNothingBlockResult(state);
+	}
+	state.activeBlock.block = savedBlock;
+	state.blockTerminated = savedTerm;
+	if (!ok) return false;
+	immutable doir.core.strings.StringId[1] runArgs = [innerName];
+	return doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, doir.core.strings.intern(*state.strings, "void"), doir.core.strings.intern(*state.strings, "std.run_block"), runArgs[]) != ecrs.registry.invalidEntity;
+}
+
+private bool validateFixedLoopTripCount(ref creek.emit_state.EmitState state, ref const LoopParts parts, size_t expectedLen, size_t depth) @trusted {
+	if (parts.kind != LoopForm.forLoop) {
+		if (expectedLen == 0) return true;
+		return creek.emit_state.failEmit(state, "fixed-size array destination requires a `for` loop with matching trip count; use a pointer destination for dynamic `while`/`do` loops");
+	}
+	if (parts.initNode == ecrs.registry.invalidEntity || parts.condNode == ecrs.registry.invalidEntity || parts.stepNode == ecrs.registry.invalidEntity)
+		return true;
+	const rules = &state.grammar.rules;
+	immutable declNode = creek.emit_types.findDirectChild(state, parts.initNode, rules.declaration);
+	if (declNode == ecrs.registry.invalidEntity) return true;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) initDecls;
+	scope(exit) fp.dynarray.free(initDecls);
+	collectInitDeclarators(state, declNode, initDecls);
+	if (fp.dynarray.size(initDecls) != 1) return true;
+	immutable declarator = creek.emit_types.findDirectChild(state, initDecls[0], rules.declarator);
+	immutable initExpr = creek.emit_types.findDirectChild(state, initDecls[0], rules.initializer);
+	if (declarator == ecrs.registry.invalidEntity || initExpr == ecrs.registry.invalidEntity) return true;
+	const varName = extractDeclaratorNameCst(state, declarator);
+	auto startVal = creek.emit_types.evaluateConstantExpr(state, initExpr, depth + 1);
+	scope(exit) creek.emit_types.freeConstantValue(startVal);
+	if (varName.length == 0 || startVal.kind != creek.emit_types.ConstantKind.integer) return true;
+
+	long stepDelta = 0;
+	const stepText = creek.emit_types.cstTrimmedText(state, parts.stepNode);
+	if (fp.string.startsWith(stepText, varName) && (fp.string.endsWith(stepText, "++") || fp.string.endsWith(stepText, "--"))) {
+		stepDelta = fp.string.endsWith(stepText, "++") ? 1 : -1;
+	} else if ((fp.string.startsWith(stepText, "++") || fp.string.startsWith(stepText, "--")) && fp.string.endsWith(stepText, varName)) {
+		stepDelta = fp.string.startsWith(stepText, "++") ? 1 : -1;
+	} else {
+		return true;
+	}
+	immutable cmpNode = unwrapSingleChildExpr(state, parts.condNode);
+	immutable cmpRule = parse.cst.syntaxNodeOf(*state.store, cmpNode).ruleId;
+	const cmpChildren = parse.cst.childrenOf(*state.store, cmpNode);
+	if (cmpChildren.length != 2 || creek.emit_types.cstTrimmedText(state, cmpChildren[0]) != varName) return true;
+	auto limitVal = creek.emit_types.evaluateConstantExpr(state, cmpChildren[1], depth + 1);
+	scope(exit) creek.emit_types.freeConstantValue(limitVal);
+	if (limitVal.kind != creek.emit_types.ConstantKind.integer) return true;
+
+	long trips = -1;
+	if (stepDelta == 1 && cmpRule == rules.opLt) trips = limitVal.signedValue > startVal.signedValue ? (limitVal.signedValue - startVal.signedValue) : 0;
+	else if (stepDelta == 1 && cmpRule == rules.opLe) trips = limitVal.signedValue >= startVal.signedValue ? (limitVal.signedValue - startVal.signedValue + 1) : 0;
+	else if (stepDelta == -1 && cmpRule == rules.opGt) trips = startVal.signedValue > limitVal.signedValue ? (startVal.signedValue - limitVal.signedValue) : 0;
+	else if (stepDelta == -1 && cmpRule == rules.opGe) trips = startVal.signedValue >= limitVal.signedValue ? (startVal.signedValue - limitVal.signedValue + 1) : 0;
+	if (trips >= 0 && cast(size_t) trips != expectedLen)
+		return creek.emit_state.failEmit(state, "fixed-array `for` loop trip count does not match declared array length (CK-LoopCollect)");
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, unwrapping single-child expression wrappers to inspect a binary comparison
+private ecrs.registry.EntityId unwrapSingleChildExpr(ref const creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || node == ecrs.registry.invalidEntity) return node;
+	const kids = parse.cst.childrenOf(*state.store, node);
+	if (kids.length == 1) return unwrapSingleChildExpr(state, kids[0], depth + 1);
+	return node;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, lowering a single-value `break expr;` loop (`CK-LoopBreak`)
+private creek.emit_state.EmittedValue emitBreakValueLoop(ref creek.emit_state.EmitState state, ref const LoopParts parts, ref const creek.emit_types.ControlBodyAnalysis info, const(char)[] labelName, creek.types.TypeId expectedType, size_t depth) @trusted {
+	if (info.hasBareBreak) {
+		cast(void) creek.emit_state.failEmit(state, "cannot mix bare `break;` and value-bearing `break expr;` for the same loop");
+		return creek.emit_state.EmittedValue.init;
+	}
+	if (parts.elseNode == ecrs.registry.invalidEntity && !isUnconditionalLoop(state, parts, depth + 1)) {
+		cast(void) creek.emit_state.failEmit(state, "value-bearing `break` loop requires an `else` clause unless unconditionally non-terminating (CK-LoopBreak)");
+		return creek.emit_state.EmittedValue.init;
+	}
+	creek.types.TypeId resType = info.breakType;
+	if (parts.elseNode != ecrs.registry.invalidEntity) {
+		immutable elseType = inferIfBranchForEmit(state, parts.elseNode, depth + 1);
+		if (elseType != creek.types.invalidType) {
+			resType = creek.emit_types.unifyBranchTypes(*state.types, resType, elseType);
+			if (resType == creek.types.invalidType) {
+				cast(void) creek.emit_state.failEmit(state, "incompatible `break` and `else` types in loop expression (CK-LoopBreak)");
+				return creek.emit_state.EmittedValue.init;
+			}
+		}
+	}
+	if (resType == creek.types.invalidType) resType = expectedType;
+	if (resType == creek.types.invalidType) {
+		cast(void) creek.emit_state.failEmit(state, "cannot deduce result type of `break` loop expression");
+		return creek.emit_state.EmittedValue.init;
+	}
+
+	immutable resDoir = creek.types.ensureDoirType(*state.types, resType, state.typesBlock, *state.strings);
+	immutable ptrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, resType), state.typesBlock, *state.strings);
+	immutable resSlot = creek.emit_state.emitUnaryCall(state, ptrDoir, "std.stack.allocate", resDoir);
+	if (resSlot == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
+
+	bool ok = false;
+	if (parts.kind == LoopForm.forLoop) ok = emitForLoopCore(state, parts, labelName, resSlot, resType, true, depth + 1);
+	else if (parts.kind == LoopForm.whileLoop) ok = emitWhileLoopCore(state, parts, labelName, resSlot, resType, true, depth + 1);
+	else ok = emitDoWhileLoopCore(state, parts, labelName, resSlot, resType, true, depth + 1);
+	if (!ok) return creek.emit_state.EmittedValue.init;
+
+	immutable loaded = creek.emit_state.emitUnaryCall(state, resDoir, "std.pointers.load", resSlot);
+	return creek.emit_state.EmittedValue(loaded, resType, false, false, loaded != doir.core.strings.refused);
+}
+
+private bool isUnconditionalLoop(ref creek.emit_state.EmitState state, ref const LoopParts parts, size_t depth) {
+	if (parts.kind == LoopForm.forLoop && parts.condNode == ecrs.registry.invalidEntity) return true;
+	if (parts.condNode == ecrs.registry.invalidEntity) return false;
+	auto folded = creek.emit_types.evaluateConstantExpr(state, parts.condNode, depth + 1);
+	scope(exit) creek.emit_types.freeConstantValue(folded);
+	return folded.kind == creek.emit_types.ConstantKind.integer && folded.signedValue != 0;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, emitting a loop's `else` clause (storing result when `yieldsValue`)
+private bool emitLoopElseClause(ref creek.emit_state.EmitState state, ecrs.registry.EntityId elseNode, doir.core.strings.StringId resultSlot, creek.types.TypeId resultType, bool yieldsValue, size_t depth) @trusted {
+	if (!yieldsValue) return emitSingleStatementBranch(state, elseNode, depth + 1);
+	immutable unwrapped = creek.emit_types.unwrapControlStatement(state, elseNode);
+	if (parse.cst.syntaxNodeOf(*state.store, unwrapped).ruleId == state.grammar.rules.jumpStatement)
+		return emitStatement(state, unwrapped, depth + 1);
+	immutable elseVal = emitBranchNodeValue(state, unwrapped, resultType, depth + 1);
+	if (!elseVal.valid) return false;
+	if (state.blockTerminated || elseVal.isVoid) return true;
+	immutable conv = creek.emit_state.emitConvert(state, elseVal.doirName, elseVal.typeId, resultType);
+	immutable resDoir = creek.types.ensureDoirType(*state.types, resultType, state.typesBlock, *state.strings);
+	return creek.emit_state.emitBinaryCall(state, resDoir, "std.pointers.store", resultSlot, conv) != doir.core.strings.refused;
+}
+
+private size_t resolveJumpTarget(ref const creek.emit_state.EmitState state, const(char)[] jumpLabel, bool hasExpr, bool isBreak) {
+	const stack = fp.dynarray.slice(state.loopStack);
+	if (jumpLabel.length > 0) {
+		for (size_t index = stack.length; index > 0; --index) {
+			if (fp.string.slice(stack[index - 1].labelName) == jumpLabel)
+				return index - 1;
+		}
+		return fp.pointer.notFound;
+	}
+	for (size_t index = stack.length; index > 0; --index) {
+		immutable kind = stack[index - 1].kind;
+		if (isBreak) {
+			if (!hasExpr && kind == creek.emit_state.LoopKind.valueBlock) continue;
+			return index - 1;
+		}
+		if (kind != creek.emit_state.LoopKind.switchStmt && kind != creek.emit_state.LoopKind.valueBlock)
+			return index - 1;
+	}
+	return fp.pointer.notFound;
+}
+
+private bool crossesDynamicCollectingLoop(ref const creek.emit_state.EmitState state, size_t targetIdx) {
+	const stack = fp.dynarray.slice(state.loopStack);
+	for (size_t index = stack.length; index > targetIdx + 1; --index) {
+		if (stack[index - 1].kind == creek.emit_state.LoopKind.collectDynamicLoop)
+			return true;
+	}
+	return false;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, evaluating and storing a `break expr;` or `continue expr;` value
+private bool storeYieldIntoSlot(ref creek.emit_state.EmitState state, ecrs.registry.EntityId exprNode, doir.core.strings.StringId slotId, creek.types.TypeId targetType, size_t depth) {
+	immutable yieldedVal = creek.emit_expr.emitRvalue(state, exprNode, depth + 1);
+	if (!yieldedVal.valid) return false;
+	immutable conv = creek.emit_state.emitConvert(state, yieldedVal.doirName, yieldedVal.typeId, targetType);
+	immutable doirType = creek.types.ensureDoirType(*state.types, targetType, state.typesBlock, *state.strings);
+	return creek.emit_state.emitBinaryCall(state, doirType, "std.pointers.store", slotId, conv) != doir.core.strings.refused;
 }
 
 

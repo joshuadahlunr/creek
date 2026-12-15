@@ -3,6 +3,7 @@ module creek.emit_expr;
 
 static import creek.emit_init;
 static import creek.emit_state;
+static import creek.emit_stmt;
 static import creek.emit_types;
 static import creek.syntax.grammar;
 static import creek.types;
@@ -81,6 +82,7 @@ creek.emit_state.EmittedValue emitExpression(ref creek.emit_state.EmitState stat
 		immutable selected = creek.emit_types.selectGenericAssociation(state, node, depth + 1);
 		return selected != ecrs.registry.invalidEntity ? emitExpression(state, selected, depth + 1) : invalid;
 	}
+	if (isControlExprRule(*rules, rule)) return emitControlExpr(state, rule, node, depth + 1);
 	if (rule == rules.primaryExpression) return emitPrimary(state, node, children, depth + 1);
 	if (rule == rules.integerConstant) return emitIntegerNode(state, node);
 	if (rule == rules.characterConstant) return emitCharNode(state, node);
@@ -231,6 +233,23 @@ creek.emit_state.EmittedValue emitBitfieldStore(ref creek.emit_state.EmitState s
 
 
 // --- helpers -----------------------------------------------------------------
+
+private bool isControlExprRule(ref const creek.syntax.grammar.RuleIds rules, parse.grammar.RuleId rule) @safe {
+	return rule == rules.blockExpression || rule == rules.ifExpression || rule == rules.selectionStatement
+		|| rule == rules.loopExpression || rule == rules.iterationStatement || rule == rules.labeledExpression;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, dispatching Creek control-flow expressions to `creek.emit_stmt`
+private creek.emit_state.EmittedValue emitControlExpr(ref creek.emit_state.EmitState state, parse.grammar.RuleId rule, ecrs.registry.EntityId node, size_t depth) {
+	const rules = &state.grammar.rules;
+	if (rule == rules.blockExpression)
+		return creek.emit_stmt.emitBlockExprValue(state, node, null, creek.types.invalidType, depth);
+	if (rule == rules.ifExpression || rule == rules.selectionStatement)
+		return creek.emit_stmt.emitIfExprValue(state, node, creek.types.invalidType, depth);
+	if (rule == rules.labeledExpression)
+		return creek.emit_stmt.emitLabeledExprValue(state, node, creek.types.invalidType, doir.core.strings.unnamed, depth);
+	return creek.emit_stmt.emitLoopExprValue(state, node, null, creek.types.invalidType, doir.core.strings.unnamed, depth);
+}
 
 private bool isPrattBinaryOp(ref const creek.syntax.grammar.RuleIds rules, parse.grammar.RuleId rule) @safe {
 	return rule == rules.opMul || rule == rules.opDiv || rule == rules.opRem
@@ -490,8 +509,17 @@ private creek.emit_state.EmittedValue emitMemberAccess(ref creek.emit_state.Emit
 		recordId = creek.types.typeOf(*state.types, base.typeId).inner;
 		inheritedVolatile = (cast(ubyte) creek.types.typeOf(*state.types, base.typeId).pointerQuals & cast(ubyte) creek.types.PointerQualifiers.volatile_) != 0;
 	} else if (!base.isLvalue) {
-		cast(void) creek.emit_state.failEmit(state, "member access requires an addressable struct or union");
-		return creek.emit_state.EmittedValue.init;
+		if (creek.types.typeOf(*state.types, recordId).kind != creek.types.TypeKind.record) {
+			cast(void) creek.emit_state.failEmit(state, "member access requires a struct or union");
+			return creek.emit_state.EmittedValue.init;
+		}
+		immutable recDoir = creek.types.ensureDoirType(*state.types, recordId, state.typesBlock, *state.strings);
+		immutable ptrType = creek.types.makePointer(*state.types, recordId);
+		immutable ptrDoir = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
+		immutable tmpSlot = creek.emit_state.emitUnaryCall(state, ptrDoir, "std.stack.allocate", recDoir);
+		if (tmpSlot == doir.core.strings.refused || creek.emit_state.emitBinaryCall(state, recDoir, "std.pointers.store", tmpSlot, base.doirName) == doir.core.strings.refused)
+			return creek.emit_state.EmittedValue.init;
+		base = creek.emit_state.EmittedValue(tmpSlot, recordId, true, false, true);
 	}
 	immutable identNode = creek.emit_types.findDirectChild(state, suffixNode, state.grammar.rules.identifier);
 	const fieldName = creek.emit_types.extractIdentifierText(state, identNode);
@@ -1008,20 +1036,51 @@ private bool isBuiltinCallName(const(char)[] name) @safe {
 		|| name == "__builtin_va_arg" || name == "__builtin_complex"
 		|| name == "creal" || name == "cimag" || name == "crealf" || name == "cimagf"
 		|| name == "creall" || name == "cimagl"
+		|| name == "creek::loop_size" || name == "::creek::loop_size"
+		|| name == "creek::free_loop_result" || name == "::creek::free_loop_result"
 		|| fp.string.startsWith(name, "__creek_atomic_");
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, compiler builtin calls (`va_*`, `_Complex`, `<stdatomic.h>`)
+// bounded: `creek.emit_state.maxEmitDepth`, compiler builtin calls (`va_*`, `_Complex`, `<stdatomic.h>`, `creek::loop_*`)
 private creek.emit_state.EmittedValue emitBuiltinCall(ref creek.emit_state.EmitState state, const(char)[] name, ecrs.registry.EntityId suffixNode, size_t depth) @trusted {
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) argNodes;
 	scope(exit) fp.dynarray.free(argNodes);
 	collectCallArguments(state, suffixNode, argNodes);
 	const arguments = fp.dynarray.slice(argNodes);
+	if (name == "creek::loop_size" || name == "::creek::loop_size" || name == "creek::free_loop_result" || name == "::creek::free_loop_result")
+		return emitLoopResultBuiltin(state, name, arguments, depth);
 	if (fp.string.startsWith(name, "__builtin_va_"))
 		return emitVariadicBuiltin(state, name, arguments, depth);
 	if (name == "__builtin_complex" || fp.string.startsWith(name, "creal") || fp.string.startsWith(name, "cimag"))
 		return emitComplexBuiltin(state, name, arguments, depth);
 	return emitAtomicBuiltin(state, name, arguments, depth);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, `creek::loop_size` and `creek::free_loop_result`
+private creek.emit_state.EmittedValue emitLoopResultBuiltin(ref creek.emit_state.EmitState state, const(char)[] name, const(ecrs.registry.EntityId)[] arguments, size_t depth) {
+	if (arguments.length != 1) {
+		cast(void) creek.emit_state.failEmit(state, "`creek::loop_size` / `creek::free_loop_result` expects exactly one pointer argument");
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable ptrVal = emitRvalue(state, arguments[0], depth);
+	if (!ptrVal.valid) return creek.emit_state.EmittedValue.init;
+	if (creek.types.typeOf(*state.types, ptrVal.typeId).kind != creek.types.TypeKind.pointer) {
+		cast(void) creek.emit_state.failEmit(state, "`creek::loop_size` / `creek::free_loop_result` requires a pointer from a value-collecting loop");
+		return creek.emit_state.EmittedValue.init;
+	}
+	if (fp.string.endsWith(name, "loop_size")) {
+		immutable sizeTypeId = creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
+		immutable sizeDoir = doir.core.strings.intern(*state.strings, "std.pointer_sized");
+		immutable countName = creek.emit_state.emitUnaryCall(state, sizeDoir, "std.loop_size", ptrVal.doirName);
+		return creek.emit_state.EmittedValue(countName, sizeTypeId, false, false, countName != doir.core.strings.refused);
+	}
+	immutable voidType = creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	immutable callee = doir.core.strings.intern(*state.strings, "std.free_loop_result");
+	immutable doir.core.strings.StringId[1] callArgs = [ptrVal.doirName];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, callee, callArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	return creek.emit_state.EmittedValue(doir.core.strings.unnamed, voidType, false, true, true);
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, `va_start`, `va_end`, `va_copy`, `va_arg`

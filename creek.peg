@@ -7,9 +7,9 @@
 #   `libparse` executes this grammar purely context-free into a lossless ECRS CST (`parse.cst`).
 #   C's four typedef-sensitive ambiguities (`T * x;`, `T (x);`, `(T) - x`, `f(T, x)`) are
 #   resolved in a post-parse semantic pass over the ECRS CST (see `creek.spec.md` §3).
-#   Strict C23 mode (`--std=c23`) overrides `CreekOnlyKeywords` and the seven plain Creek `kw_*`
-#   rules via `parse.peg.parsePegInto` so `comptime`, `defer`, `doir`, `import`, `namespace`,
-#   `type`, and `using` remain ordinary C identifiers.
+#   Strict C23 mode (`--std=c23`) overrides `CreekOnlyKeywords`, `standalone_type_definition`, and the
+#   eight plain Creek `kw_*` rules via `parse.peg.parsePegInto` so `comptime`, `defer`, `import`,
+#   `language`, `namespace`, `type`, `unittest`, and `using` remain ordinary C identifiers.
 
 # =============================================================================
 # Phase 7: Translation Unit and Top-Level Declarations
@@ -26,11 +26,13 @@ external_declaration <-
 	import_declaration
 	/ namespace_declaration
 	/ using_declaration
-	/ doir_block
+	/ language_block
+	/ unittest_declaration
 	/ comptime_top_item
 	/ static_assert_declaration
 	/ function_definition
 	/ declaration
+	/ standalone_type_definition
 	/ empty_declaration
 
 empty_declaration <- ';' _
@@ -52,8 +54,23 @@ using_declaration <-
 	/ kw_using Identifier '=' _ type_name ';' _
 	/ kw_using qualified_identifier ';' _
 
-doir_block <-
-	kw_doir matching_braces _
+language_block <-
+	kw_language string_literal+ matching_braces _
+
+unittest_declaration <-
+	kw_comptime? kw_unittest attribute_specifier_seq? string_literal* block_expression
+
+standalone_type_definition <-
+	attribute_specifier_seq? (
+		struct_or_union_definition
+		/ enum_definition
+	)
+
+struct_or_union_definition <-
+	struct_or_union attribute_specifier_seq? qualified_identifier? '{' _ member_declaration* '}' _ attribute_specifier_seq?
+
+enum_definition <-
+	kw_enum attribute_specifier_seq? qualified_identifier? enum_type_specifier? '{' _ enumerator_list (',' _)? '}' _ attribute_specifier_seq?
 
 @braces
 matching_braces <-
@@ -99,7 +116,21 @@ declaration_specifiers <-
 	/ inferred_declaration_specifiers
 
 concrete_declaration_specifiers <-
-	non_type_declaration_specifier* concrete_type_specifier (non_type_declaration_specifier / concrete_type_specifier)*
+	non_type_declaration_specifier* (
+		&single_type_specifier_head concrete_type_specifier non_type_declaration_specifier*
+		/ !single_type_specifier_head concrete_type_specifier (non_type_declaration_specifier / !single_type_specifier_head concrete_type_specifier)*
+	)
+
+single_type_specifier_head <-
+	struct_or_union
+	/ kw_enum
+	/ kw_typeof
+	/ kw_typeof_unqual
+	/ kw_atomic '('
+	/ kw_void
+	/ kw_bool
+	/ kw_builtin_va_list
+	/ kw_type
 
 typedef_declaration_specifiers <-
 	non_type_declaration_specifier* typedef_or_type_call non_type_declaration_specifier*
@@ -219,6 +250,7 @@ member_declaration <-
 	static_assert_declaration
 	/ comptime_member_item
 	/ kw_extension? attribute_specifier_seq? specifier_qualifier_list member_declarator_list? ';' _
+	/ standalone_type_definition
 	/ ';' _
 
 comptime_member_item <-
@@ -227,7 +259,10 @@ comptime_member_item <-
 
 specifier_qualifier_list <-
 	(
-		non_type_qualifier_specifier* concrete_type_specifier (non_type_qualifier_specifier / concrete_type_specifier)*
+		non_type_qualifier_specifier* (
+			&single_type_specifier_head concrete_type_specifier non_type_qualifier_specifier*
+			/ !single_type_specifier_head concrete_type_specifier (non_type_qualifier_specifier / !single_type_specifier_head concrete_type_specifier)*
+		)
 		/ non_type_qualifier_specifier* typedef_or_type_call non_type_qualifier_specifier*
 	) attribute_specifier_seq?
 
@@ -399,16 +434,17 @@ block_expression <-
 block_item <-
 	labeled_item
 	/ defer_statement
-	/ doir_block
+	/ language_block
 	/ import_declaration
 	/ namespace_declaration
 	/ using_declaration
 	/ comptime_statement
 	/ unlabeled_statement
 	/ declaration
+	/ standalone_type_definition !'}'
 
 labeled_item <-
-	label (unlabeled_statement / declaration)?
+	label (statement / declaration / &'}')
 
 label <-
 	attribute_specifier_seq? (
@@ -420,7 +456,7 @@ label <-
 statement <-
 	labeled_item
 	/ defer_statement
-	/ doir_block
+	/ language_block
 	/ comptime_statement
 	/ unlabeled_statement
 
@@ -448,13 +484,13 @@ expression_statement <-
 	attribute_specifier_seq? expression? ';' _
 
 selection_statement <-
-	kw_if '(' _ expression ')' _ statement (kw_else statement)?
+	kw_if '(' _ expression ')' _ statement (kw_else statement / !kw_else)
 	/ kw_switch '(' _ expression ')' _ statement
 
 iteration_statement <-
-	kw_while '(' _ expression ')' _ statement (kw_else statement)?
+	kw_while '(' _ expression ')' _ statement (kw_else statement / !kw_else)
 	/ kw_do statement kw_while '(' _ expression ')' _ (kw_else statement / ';' _)
-	/ kw_for '(' _ for_header ')' _ statement (kw_else statement)?
+	/ kw_for '(' _ for_header ')' _ statement (kw_else statement / !kw_else)
 
 for_header <-
 	for_init expression? ';' _ expression?
@@ -465,8 +501,8 @@ for_init <-
 
 jump_statement <-
 	kw_goto Identifier ';' _
-	/ kw_continue ';' _
-	/ kw_break expression? ';' _
+	/ kw_continue (Identifier ':' !':' _)? expression? ';' _
+	/ kw_break (Identifier ':' !':' _)? expression? ';' _
 	/ kw_return expression? ';' _
 
 tail_expression <-
@@ -571,6 +607,7 @@ concrete_type_name <-
 
 primary_expression <-
 	generic_selection
+	/ labeled_expression
 	/ if_expression
 	/ loop_expression
 	/ type_expression
@@ -581,6 +618,9 @@ primary_expression <-
 	/ '(' _ expression ')' _
 
 # --- Creek expression extensions ---------------------------------------------
+
+labeled_expression <-
+	!Keywords RawIdentifier ':' !':' _ (loop_expression / block_expression)
 
 if_expression <-
 	kw_comptime? kw_if '(' _ expression ')' _ branch_expression (kw_else branch_expression)?
@@ -833,13 +873,13 @@ Keywords <- (
 	/ '__signed__' / '__signed' / '__typeof__' / '__typeof'
 	/ '__alignof__' / '__alignof' / '__complex__' / '__complex'
 	# Creek strict-C23 underscore aliases (always reserved)
-	/ '_Comptime' / '_Defer' / '_Doir' / '_Import' / '_Namespace' / '_Type' / '_Using'
+	/ '_Comptime' / '_Defer' / '_Import' / '_Language' / '_Namespace' / '_Type' / '_Unittest' / '_Using'
 	# Creek dialect keywords (overridden to fail in strict C23 mode)
 	/ CreekOnlyKeywords
 ) !IdentContinue
 
 CreekOnlyKeywords <-
-	'comptime' / 'defer' / 'doir' / 'import' / 'namespace' / 'type' / 'using'
+	'comptime' / 'defer' / 'import' / 'language' / 'namespace' / 'type' / 'unittest' / 'using'
 
 kw_alignas <- ('alignas' / '_Alignas') !IdentContinue _
 kw_alignof <- ('alignof' / '_Alignof' / '__alignof__' / '__alignof') !IdentContinue _
@@ -863,7 +903,6 @@ kw_decimal64 <- '_Decimal64' !IdentContinue _
 kw_default <- 'default' !IdentContinue _
 kw_defer <- ('defer' / '_Defer') !IdentContinue _
 kw_do <- 'do' !IdentContinue _
-kw_doir <- ('doir' / '_Doir') !IdentContinue _
 kw_double <- 'double' !IdentContinue _
 kw_else <- 'else' !IdentContinue _
 kw_enum <- 'enum' !IdentContinue _
@@ -881,6 +920,7 @@ kw_import <- ('import' / '_Import') !IdentContinue _
 kw_inline <- ('inline' / '__inline__' / '__inline') !IdentContinue _
 kw_int <- 'int' !IdentContinue _
 kw_int128 <- '__int128' !IdentContinue _
+kw_language <- ('language' / '_Language') !IdentContinue _
 kw_long <- 'long' !IdentContinue _
 kw_namespace <- ('namespace' / '_Namespace') !IdentContinue _
 kw_noreturn <- '_Noreturn' !IdentContinue _
@@ -902,6 +942,7 @@ kw_typedef <- 'typedef' !IdentContinue _
 kw_typeof <- ('typeof' / '__typeof__' / '__typeof') !IdentContinue _
 kw_typeof_unqual <- 'typeof_unqual' !IdentContinue _
 kw_union <- 'union' !IdentContinue _
+kw_unittest <- ('unittest' / '_Unittest') !IdentContinue _
 kw_unsigned <- 'unsigned' !IdentContinue _
 kw_using <- ('using' / '_Using') !IdentContinue _
 kw_void <- 'void' !IdentContinue _

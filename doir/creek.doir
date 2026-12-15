@@ -372,6 +372,219 @@ creek : namespace = {
 		}
 	}
 
-	export control : namespace = {}
+	export control : namespace = {
+		bytes_for_bits_t : type = (bits: std.pointer_sized) -> std.pointer_sized
+		_ : type = std.types.always_comptime(bytes_for_bits_t)
+		bytes_for_bits : bytes_for_bits_t = {
+			seven : std.pointer_sized = 7
+			eight : std.pointer_sized = 8
+			rounded : std.pointer_sized = std.integer.add(bits, seven)
+			out : std.pointer_sized = std.integer.divide(rounded, eight)
+			_ : _ = std.return(out)
+		}
+
+		// Header byte distance matching `std.loop_size` and `std.free_loop_result` (`B-Loop`).
+		header_bytes_t : type = (Element: type) -> std.pointer_sized
+		_ : type = std.types.always_comptime(header_bytes_t)
+		header_bytes : header_bytes_t = {
+			size_bits : std.pointer_sized = std.types.size_bits(std.pointer_sized)
+			size_bytes : std.pointer_sized = bytes_for_bits(size_bits)
+			align_bits : std.pointer_sized = std.types.align_bits(Element)
+			alignment : std.pointer_sized = bytes_for_bits(align_bits)
+			one : std.pointer_sized = 1
+			slack : std.pointer_sized = std.integer.subtract(alignment, one)
+			padded : std.pointer_sized = std.integer.add(size_bytes, slack)
+			units : std.pointer_sized = std.integer.divide(padded, alignment)
+			out : std.pointer_sized = std.integer.multiply(units, alignment)
+			_ : _ = std.return(out)
+		}
+
+		collect_while_heap_t : type = (Tret: deduced type, condition: block, body: block) -> Tret
+		_ : type = std.functions.always_inline(collect_while_heap_t)
+		export collect_while_heap : collect_while_heap_t = {
+			Element : type = std.types.element(Tret)
+			elem_bits : std.pointer_sized = std.types.stride_bits(Element)
+			elem_bytes : std.pointer_sized = bytes_for_bits(elem_bits)
+			elem_bytes_r : std.pointer_sized = std.comptime_to_runtime(elem_bytes)
+			elem_align_bits : std.pointer_sized = std.types.align_bits(Element)
+			elem_align : std.pointer_sized = bytes_for_bits(elem_align_bits)
+			word_align_bits : std.pointer_sized = std.types.align_bits(std.pointer_sized)
+			word_align : std.pointer_sized = bytes_for_bits(word_align_bits)
+			alignment : std.pointer_sized = std.max(elem_align, word_align)
+			alignment_r : std.pointer_sized = std.comptime_to_runtime(alignment)
+			header : std.pointer_sized = header_bytes(Element)
+			header_r : std.pointer_sized = std.comptime_to_runtime(header)
+			header_off : std.pointer_difference = std.reinterpret_bits(header)
+			header_off_r : std.pointer_difference = std.comptime_to_runtime(header_off)
+			cap0 : std.pointer_sized = 4
+			cap0_r : std.pointer_sized = std.comptime_to_runtime(cap0)
+			first_elems : std.pointer_sized = std.integer.multiply(cap0, elem_bytes)
+			first_bytes : std.pointer_sized = std.integer.add(header, first_elems)
+			first_bytes_r : std.pointer_sized = std.comptime_to_runtime(first_bytes)
+			zero : std.pointer_sized = 0
+			zero_r : std.pointer_sized = std.comptime_to_runtime(zero)
+			one : std.pointer_sized = 1
+			one_r : std.pointer_sized = std.comptime_to_runtime(one)
+			null_bp : std.byte_pointer = std.pointers.null()
+			null_bp_r : std.byte_pointer = std.comptime_to_runtime(null_bp)
+			null_bits : std.pointer_sized = std.reinterpret_bits(null_bp_r)
+
+			size_slot : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			cap_slot : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			block_slot : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			first_block : std.byte_pointer = std.os.heap.allocate(first_bytes_r, alignment_r)
+			first_bits : std.pointer_sized = std.reinterpret_bits(first_block)
+			_ : std.pointer_sized = std.pointers.store(size_slot, zero_r)
+			_ : std.pointer_sized = std.pointers.store(cap_slot, cap0_r)
+			_ : std.pointer_sized = std.pointers.store(block_slot, first_bits)
+
+			release : block = {
+				held_bits : std.pointer_sized = std.pointers.load(block_slot)
+				held_ptr : std.byte_pointer = std.reinterpret_bits(held_bits)
+				is_null : std.numbers.u1 = std.pointers.is_null(held_ptr)
+				nop : block = { _ : _ = std.block_result(std.nothing) ; }
+				do_free : block = {
+					_ : void = std.os.heap.free(held_ptr)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.if(is_null, nop, do_free)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.defer(release)
+
+			store_each : block = {
+				val : Element = std.run_block(body)
+				sz : std.pointer_sized = std.pointers.load(size_slot)
+				cap : std.pointer_sized = std.pointers.load(cap_slot)
+				hbits : std.pointer_sized = std.pointers.load(block_slot)
+				held : std.byte_pointer = std.reinterpret_bits(hbits)
+				ref_before : std.numbers.u1 = std.pointers.is_null(held)
+				present : std.numbers.u1 = std.logical_not(ref_before)
+				full : std.numbers.u1 = std.integer.is_equal(sz, cap)
+				must_grow : std.numbers.u1 = std.logical_and(present, full)
+				grow : block = {
+					doubled : std.pointer_sized = std.integer.add(cap, cap)
+					etot : std.pointer_sized = std.integer.multiply(doubled, elem_bytes_r)
+					tot : std.pointer_sized = std.integer.add(header_r, etot)
+					moved : std.byte_pointer = std.os.heap.reallocate(held, tot, alignment_r)
+					refused : std.numbers.u1 = std.pointers.is_null(moved)
+					give_up : block = {
+						_ : void = std.os.heap.free(held)
+						_ : std.pointer_sized = std.pointers.store(block_slot, null_bits)
+						_ : _ = std.block_result(std.nothing)
+					}
+					adopt : block = {
+						mbits : std.pointer_sized = std.reinterpret_bits(moved)
+						_ : std.pointer_sized = std.pointers.store(block_slot, mbits)
+						_ : std.pointer_sized = std.pointers.store(cap_slot, doubled)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(refused, give_up, adopt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				room : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(must_grow, grow, room)
+				cbits : std.pointer_sized = std.pointers.load(block_slot)
+				cur : std.byte_pointer = std.reinterpret_bits(cbits)
+				ref_now : std.numbers.u1 = std.pointers.is_null(cur)
+				place : block = {
+					first : std.byte_pointer = std.pointers.offset(cur, header_off_r)
+					elems : Tret = std.reinterpret_bits(first)
+					slot : Tret = std.pointers.element_pointer(elems, sz)
+					_ : Element = std.pointers.store(slot, val)
+					_ : _ = std.block_result(std.nothing)
+				}
+				drop : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(ref_now, drop, place)
+				nxt : std.pointer_sized = std.integer.add(sz, one_r)
+				_ : std.pointer_sized = std.pointers.store(size_slot, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(condition, store_each)
+
+			fbits : std.pointer_sized = std.pointers.load(block_slot)
+			final : std.byte_pointer = std.reinterpret_bits(fbits)
+			ref_end : std.numbers.u1 = std.pointers.is_null(final)
+			ret_null : block = {
+				nr : Tret = std.pointers.null()
+				nrr : Tret = std.comptime_to_runtime(nr)
+				_ : _ = std.block_result(nrr)
+			}
+			hand_on : block = {
+				sz : std.pointer_sized = std.pointers.load(size_slot)
+				sz_cell : std.pointer_sized_pointer = std.reinterpret_bits(final)
+				_ : std.pointer_sized = std.pointers.store(sz_cell, sz)
+				_ : std.pointer_sized = std.pointers.store(block_slot, null_bits)
+				first : std.byte_pointer = std.pointers.offset(final, header_off_r)
+				elems : Tret = std.reinterpret_bits(first)
+				_ : _ = std.block_result(elems)
+			}
+			out : Tret = std.if(ref_end, ret_null, hand_on)
+			_ : _ = std.return(out)
+		}
+
+		collect_for_heap_t : type = (Tret: deduced type, init: block, condition: block, step: block, body: block) -> Tret
+		_ : type = std.functions.always_inline(collect_for_heap_t)
+		export collect_for_heap : collect_for_heap_t = {
+			_ : void = std.run_block(init)
+			Element : type = std.types.element(Tret)
+			each : block = {
+				val : Element = std.run_block(body)
+				_ : void = std.run_block(step)
+				_ : _ = std.block_result(val)
+			}
+			out : Tret = collect_while_heap(condition, each)
+			_ : _ = std.return(out)
+		}
+
+		collect_while_array_t : type = (Tptr: deduced type, dest: Tptr, condition: block, body: block) -> void
+		_ : type = std.functions.always_inline(collect_while_array_t)
+		export collect_while_array : collect_while_array_t = {
+			Tarr : type = std.types.pointed_to_type(Tptr)
+			Element : type = std.types.element(Tarr)
+			Elements : type = std.types.pointer(Element)
+			expected : std.pointer_sized = std.types.array_size(Tarr)
+			expected_r : std.pointer_sized = std.comptime_to_runtime(expected)
+			zero : std.pointer_sized = 0
+			zero_r : std.pointer_sized = std.comptime_to_runtime(zero)
+			one : std.pointer_sized = 1
+			one_r : std.pointer_sized = std.comptime_to_runtime(one)
+			idx_slot : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(idx_slot, zero_r)
+			elements : Elements = std.reinterpret_bits(dest)
+			store_each : block = {
+				val : Element = std.run_block(body)
+				idx : std.pointer_sized = std.pointers.load(idx_slot)
+				in_bounds : std.numbers.u1 = std.integer.is_less(idx, expected_r)
+				do_store : block = {
+					slot : Elements = std.pointers.element_pointer(elements, idx)
+					_ : Element = std.pointers.store(slot, val)
+					_ : _ = std.block_result(std.nothing)
+				}
+				skip_store : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(in_bounds, do_store, skip_store)
+				nxt : std.pointer_sized = std.integer.add(idx, one_r)
+				_ : std.pointer_sized = std.pointers.store(idx_slot, nxt)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(condition, store_each)
+			_ : _ = std.return(std.nothing)
+		}
+
+		collect_for_array_t : type = (Tptr: deduced type, dest: Tptr, init: block, condition: block, step: block, body: block) -> void
+		_ : type = std.functions.always_inline(collect_for_array_t)
+		export collect_for_array : collect_for_array_t = {
+			_ : void = std.run_block(init)
+			Tarr : type = std.types.pointed_to_type(Tptr)
+			Element : type = std.types.element(Tarr)
+			each : block = {
+				val : Element = std.run_block(body)
+				_ : void = std.run_block(step)
+				_ : _ = std.block_result(val)
+			}
+			_ : void = collect_while_array(dest, condition, each)
+			_ : _ = std.return(std.nothing)
+		}
+	}
 	export memory : namespace = {}
 }

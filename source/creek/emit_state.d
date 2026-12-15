@@ -97,11 +97,19 @@ struct TagEntry {
 	creek.types.TypeId typeId = creek.types.invalidType; /// Canonical record or enum underlying type.
 }
 
+/// Snapshot of one lexical scope's id and active `defer` count (`CK-DeferJump`).
+struct ScopeDeferSnap {
+	uint scopeId = 0; /// Unique monotonic id of the lexical scope frame.
+	size_t deferCount = 0; /// Number of `defer` registrations active in that scope at snapshot time.
+}
+
 /// One lexical scope frame (file scope at depth 0, block/function scopes above).
 struct ScopeFrame {
 	fp.dynarray.DynamicArray!SymbolEntry symbols; /// Value and function bindings; owned.
 	fp.dynarray.DynamicArray!TypedefEntry typedefs; /// Typedef bindings; owned.
 	fp.dynarray.DynamicArray!TagEntry tags; /// Struct/union/enum tags; owned.
+	uint scopeId = 0; /// Unique monotonic identifier for this scope instance.
+	size_t deferCount = 0; /// Number of `defer` statements registered in this lexical scope.
 }
 
 /// Category of an automatically promoted header macro stored for DOIR replay (`PP-MacroPromote`).
@@ -144,18 +152,43 @@ struct FieldEntityCache {
 	doir.core.strings.StringId doirName = doir.core.strings.unnamed; /// Interned `std.meta.entity` name at root scope.
 }
 
-/// Active loop or `switch` jump targets for `break` and `continue` lowering.
+/// Control-flow construct category stored on `EmitState.loopStack`.
+enum LoopKind : ubyte {
+	statementLoop, /// Plain void `for`, `while`, or `do ... while` loop.
+	switchStmt, /// C23 `switch` statement (`break` only; `continue` skips past it).
+	breakValueLoop, /// Expression loop yielding a value via `break [label:] expr;` (`CK-LoopBreak`).
+	collectFixedLoop, /// Value-collecting loop filling a fixed `T[N]` stack array (`CK-LoopCollect`).
+	collectDynamicLoop, /// Value-collecting loop growing a heap `T *` buffer (`CK-LoopCollect`, `CK-LoopEscape`).
+	valueBlock, /// Labeled or freestanding expression block supporting early `break [label:] expr;` (`CK-Block`).
+}
+
+/// Active loop, `switch`, or breakable block jump targets for `break` and `continue` lowering.
 struct LoopTargets {
-	doir.core.strings.StringId breakLabel = doir.core.strings.unnamed; /// Target label for `break;`.
-	doir.core.strings.StringId continueLabel = doir.core.strings.unnamed; /// Target label for `continue;` (unused for `switch`).
-	bool isSwitch = false; /// True when this frame belongs to a `switch` rather than a loop.
+	doir.core.strings.StringId breakLabel = doir.core.strings.unnamed; /// Target label for `break`.
+	doir.core.strings.StringId continueLabel = doir.core.strings.unnamed; /// Target label for `continue` (or iteration-yield label for collecting loops).
+	fp.string.String labelName; /// Optional Creek loop/block label (`outer:`), empty when unlabeled; owned.
+	doir.core.strings.StringId resultSlot = doir.core.strings.unnamed; /// Stack slot `pointer(resultType)` storing yielded `break`/`continue` values.
+	creek.types.TypeId resultType = creek.types.invalidType; /// Yielded value type (element type for collecting loops).
+	LoopKind kind = LoopKind.statementLoop; /// Enclosing control-flow construct category.
+	bool hasValueResult = false; /// True when `resultSlot` receives non-void values.
 }
 
 /// Named function-local `goto` label binding (`label:` -> DOIR `std.label` id).
 struct NamedLabel {
 	fp.string.String name; /// C label identifier; owned.
 	doir.core.strings.StringId doirLabel = doir.core.strings.unnamed; /// Interned DOIR label name.
+	fp.dynarray.DynamicArray!ScopeDeferSnap scopeChain; /// Enclosing scope defer counts when placed (`CK-DeferJump`); owned.
+	uint deferBodyId = 0; /// Active `defer` body id when placed (`0` outside `defer`).
+	uint dynamicLoopId = 0; /// Active dynamic collecting loop id when placed (`0` outside dynamic loops).
 	bool placed = false; /// True once `std.place_label` has been emitted for this label.
+}
+
+/// Recorded `goto` jump site validated against its target `NamedLabel` at function exit (`CK-DeferJump`, `CK-DeferEscape`, `CK-LoopEscape`).
+struct PendingGoto {
+	fp.string.String targetName; /// Target C label identifier; owned.
+	fp.dynarray.DynamicArray!ScopeDeferSnap scopeChain; /// Enclosing scope defer counts at the `goto` site; owned.
+	uint deferBodyId = 0; /// Active `defer` body id at the `goto` site (`0` outside `defer`).
+	uint dynamicLoopId = 0; /// Active dynamic collecting loop id at the `goto` site (`0` outside dynamic loops).
 }
 
 /// Mapping from a `case` / `default` CST `label` entity to its pre-assigned DOIR label inside an active `switch`.
@@ -167,6 +200,7 @@ struct SwitchCaseBinding {
 /// Active `switch` statement pre-scanned label map.
 struct SwitchFrame {
 	fp.dynarray.DynamicArray!SwitchCaseBinding bindings; /// Case and default label bindings for this switch; owned.
+	size_t entryScopeDepth = 0; /// `state.scopes` length on entry to the `switch` body (`CK-DeferJump`).
 }
 
 /// Mutable state driving CST-to-DOIR lowering inside the shared ECRS store.
@@ -184,6 +218,7 @@ struct EmitState {
 	fp.dynarray.DynamicArray!FieldEntityCache fieldEntities; /// Cached `std.meta.entity_of` declarations; owned.
 	fp.dynarray.DynamicArray!LoopTargets loopStack; /// Enclosing loop/switch break and continue labels; owned.
 	fp.dynarray.DynamicArray!NamedLabel gotoLabels; /// Active function's `goto` label table; owned.
+	fp.dynarray.DynamicArray!PendingGoto pendingGotos; /// Active function's `goto` sites checked at function exit; owned.
 	fp.dynarray.DynamicArray!SwitchFrame switchStack; /// Active enclosing `switch` label tables; owned.
 	fp.dynarray.DynamicArray!(fp.string.String) extraLibraries; /// Extra `-l` dynamic library names (beyond `libc.so.6`); owned.
 	fp.dynarray.DynamicArray!(fp.string.String) definedAcrossUnits; /// External-linkage symbols defined by any TU in a multi-TU link; owned.
@@ -193,7 +228,13 @@ struct EmitState {
 	creek.types.TypeId currentReturnType = creek.types.invalidType; /// Return type of the function currently being lowered.
 	size_t tuIndex = 0; /// 0-based translation unit index during multi-TU compilation.
 	size_t tuCount = 1; /// Total translation units compiled into `rootBlock`.
+	size_t deferLoopFloor = 0; /// `loopStack` depth upon entering the innermost active `defer` body (`CK-DeferEscape`).
 	uint nextTempId = 1; /// Monotonic counter for generated DOIR temporary names.
+	uint nextScopeId = 1; /// Monotonic counter assigning unique ids to lexical `ScopeFrame`s.
+	uint nextDeferId = 1; /// Monotonic counter assigning unique ids to `defer` bodies.
+	uint activeDeferId = 0; /// Current `defer` body id (`0` outside any `defer`).
+	uint nextDynamicLoopId = 1; /// Monotonic counter assigning unique ids to dynamic value-collecting loops.
+	uint activeDynamicLoopId = 0; /// Current dynamic collecting loop id (`0` outside dynamic collecting loops).
 	EmitMode mode = EmitMode.executable; /// Active target artifact mode.
 	bool inFunction = false; /// True while lowering a function body.
 	bool blockTerminated = false; /// True after emitting a terminator (`return` / `jump_to`) in the current straight-line run.
@@ -285,6 +326,8 @@ void free(ref EmitState state) {
 		freeScopeFrame(frame);
 	fp.dynarray.free(state.scopes);
 	fp.dynarray.free(state.fieldEntities);
+	foreach (ref frame; fp.dynarray.slice(state.loopStack))
+		fp.string.free(frame.labelName);
 	fp.dynarray.free(state.loopStack);
 	clearGotoLabels(state);
 	foreach (ref frame; fp.dynarray.slice(state.switchStack))
@@ -376,7 +419,9 @@ void freeAllHeaderExports(ref ecrs.context.Context store) @trusted {
 bool pushScope(ref EmitState state) {
 	if (fp.dynarray.size(state.scopes) >= maxScopeDepth)
 		return failEmit(state, "lexical scope nesting limit exceeded");
-	return fp.dynarray.pushBack(state.scopes, ScopeFrame.init);
+	ScopeFrame frame;
+	frame.scopeId = state.nextScopeId++;
+	return fp.dynarray.pushBack(state.scopes, frame);
 }
 
 /// Resets lexical scopes for the next translation unit `unitIndex` while preserving shared DOIR root state.
@@ -1447,14 +1492,203 @@ doir.core.strings.StringId getOrCreateGotoLabel(ref EmitState state, const(char)
 	const copy = fp.string.clone(name);
 	if (copy.isNull) return doir.core.strings.refused;
 	auto owned = cast(fp.string.String) copy.get;
-	if (!fp.dynarray.pushBack(state.gotoLabels, NamedLabel(owned, labelId, false))) {
+	NamedLabel entry;
+	entry.name = owned;
+	entry.doirLabel = labelId;
+	if (!fp.dynarray.pushBack(state.gotoLabels, entry)) {
 		fp.string.free(owned);
 		return doir.core.strings.refused;
 	}
 	return labelId;
 }
 
-/// Releases and clears all `goto` labels accumulated for the current function body.
+/// Pushes a loop, `switch`, or breakable block entry onto `state.loopStack` with optional `labelName`.
+///
+/// Params:
+///   state = Emitter state.
+///   target = Jump target configuration (`labelName` is cloned from `labelText`).
+///   labelText = Optional Creek label text (empty when unlabeled).
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.strings;
+/// EmitState state;
+/// scope(exit) free(state);
+/// LoopTargets target;
+/// target.kind = LoopKind.statementLoop;
+/// assert(pushLoopTarget(state, target, "outer"));
+/// popLoopTarget(state);
+/// ---
+bool pushLoopTarget(ref EmitState state, LoopTargets target, const(char)[] labelText = null) {
+	target.labelName = fp.string.String.init;
+	if (labelText.length > 0) {
+		const copy = fp.string.clone(labelText);
+		if (copy.isNull) return failEmit(state, "out of memory cloning loop label");
+		target.labelName = cast(fp.string.String) copy.get;
+	}
+	if (!fp.dynarray.pushBack(state.loopStack, target)) {
+		fp.string.free(target.labelName);
+		return failEmit(state, "out of memory pushing loop target");
+	}
+	return true;
+}
+
+/// Pops and frees the innermost entry on `state.loopStack`.
+///
+/// Params:
+///   state = Emitter state.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// scope(exit) free(state);
+/// LoopTargets target;
+/// assert(pushLoopTarget(state, target, "blk"));
+/// popLoopTarget(state);
+/// ---
+void popLoopTarget(ref EmitState state) {
+	immutable depth = fp.dynarray.size(state.loopStack);
+	assert(depth > 0, "cannot pop empty loop stack");
+	fp.string.free(state.loopStack[depth - 1].labelName);
+	fp.dynarray.removeAt(state.loopStack, depth - 1);
+}
+
+/// Marks `goto` label `name` as placed at the current scope, recording its defer and dynamic-loop context (`CK-DeferJump`).
+///
+/// Params:
+///   state = Emitter state.
+///   name = C statement label identifier.
+///
+/// Returns: True on success, or false on duplicate label or allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(getOrCreateGotoLabel(state, "done") != doir.core.strings.refused);
+/// assert(markGotoLabelPlaced(state, "done"));
+/// ---
+bool markGotoLabelPlaced(ref EmitState state, const(char)[] name) {
+	foreach (ref existing; fp.dynarray.slice(state.gotoLabels)) {
+		if (fp.string.slice(existing.name) != name) continue;
+		if (existing.placed) return failEmit(state, "duplicate `goto` label in function");
+		existing.placed = true;
+		existing.deferBodyId = state.activeDeferId;
+		existing.dynamicLoopId = state.activeDynamicLoopId;
+		return snapshotScopeDeferChain(state, existing.scopeChain);
+	}
+	return failEmit(state, "internal error: goto label missing");
+}
+
+/// Records a `goto` statement targeting `name` for defer and dynamic-loop validation at function exit (`CK-DeferJump`, `CK-DeferEscape`, `CK-LoopEscape`).
+///
+/// Params:
+///   state = Emitter state.
+///   name = Target C statement label identifier.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// assert(recordGotoJump(state, "done"));
+/// ---
+bool recordGotoJump(ref EmitState state, const(char)[] name) {
+	PendingGoto jump;
+	const copy = fp.string.clone(name);
+	if (copy.isNull) return failEmit(state, "out of memory recording goto jump");
+	jump.targetName = cast(fp.string.String) copy.get;
+	jump.deferBodyId = state.activeDeferId;
+	jump.dynamicLoopId = state.activeDynamicLoopId;
+	if (!snapshotScopeDeferChain(state, jump.scopeChain) || !fp.dynarray.pushBack(state.pendingGotos, jump)) {
+		fp.string.free(jump.targetName);
+		fp.dynarray.free(jump.scopeChain);
+		return failEmit(state, "out of memory storing goto jump");
+	}
+	return true;
+}
+
+/// Validates every recorded `goto` in the active function against its placed target label (`CK-DeferJump`, `CK-DeferEscape`, `CK-LoopEscape`).
+///
+/// Params:
+///   state = Emitter state at end of a function body.
+///
+/// Returns: True when every `goto` is valid, or false with diagnostic set on `state`.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// assert(validateFunctionGotos(state));
+/// ---
+bool validateFunctionGotos(ref EmitState state) {
+	foreach (ref jump; fp.dynarray.slice(state.pendingGotos)) {
+		const targetName = fp.string.slice(jump.targetName);
+		const(NamedLabel)* target = null;
+		foreach (ref candidate; fp.dynarray.slice(state.gotoLabels)) {
+			if (fp.string.slice(candidate.name) == targetName) {
+				target = &candidate;
+				break;
+			}
+		}
+		if (target is null || !target.placed)
+			return failEmit(state, "`goto` targets an undeclared label");
+		if (jump.deferBodyId != 0 && jump.deferBodyId != target.deferBodyId)
+			return failEmit(state, "`goto` cannot escape a `defer` body (CK-DeferEscape)");
+		if (jump.deferBodyId == 0 && target.deferBodyId != 0)
+			return failEmit(state, "`goto` cannot jump into a `defer` body (CK-DeferJump)");
+		if (jump.dynamicLoopId != target.dynamicLoopId)
+			return failEmit(state, "`goto` cannot enter or exit a dynamic value-collecting loop (CK-LoopEscape)");
+		if (!validateGotoDeferScopes(jump, *target))
+			return failEmit(state, "`goto` cannot jump past a `defer` registration (CK-DeferJump)");
+	}
+	return true;
+}
+
+/// Returns true when any scope at or inside the innermost `switch` has an active `defer` registration (`CK-DeferJump`).
+///
+/// Params:
+///   state = Emitter state.
+///
+/// Returns: True if placing a `case` or `default` here would jump past a `defer`.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// assert(!switchHasActiveDefer(state));
+/// ---
+bool switchHasActiveDefer(ref const EmitState state) {
+	immutable swDepth = fp.dynarray.size(state.switchStack);
+	if (swDepth == 0) return false;
+	immutable start = state.switchStack[swDepth - 1].entryScopeDepth;
+	const frames = fp.dynarray.slice(state.scopes);
+	foreach (index; start .. frames.length)
+		if (frames[index].deferCount > 0) return true;
+	return false;
+}
+
+/// Releases and clears all `goto` labels and pending `goto` checks accumulated for the current function body.
 ///
 /// Params:
 ///   state = Emitter state.
@@ -1467,9 +1701,16 @@ doir.core.strings.StringId getOrCreateGotoLabel(ref EmitState state, const(char)
 /// assert(fp.dynarray.size(state.gotoLabels) == 0);
 /// ---
 void clearGotoLabels(ref EmitState state) {
-	foreach (ref entry; fp.dynarray.slice(state.gotoLabels))
+	foreach (ref entry; fp.dynarray.slice(state.gotoLabels)) {
 		fp.string.free(entry.name);
+		fp.dynarray.free(entry.scopeChain);
+	}
 	fp.dynarray.clear(state.gotoLabels);
+	foreach (ref jump; fp.dynarray.slice(state.pendingGotos)) {
+		fp.string.free(jump.targetName);
+		fp.dynarray.free(jump.scopeChain);
+	}
+	fp.dynarray.clear(state.pendingGotos);
 }
 
 /// Finds the pre-assigned DOIR label for a `case` or `default` CST `label` entity in the innermost active `switch`.
@@ -1870,6 +2111,30 @@ private doir.core.strings.StringId emitComplexConvert(ref EmitState state, doir.
 	immutable reConv = emitConvert(state, rePart, srcElem, dstElem);
 	immutable imConv = emitConvert(state, imPart, srcElem, dstElem);
 	return emitBinaryCall(state, destDoir, complexOpName(toKind, "make"), reConv, imConv);
+}
+
+private bool snapshotScopeDeferChain(ref const EmitState state, ref fp.dynarray.DynamicArray!ScopeDeferSnap output) {
+	fp.dynarray.clear(output);
+	foreach (ref frame; fp.dynarray.slice(state.scopes)) {
+		if (!fp.dynarray.pushBack(output, ScopeDeferSnap(frame.scopeId, frame.deferCount)))
+			return false;
+	}
+	return true;
+}
+
+private bool validateGotoDeferScopes(ref const PendingGoto jump, ref const NamedLabel target) {
+	const srcChain = fp.dynarray.slice(jump.scopeChain);
+	foreach (ref dstSnap; fp.dynarray.slice(target.scopeChain)) {
+		bool foundShared = false;
+		foreach (ref srcSnap; srcChain) {
+			if (srcSnap.scopeId != dstSnap.scopeId) continue;
+			foundShared = true;
+			if (dstSnap.deferCount > srcSnap.deferCount) return false;
+			break;
+		}
+		if (!foundShared && dstSnap.deferCount > 0) return false;
+	}
+	return true;
 }
 
 private bool isMaterializedExtern(ref const EmitState state, const(char)[] name) {
