@@ -268,6 +268,27 @@ bool isDefined(ref const MacroTable table, const(char)[] name) {
 	return findIndex(table, name) != fp.pointer.notFound;
 }
 
+/// Marks `name` as locally owned by the current candidate header so querying it does not record an external macro dependency.
+///
+/// Params:
+///   table = Macro table tracking external queries.
+///   name = Include-guard or local macro identifier.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// MacroTable table;
+/// scope(exit) free(table);
+/// table.tracking = QueryTracking.recordExternal;
+/// assert(markLocalMacro(table, "_MY_GUARD_H"));
+/// assert(!queryDefined(table, "_MY_GUARD_H"));
+/// ---
+bool markLocalMacro(ref MacroTable table, const(char)[] name) {
+	if (name.length == 0) return true;
+	return recordLocalName(table, name);
+}
+
 /// Queries whether `name` is defined in `table`, recording an external macro query when tracking is enabled.
 ///
 /// Params:

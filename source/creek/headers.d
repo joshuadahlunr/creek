@@ -1,12 +1,14 @@
-/// Opportunistic in-memory Header-to-DOIR-Module promotion and Tier 1/2 automatic macro promotion (`PP-Headers`, `PP-MacroPromote`).
-/// Guarded top-level `#include`s are parsed once into a `creek_mod_*` DOIR namespace inside the shared `ecrs.context.Context`, keyed by `(canonicalPath, dialect, queriedExternalMacros)`, with transparent textual fallback for fragment headers.
+/// Opportunistic in-memory and on-disk Header-to-DOIR-Module promotion and Tier 1–4 automatic macro promotion (`PP-Headers`, `PP-MacroPromote`).
+/// Guarded top-level `#include`s are parsed once into a `creek_mod_*` DOIR namespace inside the shared `ecrs.context.Context`, keyed by `(canonicalPath, dialect, queriedExternalMacros)`, with optional `.creekhdr` persistence under `--module-root` and transparent textual fallback for fragment headers.
 module creek.headers;
 
 static import creek.components.source;
 static import creek.driver;
+static import creek.emit_expr;
 static import creek.emit_state;
 static import creek.emit_stmt;
 static import creek.emit_types;
+static import creek.header_cache;
 static import creek.preprocess;
 static import creek.preprocess_macro;
 static import creek.syntax.grammar;
@@ -41,9 +43,12 @@ struct HeaderModuleCache {
 	doir.core.builders.BlockBuilder rootBlock; /// TU DOIR root block where promoted `creek_mod_*` namespaces mount.
 	doir.core.builders.BlockBuilder typesBlock; /// Block receiving canonical `_c_*` type declarations prior to user functions.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) promotedEntities; /// Cached promoted header entities in `store`; owned.
+	fp.string.String diskCacheDir; /// Optional `<moduleRoot>/_creek_headers` directory for `.creekhdr` files; owned.
+	creek.emit_state.EmitMode targetMode = creek.emit_state.EmitMode.executable; /// Target compilation mode for header extern bindings.
 	size_t activeDepth = 0; /// Current recursive header promotion nesting depth.
 	uint nextModuleId = 1; /// Monotonic suffix counter ensuring unique DOIR module namespace names.
 	size_t cacheHits = 0; /// Number of `#include`s served directly from cached DOIR header modules.
+	size_t diskCacheHits = 0; /// Number of `#include`s served directly from on-disk `.creekhdr` cache entries.
 	size_t cacheMisses = 0; /// Number of headers newly promoted into DOIR modules.
 	size_t textualFallbacks = 0; /// Number of guarded headers that fell back to textual `#include`.
 }
@@ -97,7 +102,33 @@ void initializeCache(ref HeaderModuleCache cache, ref ecrs.context.Context store
 	assert(validateInvariants(cache), "initialized header cache satisfies invariants");
 }
 
-/// Releases owned index arrays inside `cache` (ECRS components in `store` are freed via `freeAllSourceComponents` / `freeAllHeaderExports`).
+/// Configures on-disk `.creekhdr` header caching under `<moduleRoot>/_creek_headers`, or disables it when `moduleRoot` is empty.
+///
+/// Params:
+///   cache = Initialized header cache.
+///   moduleRoot = DOIR `--module-root` directory path, or empty to disable disk caching.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import fp.string;
+/// HeaderModuleCache cache;
+/// scope(exit) free(cache);
+/// assert(setDiskCacheRoot(cache, "/tmp/doir_mod_root"));
+/// assert(fp.string.endsWith(fp.string.slice(cache.diskCacheDir), "_creek_headers"));
+/// ---
+bool setDiskCacheRoot(ref HeaderModuleCache cache, const(char)[] moduleRoot) {
+	fp.string.free(cache.diskCacheDir);
+	if (moduleRoot.length == 0) return true;
+	const separator = moduleRoot[$ - 1] == '/' ? "" : "/";
+	const joined = fp.string.joined(moduleRoot, separator, "_creek_headers");
+	if (joined.isNull) return false;
+	cache.diskCacheDir = cast(fp.string.String) joined.get;
+	return true;
+}
+
+/// Releases owned index arrays and disk-cache path inside `cache` (ECRS components in `store` are freed via `freeAllSourceComponents` / `freeAllHeaderExports`).
 ///
 /// Params:
 ///   cache = Header cache to release.
@@ -110,6 +141,7 @@ void initializeCache(ref HeaderModuleCache cache, ref ecrs.context.Context store
 /// ---
 void free(ref HeaderModuleCache cache) {
 	fp.dynarray.free(cache.promotedEntities);
+	fp.string.free(cache.diskCacheDir);
 	cache = HeaderModuleCache.init;
 
 	assert(validateInvariants(cache), "freed header cache satisfies invariants");
@@ -203,21 +235,40 @@ bool validateInvariants(ref const HeaderModuleCache cache) {
 }
 
 
-// --- helpers -----------------------------------------------------------------
+// --- promotion entry & disk cache replay -------------------------------------
 
 private creek.preprocess.HeaderPromoteResult tryPromoteHeaderCallback(void* userData, ref const creek.preprocess.HeaderPromoteCandidate candidate, ref const creek.preprocess_macro.MacroTable callerMacros, const creek.preprocess.PreprocessOptions callerOptions, ref ecrs.context.Context store) @trusted {
 	auto cache = cast(HeaderModuleCache*) userData;
 	creek.preprocess.HeaderPromoteResult fallback;
 	if (cache is null || cache.activeDepth >= maxHeaderPromotionDepth) return fallback;
 
+	// Honor top-level guard suppression while letting nested headers re-import shared dependencies.
+	creek.preprocess_macro.MacroTable maskedMacros;
+	scope(exit) creek.preprocess_macro.free(maskedMacros);
+	const(creek.preprocess_macro.MacroTable)* effectiveMacros = &callerMacros;
+	if (candidate.guardMacro.length > 0 && creek.preprocess_macro.isDefined(callerMacros, candidate.guardMacro)) {
+		if (cache.activeDepth == 0) return fallback;
+		if (!creek.preprocess_macro.cloneDefinitions(callerMacros, maskedMacros)
+			|| !creek.preprocess_macro.undefineMacro(maskedMacros, candidate.guardMacro))
+			return fallback;
+		effectiveMacros = &maskedMacros;
+	}
+
 	// 1. Check the in-memory cache for a matching `(canonicalPath, dialect, queriedExternalMacros)` module.
-	immutable existing = findMatchingCachedHeader(*cache, candidate.canonicalPath, callerOptions.dialect, callerMacros);
+	immutable existing = findMatchingCachedHeader(*cache, candidate.canonicalPath, callerOptions.dialect, *effectiveMacros);
 	if (existing != ecrs.registry.invalidEntity) {
 		++cache.cacheHits;
 		return creek.preprocess.HeaderPromoteResult(creek.preprocess.HeaderPromoteOutcome.promoted, existing);
 	}
 
-	// 2. Preprocess candidate standalone with demand-tracked external macro recording.
+	// 2. Check the on-disk `.creekhdr` cache under `--module-root` when configured.
+	if (fp.string.size(cache.diskCacheDir) > 0) {
+		immutable fromDisk = tryLoadDiskCachedHeader(*cache, candidate.canonicalPath, candidate.rawText, callerOptions.dialect, *effectiveMacros);
+		if (fromDisk != ecrs.registry.invalidEntity)
+			return creek.preprocess.HeaderPromoteResult(creek.preprocess.HeaderPromoteOutcome.promoted, fromDisk);
+	}
+
+	// 3. Preprocess candidate standalone with demand-tracked external macro recording.
 	++cache.activeDepth;
 	scope(exit) --cache.activeDepth;
 
@@ -227,23 +278,24 @@ private creek.preprocess.HeaderPromoteResult tryPromoteHeaderCallback(void* user
 	childOptions.promoteHook = makePromoteHook(*cache);
 	childOptions.tracking = creek.preprocess_macro.QueryTracking.recordExternal;
 	childOptions.startSearchIndex = candidate.searchIndex;
+	childOptions.ignoreGuardMacro = candidate.guardMacro;
 
-	auto pre = creek.preprocess.preprocessSource(store, candidate.canonicalPath, candidate.rawText, childOptions, &callerMacros);
+	auto pre = creek.preprocess.preprocessSource(store, candidate.canonicalPath, candidate.rawText, childOptions, effectiveMacros);
 	scope(exit) creek.preprocess.free(pre);
 	if (!pre.ok) {
 		++cache.textualFallbacks;
 		return fallback;
 	}
 
-	// 3. Parse standalone header into the shared ECRS store via `libparse`.
+	// 4. Parse standalone header into the shared ECRS store via `libparse`.
 	const parsed = creek.syntax.grammar.parseInto(*cache.grammar, store, fp.string.slice(pre.output));
 	if (!parsed.ok) {
 		++cache.textualFallbacks;
 		return fallback;
 	}
 
-	// 4. Lower standalone header into a fresh `creek_mod_*` DOIR namespace block.
-	return buildPromotedHeaderModule(*cache, candidate.canonicalPath, callerOptions.dialect, pre, parsed.root);
+	// 5. Lower standalone header into a fresh `creek_mod_*` DOIR namespace block.
+	return buildPromotedHeaderModule(*cache, candidate.canonicalPath, candidate.rawText, callerOptions.dialect, pre, parsed.root);
 }
 
 private ecrs.registry.EntityId findMatchingCachedHeader(ref const HeaderModuleCache cache, const(char)[] canonicalPath, creek.driver.Dialect dialect, ref const creek.preprocess_macro.MacroTable callerMacros) @trusted {
@@ -258,7 +310,126 @@ private ecrs.registry.EntityId findMatchingCachedHeader(ref const HeaderModuleCa
 	return ecrs.registry.invalidEntity;
 }
 
-private creek.preprocess.HeaderPromoteResult buildPromotedHeaderModule(ref HeaderModuleCache cache, const(char)[] canonicalPath, creek.driver.Dialect dialect, ref creek.preprocess.PreprocessResult pre, ecrs.registry.EntityId cstRoot) @trusted {
+private ecrs.registry.EntityId tryLoadDiskCachedHeader(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] rawText, creek.driver.Dialect dialect, ref const creek.preprocess_macro.MacroTable callerMacros) @trusted {
+	creek.header_cache.LoadedDiskHeader loaded;
+	scope(exit) creek.header_cache.free(loaded);
+	if (!creek.header_cache.tryReadDiskHeaderCache(fp.string.slice(cache.diskCacheDir), canonicalPath, rawText, dialect, callerMacros, *cache.types, loaded))
+		return ecrs.registry.invalidEntity;
+
+	auto modName = makeModuleNamespaceName(canonicalPath, cache.nextModuleId++);
+	if (fp.string.size(modName) == 0) return ecrs.registry.invalidEntity;
+	scope(exit) fp.string.free(modName);
+
+	immutable modNameId = doir.core.strings.intern(*cache.strings, fp.string.slice(modName));
+	auto modBlock = doir.core.builders.pushNamespace(cache.rootBlock, modNameId);
+	if (modBlock.block == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+
+	const modCopy = fp.string.clone(fp.string.slice(modName));
+	if (modCopy.isNull || !patchLoadedSymbols(loaded.exports, fp.string.slice(modName), modBlock.block)) {
+		if (!modCopy.isNull) { auto owned = cast(fp.string.String) modCopy.get; fp.string.free(owned); }
+		discardNamespaceBlock(*cache.store, cache.rootBlock.block, modBlock.block);
+		return ecrs.registry.invalidEntity;
+	}
+	fp.string.free(loaded.meta.moduleName);
+	loaded.meta.moduleName = cast(fp.string.String) modCopy.get;
+
+	if (!replayPromotedExportsIntoModule(cache, canonicalPath, fp.string.slice(modName), modBlock, loaded.exports)) {
+		discardNamespaceBlock(*cache.store, cache.rootBlock.block, modBlock.block);
+		return ecrs.registry.invalidEntity;
+	}
+
+	immutable entity = ecrs.context.addEntity(*cache.store);
+	if (entity == ecrs.registry.invalidEntity
+		|| !ecrs.context.setComponent!(creek.components.source.PromotedHeader)(*cache.store, entity, loaded.meta)
+		|| !ecrs.context.setComponent!(creek.components.source.HeaderDoirRoot)(*cache.store, entity, creek.components.source.HeaderDoirRoot([modBlock.block]))
+		|| !ecrs.context.setComponent!(creek.components.source.HeaderMacros)(*cache.store, entity, loaded.macros)
+		|| !ecrs.context.setComponent!(creek.emit_state.HeaderExports)(*cache.store, entity, loaded.exports)
+		|| !fp.dynarray.pushBack(cache.promotedEntities, entity)) {
+		discardNamespaceBlock(*cache.store, cache.rootBlock.block, modBlock.block);
+		return ecrs.registry.invalidEntity;
+	}
+	// Ownership of `loaded` components transferred into the ECRS store.
+	loaded = creek.header_cache.LoadedDiskHeader.init;
+	++cache.cacheHits;
+	++cache.diskCacheHits;
+	return entity;
+}
+
+private bool patchLoadedSymbols(ref creek.emit_state.HeaderExports exports, const(char)[] modName, ecrs.registry.EntityId modBlockEntity) {
+	foreach (ref sym; fp.dynarray.slice(exports.symbols)) {
+		if (sym.kind == creek.emit_state.SymbolKind.functionDecl
+			|| sym.kind == creek.emit_state.SymbolKind.externGlobal
+			|| sym.kind == creek.emit_state.SymbolKind.comptimeConstant) {
+			const qualified = fp.string.joined(modName, ".", fp.string.slice(sym.name));
+			if (qualified.isNull) return false;
+			fp.string.free(sym.doirName);
+			sym.doirName = cast(fp.string.String) qualified.get;
+			sym.moduleBlock = modBlockEntity;
+			sym.doirMaterialized = sym.kind == creek.emit_state.SymbolKind.comptimeConstant;
+		}
+	}
+	return true;
+}
+
+private bool replayPromotedExportsIntoModule(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] modName, ref doir.core.builders.BlockBuilder modBlock, ref creek.emit_state.HeaderExports exports) @trusted {
+	if (fp.dynarray.size(exports.promotedExports) == 0) return true;
+	creek.emit_state.EmitState replayState;
+	scope(exit) creek.emit_state.free(replayState);
+	if (!creek.emit_state.initializeEmitState(replayState, *cache.store, *cache.strings, *cache.grammar, *cache.types, modBlock, creek.emit_state.EmitMode.headerModule))
+		return false;
+	replayState.typesBlock = cache.typesBlock;
+	replayState.bindHeaderExternsToLibc = cache.targetMode == creek.emit_state.EmitMode.executable;
+	replayState.hasLibcHandle = replayState.bindHeaderExternsToLibc;
+	const prefixCopy = fp.string.clone(modName);
+	if (prefixCopy.isNull) return false;
+	replayState.modulePrefix = cast(fp.string.String) prefixCopy.get;
+	if (!creek.emit_state.importHeaderExports(replayState, exports)) return false;
+
+	immutable allowExterns = isSystemHeaderPath(canonicalPath);
+	foreach (ref item; fp.dynarray.slice(exports.promotedExports))
+		cast(void) emitOnePromotedExport(replayState, modBlock, item, allowExterns);
+
+	// Propagate any externs materialized during Tier 4 replay so user TUs do not duplicate them.
+	foreach (ref exportedSym; fp.dynarray.slice(exports.symbols)) {
+		if (exportedSym.doirMaterialized) continue;
+		const looked = creek.emit_state.lookupSymbol(replayState, fp.string.slice(exportedSym.name));
+		if (looked !is null && looked.doirMaterialized)
+			exportedSym.doirMaterialized = true;
+	}
+	return true;
+}
+
+private bool emitOnePromotedExport(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, ref const creek.emit_state.PromotedExport item, bool allowExterns) @trusted {
+	const name = fp.string.slice(item.name);
+	if (item.kind == creek.emit_state.PromotedExportKind.intConstant)
+		return emitIntegerExport(state, modBlock, name, item.typeId, item.signedValue, item.isUnsigned);
+	if (item.kind == creek.emit_state.PromotedExportKind.floatConstant)
+		return emitFloatExport(state, modBlock, name, item.typeId, item.floatValue);
+	if (item.kind == creek.emit_state.PromotedExportKind.stringConstant)
+		return emitStringExport(state, modBlock, name, fp.string.slice(item.textValue));
+	if (item.kind == creek.emit_state.PromotedExportKind.nullPointer)
+		return emitNullPointerExport(state, modBlock, name);
+	if (item.kind == creek.emit_state.PromotedExportKind.typeAlias)
+		return emitTypeAliasExport(state, modBlock, name, item.typeId);
+	if (item.kind == creek.emit_state.PromotedExportKind.constCastFn)
+		return emitConstCastFunction(state, modBlock, name, item.typeId);
+	if (item.kind == creek.emit_state.PromotedExportKind.typeQueryFn)
+		return emitTypeQueryFunction(state, modBlock, name, fp.string.slice(item.textValue) == "alignof");
+	if (item.kind == creek.emit_state.PromotedExportKind.exprMacroFn) {
+		creek.types.TypeId unusedReturn = creek.types.invalidType;
+		return emitExprMacroFunction(state, modBlock, name, fp.string.slice(item.textValue), fp.dynarray.size(item.macroParams), unusedReturn);
+	}
+	if (item.kind == creek.emit_state.PromotedExportKind.runtimeAccessor) {
+		creek.types.TypeId unusedReturn = creek.types.invalidType;
+		return emitRuntimeAccessorFunction(state, modBlock, name, fp.string.slice(item.textValue), allowExterns, unusedReturn);
+	}
+	return false;
+}
+
+
+// --- cold promotion & Tier 1-4 macro promotion -------------------------------
+
+private creek.preprocess.HeaderPromoteResult buildPromotedHeaderModule(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] rawText, creek.driver.Dialect dialect, ref creek.preprocess.PreprocessResult pre, ecrs.registry.EntityId cstRoot) @trusted {
 	creek.preprocess.HeaderPromoteResult fallback;
 	auto modName = makeModuleNamespaceName(canonicalPath, cache.nextModuleId++);
 	if (fp.string.size(modName) == 0) return fallback;
@@ -275,6 +446,8 @@ private creek.preprocess.HeaderPromoteResult buildPromotedHeaderModule(ref Heade
 		return fallback;
 	}
 	childState.typesBlock = cache.typesBlock;
+	childState.bindHeaderExternsToLibc = cache.targetMode == creek.emit_state.EmitMode.executable;
+	childState.hasLibcHandle = childState.bindHeaderExternsToLibc;
 	const prefixCopy = fp.string.clone(fp.string.slice(modName));
 	if (prefixCopy.isNull) {
 		discardNamespaceBlock(*cache.store, cache.rootBlock.block, modBlock.block);
@@ -288,12 +461,14 @@ private creek.preprocess.HeaderPromoteResult buildPromotedHeaderModule(ref Heade
 		return fallback;
 	}
 
-	// 5. Promote eligible public object-like macros (Tier 1 constants & Tier 2 type aliases) into DOIR `export`s.
-	immutable promotedCount = promoteHeaderMacros(childState, pre.macros, modBlock);
+	// Promote eligible public macros (Tier 1 constants, Tier 2 aliases, Tier 3 pure functions, Tier 4 accessors & type queries).
+	fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList;
+	immutable promotedCount = promoteHeaderMacros(childState, pre.macros, modBlock, canonicalPath, promotedList);
 
-	// 6. Store ECRS components (`PromotedHeader`, `HeaderDoirRoot`, `HeaderMacros`, `HeaderExports`) on the header entity.
-	immutable headerEntity = persistPromotedHeaderEntity(cache, canonicalPath, fp.string.slice(modName), dialect, pre, childState, modBlock.block, promotedCount);
+	// Persist ECRS components (`PromotedHeader`, `HeaderDoirRoot`, `HeaderMacros`, `HeaderExports`) and write `.creekhdr`.
+	immutable headerEntity = persistPromotedHeaderEntity(cache, canonicalPath, rawText, fp.string.slice(modName), dialect, pre, childState, modBlock.block, promotedCount, promotedList);
 	if (headerEntity == ecrs.registry.invalidEntity) {
+		freePromotedList(promotedList);
 		discardNamespaceBlock(*cache.store, cache.rootBlock.block, modBlock.block);
 		return fallback;
 	}
@@ -314,35 +489,59 @@ private void discardNamespaceBlock(ref ecrs.context.Context store, ecrs.registry
 	cast(void) ecrs.context.removeEntity(store, modEntity);
 }
 
-private size_t promoteHeaderMacros(ref creek.emit_state.EmitState childState, ref creek.preprocess_macro.MacroTable headerMacros, ref doir.core.builders.BlockBuilder modBlock) @trusted {
+private size_t promoteHeaderMacros(ref creek.emit_state.EmitState childState, ref creek.preprocess_macro.MacroTable headerMacros, ref doir.core.builders.BlockBuilder modBlock, const(char)[] canonicalPath, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
 	size_t promoted = 0;
+	immutable allowExterns = isSystemHeaderPath(canonicalPath);
 	foreach (ref entry; fp.dynarray.slice(headerMacros.exportedDelta)) {
 		if (entry.action != creek.components.source.MacroAction.define) continue;
-		if (entry.kind != creek.components.source.MacroKind.objectLike) continue;
 		const name = fp.string.slice(entry.name);
 		if (name.length == 0 || name[0] == '_' || isDoirReservedName(name)) continue;
-		// Respect `WF-Unique`: keep existing C declarations when a macro shadows the same name (e.g., `stderr`).
+		// Respect `WF-Unique`: keep existing C declarations when a macro shadows the same name (e.g., `stderr`, `getc`).
 		if (creek.emit_state.lookupSymbol(childState, name) !is null) continue;
 		if (creek.emit_state.lookupTypedef(childState, name) != creek.types.invalidType) continue;
 		if (fp.string.size(entry.body) == 0) continue;
 
-		fp.string.String expanded;
-		scope(exit) fp.string.free(expanded);
-		if (!creek.preprocess_macro.expandText(headerMacros, fp.string.slice(entry.body), expanded)) continue;
-		const expandedSlice = fp.string.slice(expanded);
-		if (expandedSlice.length == 0) continue;
-
-		if (tryPromoteTierOneConstant(childState, modBlock, name, expandedSlice)) {
-			++promoted;
-			continue;
+		if (entry.kind == creek.components.source.MacroKind.objectLike) {
+			if (promoteObjectLikeMacro(childState, headerMacros, modBlock, name, fp.string.slice(entry.body), allowExterns, promotedList))
+				++promoted;
+		} else if (entry.kind == creek.components.source.MacroKind.functionLike && entry.variadic == creek.components.source.MacroVariadic.fixed) {
+			if (promoteFunctionLikeMacro(childState, headerMacros, modBlock, name, entry, promotedList))
+				++promoted;
 		}
-		if (tryPromoteTierTwoTypeAlias(childState, modBlock, name, expandedSlice))
-			++promoted;
 	}
 	return promoted;
 }
 
-private bool tryPromoteTierOneConstant(ref creek.emit_state.EmitState childState, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] expandedExpr) @trusted {
+private bool promoteObjectLikeMacro(ref creek.emit_state.EmitState childState, ref creek.preprocess_macro.MacroTable headerMacros, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] rawBody, bool allowExterns, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
+	fp.string.String expanded;
+	scope(exit) fp.string.free(expanded);
+	if (!creek.preprocess_macro.expandText(headerMacros, rawBody, expanded)) return false;
+	const expandedSlice = fp.string.slice(expanded);
+	if (expandedSlice.length == 0) return false;
+
+	if (tryPromoteTierOneConstant(childState, modBlock, name, expandedSlice, promotedList)) return true;
+	if (tryPromoteTierTwoTypeAlias(childState, modBlock, name, expandedSlice, promotedList)) return true;
+	return tryPromoteTierFourAccessor(childState, modBlock, name, expandedSlice, allowExterns, promotedList);
+}
+
+private bool promoteFunctionLikeMacro(ref creek.emit_state.EmitState childState, ref creek.preprocess_macro.MacroTable headerMacros, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, ref const creek.components.source.MacroDefinition entry, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
+	const parameters = fp.dynarray.slice(entry.parameters);
+	if (parameters.length == 0 || parameters.length > 4) return false;
+	const rawBody = fp.string.slice(entry.body);
+	if (parameters.length == 1) {
+		const singleParam = fp.string.slice(parameters[0]);
+		if (tryPromoteTierFourTypeQuery(childState, modBlock, name, singleParam, rawBody, promotedList))
+			return true;
+		if (tryPromoteTierThreeConstCast(childState, modBlock, name, singleParam, rawBody, promotedList))
+			return true;
+	}
+	return tryPromoteTierThreeExprMacro(childState, headerMacros, modBlock, name, parameters, rawBody, promotedList);
+}
+
+
+// --- Tier 1 & Tier 2 promotion -----------------------------------------------
+
+private bool tryPromoteTierOneConstant(ref creek.emit_state.EmitState childState, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] expandedExpr, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
 	const parsed = creek.syntax.grammar.parseInto(*childState.grammar, *childState.store, expandedExpr, creek.syntax.grammar.GrammarEntry.standaloneExpression);
 	if (!parsed.ok) return false;
 	immutable savedRoot = childState.cstRoot;
@@ -353,53 +552,86 @@ private bool tryPromoteTierOneConstant(ref creek.emit_state.EmitState childState
 	scope(exit) creek.emit_types.freeConstantValue(folded);
 	if (folded.kind == creek.emit_types.ConstantKind.invalid) return false;
 
-	immutable nameId = doir.core.strings.intern(*childState.strings, name);
-	ecrs.registry.EntityId emitted = ecrs.registry.invalidEntity;
+	bool emitted = false;
+	creek.emit_state.PromotedExportKind exportKind = creek.emit_state.PromotedExportKind.intConstant;
 	if (folded.kind == creek.emit_types.ConstantKind.integer) {
-		immutable doirType = creek.types.ensureDoirType(*childState.types, folded.typeId, childState.typesBlock, *childState.strings);
-		immutable isNeg = !folded.isUnsigned && folded.signedValue < 0;
-		immutable magnitude = isNeg ? (0UL - cast(ulong) folded.signedValue) : cast(ulong) folded.signedValue;
-		immutable constVal = isNeg ? doir.core.components.ast.negativeIntegerConstant(magnitude) : doir.core.components.ast.integerConstant(magnitude);
-		emitted = doir.core.builders.pushConstant(modBlock, nameId, doirType, constVal);
+		emitted = emitIntegerExport(childState, modBlock, name, folded.typeId, folded.signedValue, folded.isUnsigned);
+		exportKind = creek.emit_state.PromotedExportKind.intConstant;
 	} else if (folded.kind == creek.emit_types.ConstantKind.floating) {
-		immutable doirType = creek.types.ensureDoirType(*childState.types, folded.typeId, childState.typesBlock, *childState.strings);
-		emitted = doir.core.builders.pushConstant(modBlock, nameId, doirType, doir.core.components.ast.floatConstant(folded.floatValue));
+		emitted = emitFloatExport(childState, modBlock, name, folded.typeId, folded.floatValue);
+		exportKind = creek.emit_state.PromotedExportKind.floatConstant;
 	} else if (folded.kind == creek.emit_types.ConstantKind.stringBytes) {
-		immutable cstrType = doir.core.strings.intern(*childState.strings, "std.c_string");
-		immutable bytesId = doir.core.strings.intern(*childState.strings, fp.string.slice(folded.textValue));
-		emitted = doir.core.builders.pushConstant(modBlock, nameId, cstrType, doir.core.components.ast.bytesConstant(bytesId));
+		emitted = emitStringExport(childState, modBlock, name, fp.string.slice(folded.textValue));
+		exportKind = creek.emit_state.PromotedExportKind.stringConstant;
 	} else if (folded.kind == creek.emit_types.ConstantKind.nullPointer) {
-		immutable bytePtrType = doir.core.strings.intern(*childState.strings, "std.byte_pointer");
-		immutable nullCallee = doir.core.strings.intern(*childState.strings, "std.pointers.null");
-		immutable doir.core.strings.StringId[0] emptyArgs;
-		emitted = doir.core.builders.pushCall(modBlock, nameId, bytePtrType, nullCallee, emptyArgs[]);
+		emitted = emitNullPointerExport(childState, modBlock, name);
+		exportKind = creek.emit_state.PromotedExportKind.nullPointer;
 	}
-	if (emitted == ecrs.registry.invalidEntity) return false;
-	if (!doir.core.builders.addFlags(*childState.store, emitted, doir.core.components.ast.Flags.Export))
-		return false;
+	if (!emitted) return false;
 
-	if (folded.kind == creek.emit_types.ConstantKind.integer) {
-		creek.emit_state.SymbolEntry sym;
-		const nameCopy = fp.string.clone(name);
-		const qualCopy = fp.string.joined(fp.string.slice(childState.modulePrefix), ".", name);
-		if (!nameCopy.isNull && !qualCopy.isNull) {
-			sym.name = cast(fp.string.String) nameCopy.get;
-			sym.doirName = cast(fp.string.String) qualCopy.get;
-			sym.typeId = folded.typeId;
-			sym.kind = creek.emit_state.SymbolKind.comptimeConstant;
-			sym.constantValue = folded.signedValue;
-			sym.isUnsignedConstant = folded.isUnsigned;
-			sym.doirMaterialized = true;
-			cast(void) creek.emit_state.registerSymbol(childState, sym);
-		} else {
-			if (!nameCopy.isNull) { auto owned = cast(fp.string.String) nameCopy.get; fp.string.free(owned); }
-			if (!qualCopy.isNull) { auto owned = cast(fp.string.String) qualCopy.get; fp.string.free(owned); }
-		}
-	}
+	if (folded.kind == creek.emit_types.ConstantKind.integer)
+		registerPromotedConstantSymbol(childState, name, folded.typeId, folded.signedValue, folded.isUnsigned);
+	cast(void) appendPromotedExport(promotedList, exportKind, name, folded.kind == creek.emit_types.ConstantKind.stringBytes ? fp.string.slice(folded.textValue) : "", folded.typeId, folded.signedValue, folded.floatValue, folded.isUnsigned, 0);
 	return true;
 }
 
-private bool tryPromoteTierTwoTypeAlias(ref creek.emit_state.EmitState childState, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] expandedType) @trusted {
+private void registerPromotedConstantSymbol(ref creek.emit_state.EmitState childState, const(char)[] name, creek.types.TypeId typeId, long signedValue, bool isUnsigned) {
+	creek.emit_state.SymbolEntry sym;
+	const nameCopy = fp.string.clone(name);
+	const qualCopy = fp.string.joined(fp.string.slice(childState.modulePrefix), ".", name);
+	if (!nameCopy.isNull && !qualCopy.isNull) {
+		sym.name = cast(fp.string.String) nameCopy.get;
+		sym.doirName = cast(fp.string.String) qualCopy.get;
+		sym.typeId = typeId;
+		sym.kind = creek.emit_state.SymbolKind.comptimeConstant;
+		sym.moduleBlock = childState.rootBlock.block;
+		sym.constantValue = signedValue;
+		sym.isUnsignedConstant = isUnsigned;
+		sym.doirMaterialized = true;
+		cast(void) creek.emit_state.registerSymbol(childState, sym);
+	} else {
+		if (!nameCopy.isNull) { auto owned = cast(fp.string.String) nameCopy.get; fp.string.free(owned); }
+		if (!qualCopy.isNull) { auto owned = cast(fp.string.String) qualCopy.get; fp.string.free(owned); }
+	}
+}
+
+private bool emitIntegerExport(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, creek.types.TypeId typeId, long signedValue, bool isUnsigned) {
+	immutable nameId = doir.core.strings.intern(*state.strings, name);
+	immutable doirType = creek.types.ensureDoirType(*state.types, typeId, state.typesBlock, *state.strings);
+	if (doirType == doir.core.strings.refused) return false;
+	immutable isNeg = !isUnsigned && signedValue < 0;
+	immutable magnitude = isNeg ? (0UL - cast(ulong) signedValue) : cast(ulong) signedValue;
+	immutable constVal = isNeg ? doir.core.components.ast.negativeIntegerConstant(magnitude) : doir.core.components.ast.integerConstant(magnitude);
+	immutable emitted = doir.core.builders.pushConstant(modBlock, nameId, doirType, constVal);
+	return emitted != ecrs.registry.invalidEntity && doir.core.builders.addFlags(*state.store, emitted, doir.core.components.ast.Flags.Export);
+}
+
+private bool emitFloatExport(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, creek.types.TypeId typeId, double floatValue) {
+	immutable nameId = doir.core.strings.intern(*state.strings, name);
+	immutable doirType = creek.types.ensureDoirType(*state.types, typeId, state.typesBlock, *state.strings);
+	if (doirType == doir.core.strings.refused) return false;
+	immutable emitted = doir.core.builders.pushConstant(modBlock, nameId, doirType, doir.core.components.ast.floatConstant(floatValue));
+	return emitted != ecrs.registry.invalidEntity && doir.core.builders.addFlags(*state.store, emitted, doir.core.components.ast.Flags.Export);
+}
+
+private bool emitStringExport(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] bytesText) {
+	immutable nameId = doir.core.strings.intern(*state.strings, name);
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+	immutable bytesId = doir.core.strings.intern(*state.strings, bytesText);
+	immutable emitted = doir.core.builders.pushConstant(modBlock, nameId, cstrType, doir.core.components.ast.bytesConstant(bytesId));
+	return emitted != ecrs.registry.invalidEntity && doir.core.builders.addFlags(*state.store, emitted, doir.core.components.ast.Flags.Export);
+}
+
+private bool emitNullPointerExport(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name) {
+	immutable nameId = doir.core.strings.intern(*state.strings, name);
+	immutable bytePtrType = doir.core.strings.intern(*state.strings, "std.byte_pointer");
+	immutable nullCallee = doir.core.strings.intern(*state.strings, "std.pointers.null");
+	immutable doir.core.strings.StringId[0] emptyArgs;
+	immutable emitted = doir.core.builders.pushCall(modBlock, nameId, bytePtrType, nullCallee, emptyArgs[]);
+	return emitted != ecrs.registry.invalidEntity && doir.core.builders.addFlags(*state.store, emitted, doir.core.components.ast.Flags.Export);
+}
+
+private bool tryPromoteTierTwoTypeAlias(ref creek.emit_state.EmitState childState, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] expandedType, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
 	const parsed = creek.syntax.grammar.parseInto(*childState.grammar, *childState.store, expandedType, creek.syntax.grammar.GrammarEntry.standaloneTypeName);
 	if (!parsed.ok) return false;
 	immutable savedRoot = childState.cstRoot;
@@ -409,15 +641,515 @@ private bool tryPromoteTierTwoTypeAlias(ref creek.emit_state.EmitState childStat
 	immutable tnNode = creek.emit_types.findDirectChild(childState, parsed.root, childState.grammar.rules.typeName);
 	immutable resolvedType = creek.emit_types.resolveTypeName(childState, tnNode);
 	if (resolvedType == creek.types.invalidType) return false;
-	immutable targetDoir = creek.types.ensureDoirType(*childState.types, resolvedType, childState.typesBlock, *childState.strings);
-	if (targetDoir == doir.core.strings.refused) return false;
-	immutable nameId = doir.core.strings.intern(*childState.strings, name);
-	immutable aliasEntity = doir.core.builders.pushAlias(modBlock, nameId, targetDoir);
-	if (aliasEntity == ecrs.registry.invalidEntity) return false;
-	if (!doir.core.builders.addFlags(*childState.store, aliasEntity, doir.core.components.ast.Flags.Export))
-		return false;
+	if (!emitTypeAliasExport(childState, modBlock, name, resolvedType)) return false;
 	cast(void) creek.emit_state.registerTypedef(childState, name, resolvedType);
+	cast(void) appendPromotedExport(promotedList, creek.emit_state.PromotedExportKind.typeAlias, name, "", resolvedType, 0, 0.0, false, 0);
 	return true;
+}
+
+private bool emitTypeAliasExport(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, creek.types.TypeId targetType) {
+	immutable targetDoir = creek.types.ensureDoirType(*state.types, targetType, state.typesBlock, *state.strings);
+	if (targetDoir == doir.core.strings.refused) return false;
+	immutable nameId = doir.core.strings.intern(*state.strings, name);
+	immutable aliasEntity = doir.core.builders.pushAlias(modBlock, nameId, targetDoir);
+	return aliasEntity != ecrs.registry.invalidEntity && doir.core.builders.addFlags(*state.store, aliasEntity, doir.core.components.ast.Flags.Export);
+}
+
+
+// --- Tier 3 & Tier 4 promotion -----------------------------------------------
+
+private bool tryPromoteTierThreeConstCast(ref creek.emit_state.EmitState childState, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] paramName, const(char)[] rawBody, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) {
+	immutable targetType = detectConstCastType(*childState.types, name, paramName, rawBody);
+	if (targetType == creek.types.invalidType) return false;
+	if (!emitConstCastFunction(childState, modBlock, name, targetType)) return false;
+	cast(void) appendPromotedExport(promotedList, creek.emit_state.PromotedExportKind.constCastFn, name, "", targetType, 0, 0.0, false, 1);
+	return true;
+}
+
+private creek.types.TypeId detectConstCastType(ref const creek.types.TypeTable types, const(char)[] macroName, const(char)[] paramName, const(char)[] rawBody) {
+	const trimmed = stripOuterParens(rawBody);
+	if (trimmed == paramName) {
+		if (macroName == "INT8_C" || macroName == "INT16_C" || macroName == "INT32_C" || macroName == "UINT8_C" || macroName == "UINT16_C")
+			return creek.types.builtinType(types, creek.types.TypeKind.int_);
+		return creek.types.invalidType;
+	}
+	if (!fp.string.startsWith(trimmed, paramName)) return creek.types.invalidType;
+	size_t cursor = paramName.length;
+	while (cursor < trimmed.length && (trimmed[cursor] == ' ' || trimmed[cursor] == '\t')) ++cursor;
+	if (cursor + 2 > trimmed.length || trimmed[cursor] != '#' || trimmed[cursor + 1] != '#')
+		return creek.types.invalidType;
+	cursor += 2;
+	while (cursor < trimmed.length && (trimmed[cursor] == ' ' || trimmed[cursor] == '\t')) ++cursor;
+	const suffix = trimmed[cursor .. $];
+	if (suffix == "U" || suffix == "u") return creek.types.builtinType(types, creek.types.TypeKind.uint_);
+	if (suffix == "L" || suffix == "l") return creek.types.builtinType(types, creek.types.TypeKind.long_);
+	if (suffix == "UL" || suffix == "LU" || suffix == "ul" || suffix == "lu") return creek.types.builtinType(types, creek.types.TypeKind.ulong_);
+	if (suffix == "LL" || suffix == "ll") return creek.types.builtinType(types, creek.types.TypeKind.llong);
+	if (suffix == "ULL" || suffix == "LLU" || suffix == "ull" || suffix == "llu") return creek.types.builtinType(types, creek.types.TypeKind.ullong);
+	return creek.types.invalidType;
+}
+
+private bool emitConstCastFunction(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, creek.types.TypeId targetType) {
+	immutable doirType = creek.types.ensureDoirType(*state.types, targetType, state.typesBlock, *state.strings);
+	if (doirType == doir.core.strings.refused) return false;
+	immutable fnTypeName = creek.emit_state.freshName(state, "_c_pm_t_");
+	immutable typeKeyword = doir.core.strings.intern(*state.strings, "type");
+	immutable fnTypeEntity = doir.core.builders.pushFunctionType(modBlock, fnTypeName, typeKeyword);
+	if (fnTypeEntity == ecrs.registry.invalidEntity) return false;
+	immutable paramId = doir.core.strings.intern(*state.strings, "_p0");
+	if (doir.core.builders.pushParameter(*state.store, fnTypeEntity, paramId, doirType) == ecrs.registry.invalidEntity) return false;
+	if (!doir.core.builders.setReturnType(*state.store, fnTypeEntity, doirType)) return false;
+
+	immutable inlineCallee = doir.core.strings.intern(*state.strings, "std.functions.always_inline");
+	immutable doir.core.strings.StringId[1] inlineArgs = [fnTypeName];
+	if (doir.core.builders.pushCall(modBlock, doir.core.strings.unnamed, typeKeyword, inlineCallee, inlineArgs[]) == ecrs.registry.invalidEntity)
+		return false;
+
+	immutable nameId = doir.core.strings.intern(*state.strings, name);
+	auto fnBlock = doir.core.builders.pushBlock(modBlock, nameId, fnTypeName);
+	if (fnBlock.block == ecrs.registry.invalidEntity) return false;
+	if (!doir.core.builders.addFlags(*state.store, fnBlock.block, doir.core.components.ast.Flags.Export)) return false;
+	immutable deduced = doir.core.strings.intern(*state.strings, "_");
+	immutable returnCallee = doir.core.strings.intern(*state.strings, "std.return");
+	immutable doir.core.strings.StringId[1] returnArgs = [paramId];
+	return doir.core.builders.pushCall(fnBlock, doir.core.strings.unnamed, deduced, returnCallee, returnArgs[]) != ecrs.registry.invalidEntity;
+}
+
+private bool tryPromoteTierFourTypeQuery(ref creek.emit_state.EmitState childState, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] paramName, const(char)[] rawBody, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) {
+	const trimmed = stripOuterParens(rawBody);
+	const(char)[] rest;
+	bool isAlign = false;
+	if (fp.string.startsWith(trimmed, "sizeof")) {
+		rest = trimmed["sizeof".length .. $];
+	} else if (fp.string.startsWith(trimmed, "alignof")) {
+		rest = trimmed["alignof".length .. $];
+		isAlign = true;
+	} else if (fp.string.startsWith(trimmed, "_Alignof")) {
+		rest = trimmed["_Alignof".length .. $];
+		isAlign = true;
+	} else if (fp.string.startsWith(trimmed, "__alignof__")) {
+		rest = trimmed["__alignof__".length .. $];
+		isAlign = true;
+	} else {
+		return false;
+	}
+	const argText = stripWhitespace(rest);
+	if (argText.length < 2 || argText[0] != '(' || argText[$ - 1] != ')') return false;
+	if (stripOuterParens(argText) != paramName) return false;
+
+	if (!emitTypeQueryFunction(childState, modBlock, name, isAlign)) return false;
+	immutable sizeType = creek.types.builtinType(*childState.types, creek.types.TypeKind.ulong_);
+	cast(void) appendPromotedExport(promotedList, creek.emit_state.PromotedExportKind.typeQueryFn, name, isAlign ? "alignof" : "sizeof", sizeType, 0, 0.0, true, 1);
+	return true;
+}
+
+private bool emitTypeQueryFunction(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, bool isAlign) {
+	immutable fnTypeName = creek.emit_state.freshName(state, "_c_pm_t_");
+	immutable typeKeyword = doir.core.strings.intern(*state.strings, "type");
+	immutable sizeDoir = doir.core.strings.intern(*state.strings, "creek.types.c_size");
+	immutable fnTypeEntity = doir.core.builders.pushFunctionType(modBlock, fnTypeName, typeKeyword);
+	if (fnTypeEntity == ecrs.registry.invalidEntity) return false;
+	immutable paramId = doir.core.strings.intern(*state.strings, "T");
+	if (doir.core.builders.pushParameter(*state.store, fnTypeEntity, paramId, typeKeyword) == ecrs.registry.invalidEntity) return false;
+	if (!doir.core.builders.setReturnType(*state.store, fnTypeEntity, sizeDoir)) return false;
+
+	immutable comptimeCallee = doir.core.strings.intern(*state.strings, "std.types.always_comptime");
+	immutable doir.core.strings.StringId[1] modArgs = [fnTypeName];
+	if (doir.core.builders.pushCall(modBlock, doir.core.strings.unnamed, typeKeyword, comptimeCallee, modArgs[]) == ecrs.registry.invalidEntity)
+		return false;
+
+	immutable nameId = doir.core.strings.intern(*state.strings, name);
+	auto fnBlock = doir.core.builders.pushBlock(modBlock, nameId, fnTypeName);
+	if (fnBlock.block == ecrs.registry.invalidEntity) return false;
+	if (!doir.core.builders.addFlags(*state.store, fnBlock.block, doir.core.components.ast.Flags.Export)) return false;
+
+	immutable resultId = doir.core.strings.intern(*state.strings, "_bytes");
+	immutable opCallee = doir.core.strings.intern(*state.strings, isAlign ? "creek.ops.alignof_bytes" : "creek.ops.sizeof_bytes");
+	immutable doir.core.strings.StringId[1] opArgs = [paramId];
+	if (doir.core.builders.pushCall(fnBlock, resultId, sizeDoir, opCallee, opArgs[]) == ecrs.registry.invalidEntity) return false;
+	immutable deduced = doir.core.strings.intern(*state.strings, "_");
+	immutable returnCallee = doir.core.strings.intern(*state.strings, "std.return");
+	immutable doir.core.strings.StringId[1] returnArgs = [resultId];
+	return doir.core.builders.pushCall(fnBlock, doir.core.strings.unnamed, deduced, returnCallee, returnArgs[]) != ecrs.registry.invalidEntity;
+}
+
+private bool tryPromoteTierThreeExprMacro(ref creek.emit_state.EmitState childState, ref creek.preprocess_macro.MacroTable headerMacros, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(fp.string.String)[] parameters, const(char)[] rawBody, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
+	if (hasDisqualifyingMacroToken(rawBody)) return false;
+	fp.string.String substituted;
+	scope(exit) fp.string.free(substituted);
+	if (!substituteMacroParameters(rawBody, parameters, substituted)) return false;
+
+	fp.string.String expanded;
+	scope(exit) fp.string.free(expanded);
+	if (!creek.preprocess_macro.expandText(headerMacros, fp.string.slice(substituted), expanded)) return false;
+	const expandedSlice = fp.string.slice(expanded);
+	if (expandedSlice.length == 0 || hasDisqualifyingMacroToken(expandedSlice)) return false;
+
+	creek.types.TypeId returnType = creek.types.invalidType;
+	if (!emitExprMacroFunction(childState, modBlock, name, expandedSlice, parameters.length, returnType))
+		return false;
+	cast(void) appendPromotedExport(promotedList, creek.emit_state.PromotedExportKind.exprMacroFn, name, expandedSlice, returnType, 0, 0.0, false, parameters.length);
+	return true;
+}
+
+private bool emitExprMacroFunction(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] expandedExpr, size_t paramCount, ref creek.types.TypeId returnTypeOut) @trusted {
+	const parsed = creek.syntax.grammar.parseInto(*state.grammar, *state.store, expandedExpr, creek.syntax.grammar.GrammarEntry.standaloneExpression);
+	if (!parsed.ok) return false;
+
+	auto tempBody = doir.core.builders.createRoot(*state.store);
+	if (tempBody.block == ecrs.registry.invalidEntity) return false;
+	immutable savedRootCount = blockChildCount(*state.store, modBlock.block);
+	auto savedState = saveSpeculativeState(state, tempBody, parsed.root, true);
+	scope(exit) restoreSpeculativeState(state, savedState);
+
+	if (!creek.emit_state.pushScope(state)) {
+		cast(void) ecrs.context.removeEntity(*state.store, tempBody.block);
+		return false;
+	}
+	scope(exit) creek.emit_state.popScope(state);
+
+	immutable longType = creek.types.builtinType(*state.types, creek.types.TypeKind.long_);
+	if (!bindSpeculativeLongParams(state, paramCount, longType)) {
+		discardSpeculativeWork(*state.store, modBlock.block, savedRootCount, tempBody.block);
+		return false;
+	}
+	immutable lowered = creek.emit_expr.emitRvalue(state, parsed.root);
+	if (!lowered.valid || lowered.isVoid || lowered.typeId == creek.types.invalidType || state.failed) {
+		discardSpeculativeWork(*state.store, modBlock.block, savedRootCount, tempBody.block);
+		return false;
+	}
+	returnTypeOut = lowered.typeId;
+	if (!commitSpeculativeFunction(state, modBlock, tempBody, name, paramCount, longType, lowered.typeId, lowered.doirName)) {
+		discardSpeculativeWork(*state.store, modBlock.block, savedRootCount, tempBody.block);
+		return false;
+	}
+	return true;
+}
+
+private bool tryPromoteTierFourAccessor(ref creek.emit_state.EmitState childState, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] expandedExpr, bool allowExterns, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
+	if (hasDisqualifyingMacroToken(expandedExpr)) return false;
+	creek.types.TypeId returnType = creek.types.invalidType;
+	if (!emitRuntimeAccessorFunction(childState, modBlock, name, expandedExpr, allowExterns, returnType))
+		return false;
+	cast(void) appendPromotedExport(promotedList, creek.emit_state.PromotedExportKind.runtimeAccessor, name, expandedExpr, returnType, 0, 0.0, false, 0);
+	return true;
+}
+
+private bool emitRuntimeAccessorFunction(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] expandedExpr, bool allowExterns, ref creek.types.TypeId returnTypeOut) @trusted {
+	const parsed = creek.syntax.grammar.parseInto(*state.grammar, *state.store, expandedExpr, creek.syntax.grammar.GrammarEntry.standaloneExpression);
+	if (!parsed.ok) return false;
+
+	auto tempBody = doir.core.builders.createRoot(*state.store);
+	if (tempBody.block == ecrs.registry.invalidEntity) return false;
+	immutable savedRootCount = blockChildCount(*state.store, modBlock.block);
+	fp.dynarray.DynamicArray!ubyte savedMaterialized;
+	scope(exit) fp.dynarray.free(savedMaterialized);
+	snapshotMaterializedFlags(state, savedMaterialized);
+
+	auto savedState = saveSpeculativeState(state, tempBody, parsed.root, !allowExterns);
+	scope(exit) restoreSpeculativeState(state, savedState);
+
+	immutable lowered = creek.emit_expr.emitExpression(state, parsed.root);
+	if (!lowered.valid || lowered.isVoid || lowered.typeId == creek.types.invalidType || lowered.isBitfield || state.failed) {
+		restoreMaterializedFlags(state, fp.dynarray.slice(savedMaterialized));
+		discardSpeculativeWork(*state.store, modBlock.block, savedRootCount, tempBody.block);
+		return false;
+	}
+	immutable resultType = lowered.isLvalue
+		? creek.types.makePointer(*state.types, lowered.typeId)
+		: lowered.typeId;
+	if (resultType == creek.types.invalidType) {
+		restoreMaterializedFlags(state, fp.dynarray.slice(savedMaterialized));
+		discardSpeculativeWork(*state.store, modBlock.block, savedRootCount, tempBody.block);
+		return false;
+	}
+	returnTypeOut = resultType;
+	if (!commitSpeculativeFunction(state, modBlock, tempBody, name, 0, creek.types.invalidType, resultType, lowered.doirName)) {
+		restoreMaterializedFlags(state, fp.dynarray.slice(savedMaterialized));
+		discardSpeculativeWork(*state.store, modBlock.block, savedRootCount, tempBody.block);
+		return false;
+	}
+	return true;
+}
+
+
+// --- speculative lowering & AST helpers --------------------------------------
+
+private struct SpeculativeSnapshot {
+	ecrs.registry.EntityId activeBlock = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId cstRoot = ecrs.registry.invalidEntity;
+	fp.string.String errorMessage;
+	bool inFunction = false;
+	bool blockTerminated = false;
+	bool failed = false;
+	bool unresolvedType = false;
+	bool forbidExternMaterialization = false;
+}
+
+private SpeculativeSnapshot saveSpeculativeState(ref creek.emit_state.EmitState state, doir.core.builders.BlockBuilder tempBody, ecrs.registry.EntityId parsedRoot, bool forbidExterns) {
+	SpeculativeSnapshot snapshot;
+	snapshot.activeBlock = state.activeBlock.block;
+	snapshot.cstRoot = state.cstRoot;
+	snapshot.errorMessage = state.errorMessage;
+	snapshot.inFunction = state.inFunction;
+	snapshot.blockTerminated = state.blockTerminated;
+	snapshot.failed = state.failed;
+	snapshot.unresolvedType = state.unresolvedType;
+	snapshot.forbidExternMaterialization = state.forbidExternMaterialization;
+
+	state.activeBlock = tempBody;
+	state.cstRoot = parsedRoot;
+	state.errorMessage = fp.string.String.init;
+	state.inFunction = true;
+	state.blockTerminated = false;
+	state.failed = false;
+	state.unresolvedType = false;
+	state.forbidExternMaterialization = forbidExterns;
+	return snapshot;
+}
+
+private void restoreSpeculativeState(ref creek.emit_state.EmitState state, SpeculativeSnapshot snapshot) {
+	fp.string.free(state.errorMessage);
+	state.activeBlock.block = snapshot.activeBlock;
+	state.cstRoot = snapshot.cstRoot;
+	state.errorMessage = snapshot.errorMessage;
+	state.inFunction = snapshot.inFunction;
+	state.blockTerminated = snapshot.blockTerminated;
+	state.failed = snapshot.failed;
+	state.unresolvedType = snapshot.unresolvedType;
+	state.forbidExternMaterialization = snapshot.forbidExternMaterialization;
+}
+
+private bool bindSpeculativeLongParams(ref creek.emit_state.EmitState state, size_t paramCount, creek.types.TypeId longType) {
+	immutable ptrType = creek.types.makePointer(*state.types, longType);
+	immutable longDoir = creek.types.ensureDoirType(*state.types, longType, state.typesBlock, *state.strings);
+	immutable ptrDoir = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
+	if (longDoir == doir.core.strings.refused || ptrDoir == doir.core.strings.refused) return false;
+
+	foreach (index; 0 .. paramCount) {
+		fp.string.String paramName;
+		scope(exit) fp.string.free(paramName);
+		fp.string.String placeholderName;
+		scope(exit) fp.string.free(placeholderName);
+		if (!fp.string.concatenate(paramName, "_p") || !fp.string.numbers.appendUnsigned(paramName, index)) return false;
+		if (!fp.string.concatenate(placeholderName, "_pm_") || !fp.string.numbers.appendUnsigned(placeholderName, index)) return false;
+
+		immutable slotId = creek.emit_state.freshName(state, "_s_");
+		immutable allocCallee = doir.core.strings.intern(*state.strings, "std.stack.allocate");
+		immutable doir.core.strings.StringId[1] allocArgs = [longDoir];
+		if (doir.core.builders.pushCall(state.activeBlock, slotId, ptrDoir, allocCallee, allocArgs[]) == ecrs.registry.invalidEntity)
+			return false;
+		immutable paramId = doir.core.strings.intern(*state.strings, fp.string.slice(paramName));
+		immutable storeCallee = doir.core.strings.intern(*state.strings, "std.pointers.store");
+		immutable doir.core.strings.StringId[2] storeArgs = [slotId, paramId];
+		if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, longDoir, storeCallee, storeArgs[]) == ecrs.registry.invalidEntity)
+			return false;
+
+		creek.emit_state.SymbolEntry sym;
+		const cCopy = fp.string.clone(fp.string.slice(placeholderName));
+		const dCopy = fp.string.clone(doir.core.strings.text(*state.strings, slotId));
+		if (cCopy.isNull || dCopy.isNull) {
+			if (!cCopy.isNull) { auto owned = cast(fp.string.String) cCopy.get; fp.string.free(owned); }
+			if (!dCopy.isNull) { auto owned = cast(fp.string.String) dCopy.get; fp.string.free(owned); }
+			return false;
+		}
+		sym.name = cast(fp.string.String) cCopy.get;
+		sym.doirName = cast(fp.string.String) dCopy.get;
+		sym.typeId = longType;
+		sym.kind = creek.emit_state.SymbolKind.localSlot;
+		if (creek.emit_state.registerSymbol(state, sym) is null) return false;
+	}
+	return true;
+}
+
+private bool commitSpeculativeFunction(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, ref doir.core.builders.BlockBuilder tempBody, const(char)[] name, size_t paramCount, creek.types.TypeId paramType, creek.types.TypeId returnType, doir.core.strings.StringId returnValueName) @trusted {
+	immutable returnDoir = creek.types.ensureDoirType(*state.types, returnType, state.typesBlock, *state.strings);
+	if (returnDoir == doir.core.strings.refused) return false;
+	immutable deduced = doir.core.strings.intern(*state.strings, "_");
+	immutable returnCallee = doir.core.strings.intern(*state.strings, "std.return");
+	immutable doir.core.strings.StringId[1] returnArgs = [returnValueName];
+	if (doir.core.builders.pushCall(tempBody, doir.core.strings.unnamed, deduced, returnCallee, returnArgs[]) == ecrs.registry.invalidEntity)
+		return false;
+
+	immutable fnTypeName = creek.emit_state.freshName(state, "_c_pm_t_");
+	immutable typeKeyword = doir.core.strings.intern(*state.strings, "type");
+	immutable fnTypeEntity = doir.core.builders.pushFunctionType(modBlock, fnTypeName, typeKeyword);
+	if (fnTypeEntity == ecrs.registry.invalidEntity) return false;
+	immutable paramDoir = paramCount > 0 ? creek.types.ensureDoirType(*state.types, paramType, state.typesBlock, *state.strings) : doir.core.strings.unnamed;
+	foreach (index; 0 .. paramCount) {
+		fp.string.String paramName;
+		scope(exit) fp.string.free(paramName);
+		if (!fp.string.concatenate(paramName, "_p") || !fp.string.numbers.appendUnsigned(paramName, index)) return false;
+		immutable paramId = doir.core.strings.intern(*state.strings, fp.string.slice(paramName));
+		if (doir.core.builders.pushParameter(*state.store, fnTypeEntity, paramId, paramDoir) == ecrs.registry.invalidEntity)
+			return false;
+	}
+	if (!doir.core.builders.setReturnType(*state.store, fnTypeEntity, returnDoir)) return false;
+	immutable inlineCallee = doir.core.strings.intern(*state.strings, "std.functions.always_inline");
+	immutable doir.core.strings.StringId[1] inlineArgs = [fnTypeName];
+	if (doir.core.builders.pushCall(modBlock, doir.core.strings.unnamed, typeKeyword, inlineCallee, inlineArgs[]) == ecrs.registry.invalidEntity)
+		return false;
+
+	immutable nameId = doir.core.strings.intern(*state.strings, name);
+	auto fnBlock = doir.core.builders.pushBlock(modBlock, nameId, fnTypeName);
+	if (fnBlock.block == ecrs.registry.invalidEntity) return false;
+	if (!doir.core.builders.addFlags(*state.store, fnBlock.block, doir.core.components.ast.Flags.Export)) return false;
+	return moveBlockChildren(*state.store, tempBody.block, fnBlock.block);
+}
+
+private bool moveBlockChildren(ref ecrs.context.Context store, ecrs.registry.EntityId sourceBlock, ecrs.registry.EntityId destBlock) @trusted {
+	const source = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, sourceBlock);
+	if (source is null) return false;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) children;
+	scope(exit) fp.dynarray.free(children);
+	foreach (child; fp.dynarray.slice(source.related))
+		if (!fp.dynarray.pushBack(children, child)) return false;
+	foreach (child; fp.dynarray.slice(children)) {
+		if (!ecrs.context.setComponent!(doir.core.components.ast.Parent)(store, child, doir.core.components.ast.Parent([destBlock])))
+			return false;
+		if (!fp.dynarray.pushBack(ecrs.context.getForWriting!(doir.core.components.ast.Block)(store, destBlock).related, child))
+			return false;
+	}
+	cast(void) ecrs.context.removeEntity(store, sourceBlock);
+	return true;
+}
+
+private size_t blockChildCount(ref const ecrs.context.Context store, ecrs.registry.EntityId blockEntity) @trusted {
+	const block = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, blockEntity);
+	return block is null ? 0 : fp.dynarray.size(block.related);
+}
+
+private void discardSpeculativeWork(ref ecrs.context.Context store, ecrs.registry.EntityId modEntity, size_t savedRootCount, ecrs.registry.EntityId tempBody) @trusted {
+	auto block = ecrs.context.findForWriting!(doir.core.components.ast.Block)(store, modEntity);
+	if (block !is null) {
+		while (fp.dynarray.size(block.related) > savedRootCount) {
+			immutable tailIndex = fp.dynarray.size(block.related) - 1;
+			immutable tailEntity = block.related[tailIndex];
+			fp.dynarray.removeAt(block.related, tailIndex);
+			cast(void) ecrs.context.removeEntity(store, tailEntity);
+		}
+	}
+	cast(void) ecrs.context.removeEntity(store, tempBody);
+}
+
+private void snapshotMaterializedFlags(ref const creek.emit_state.EmitState state, ref fp.dynarray.DynamicArray!ubyte output) {
+	if (fp.dynarray.size(state.scopes) == 0) return;
+	foreach (ref sym; fp.dynarray.slice(state.scopes[0].symbols))
+		cast(void) fp.dynarray.pushBack(output, cast(ubyte) (sym.doirMaterialized ? 1 : 0));
+}
+
+private void restoreMaterializedFlags(ref creek.emit_state.EmitState state, const(ubyte)[] snapshot) {
+	if (fp.dynarray.size(state.scopes) == 0) return;
+	auto symbols = fp.dynarray.slice(state.scopes[0].symbols);
+	foreach (index; 0 .. snapshot.length) {
+		if (index >= symbols.length) break;
+		symbols[index].doirMaterialized = snapshot[index] != 0;
+	}
+}
+
+
+// --- lexical & persistence helpers -------------------------------------------
+
+private bool substituteMacroParameters(const(char)[] bodyText, const(fp.string.String)[] parameters, ref fp.string.String output) {
+	size_t cursor = 0;
+	while (cursor < bodyText.length) {
+		immutable byteChar = bodyText[cursor];
+		if (byteChar == '"' || byteChar == '\'') {
+			immutable start = cursor++;
+			while (cursor < bodyText.length && bodyText[cursor] != byteChar) {
+				if (bodyText[cursor] == '\\' && cursor + 1 < bodyText.length) ++cursor;
+				++cursor;
+			}
+			if (cursor < bodyText.length) ++cursor;
+			if (!fp.string.concatenate(output, bodyText[start .. cursor])) return false;
+			continue;
+		}
+		if (fp.string.ascii.isLetter(byteChar) || byteChar == '_') {
+			immutable start = cursor++;
+			while (cursor < bodyText.length && (fp.string.ascii.isLetter(bodyText[cursor]) || fp.string.ascii.isDigit(bodyText[cursor]) || bodyText[cursor] == '_'))
+				++cursor;
+			const ident = bodyText[start .. cursor];
+			size_t matched = fp.pointer.notFound;
+			foreach (index, ref paramName; parameters) {
+				if (fp.string.slice(paramName) == ident) {
+					matched = index;
+					break;
+				}
+			}
+			if (matched != fp.pointer.notFound) {
+				if (!fp.string.concatenate(output, "_pm_") || !fp.string.numbers.appendUnsigned(output, matched))
+					return false;
+			} else if (!fp.string.concatenate(output, ident)) {
+				return false;
+			}
+			continue;
+		}
+		immutable char[1] single = [byteChar];
+		if (!fp.string.concatenate(output, single[])) return false;
+		++cursor;
+	}
+	return true;
+}
+
+private bool hasDisqualifyingMacroToken(const(char)[] text) @safe {
+	size_t cursor = 0;
+	while (cursor < text.length) {
+		immutable byteChar = text[cursor];
+		if (byteChar == '"' || byteChar == '\'') {
+			++cursor;
+			while (cursor < text.length && text[cursor] != byteChar) {
+				if (text[cursor] == '\\' && cursor + 1 < text.length) ++cursor;
+				++cursor;
+			}
+			if (cursor < text.length) ++cursor;
+			continue;
+		}
+		if (byteChar == '#' || byteChar == '{' || byteChar == '}' || byteChar == ';') return true;
+		if ((byteChar == '+' && cursor + 1 < text.length && text[cursor + 1] == '+')
+			|| (byteChar == '-' && cursor + 1 < text.length && text[cursor + 1] == '-'))
+			return true;
+		if (byteChar == '=') {
+			immutable prevChar = cursor > 0 ? text[cursor - 1] : '\0';
+			immutable nextChar = cursor + 1 < text.length ? text[cursor + 1] : '\0';
+			if (nextChar != '=' && prevChar != '=' && prevChar != '!' && prevChar != '<' && prevChar != '>')
+				return true;
+		}
+		++cursor;
+	}
+	return false;
+}
+
+private const(char)[] stripWhitespace(const(char)[] text) @safe {
+	size_t start = 0;
+	while (start < text.length && (text[start] == ' ' || text[start] == '\t' || text[start] == '\r' || text[start] == '\n')) ++start;
+	size_t finish = text.length;
+	while (finish > start && (text[finish - 1] == ' ' || text[finish - 1] == '\t' || text[finish - 1] == '\r' || text[finish - 1] == '\n')) --finish;
+	return text[start .. finish];
+}
+
+private const(char)[] stripOuterParens(const(char)[] text) @safe {
+	const(char)[] current = stripWhitespace(text);
+	while (current.length >= 2 && current[0] == '(' && current[$ - 1] == ')') {
+		int depth = 0;
+		bool wrapsWhole = true;
+		foreach (index, byteChar; current) {
+			if (byteChar == '(') ++depth;
+			else if (byteChar == ')') {
+				--depth;
+				if (depth == 0 && index + 1 < current.length) {
+					wrapsWhole = false;
+					break;
+				}
+			}
+		}
+		if (!wrapsWhole || depth != 0) break;
+		current = stripWhitespace(current[1 .. $ - 1]);
+	}
+	return current;
+}
+
+private bool isSystemHeaderPath(const(char)[] canonicalPath) @safe {
+	return fp.string.startsWith(canonicalPath, "/usr/") || fp.string.startsWith(canonicalPath, "<builtin>/");
 }
 
 private bool isDoirReservedName(const(char)[] name) @safe {
@@ -427,7 +1159,55 @@ private bool isDoirReservedName(const(char)[] name) @safe {
 		|| name == "std" || name == "compiler" || name == "creek";
 }
 
-private ecrs.registry.EntityId persistPromotedHeaderEntity(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] modName, creek.driver.Dialect dialect, ref const creek.preprocess.PreprocessResult pre, ref const creek.emit_state.EmitState childState, ecrs.registry.EntityId modBlockEntity, size_t promotedCount) @trusted {
+private bool appendPromotedExport(ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) list, creek.emit_state.PromotedExportKind kind, const(char)[] name, const(char)[] textValue, creek.types.TypeId typeId, long signedValue, double floatValue, bool isUnsigned, size_t paramCount) {
+	creek.emit_state.PromotedExport item;
+	const nameCopy = fp.string.clone(name);
+	if (nameCopy.isNull) return false;
+	item.name = cast(fp.string.String) nameCopy.get;
+	if (textValue.length > 0) {
+		const textCopy = fp.string.clone(textValue);
+		if (textCopy.isNull) {
+			fp.string.free(item.name);
+			return false;
+		}
+		item.textValue = cast(fp.string.String) textCopy.get;
+	}
+	foreach (index; 0 .. paramCount) {
+		fp.string.String paramName;
+		if (!fp.string.concatenate(paramName, "_pm_") || !fp.string.numbers.appendUnsigned(paramName, index)
+			|| !fp.dynarray.pushBack(item.macroParams, paramName)) {
+			fp.string.free(paramName);
+			freeOnePromotedExport(item);
+			return false;
+		}
+	}
+	item.typeId = typeId;
+	item.signedValue = signedValue;
+	item.floatValue = floatValue;
+	item.kind = kind;
+	item.isUnsigned = isUnsigned;
+	if (!fp.dynarray.pushBack(list, item)) {
+		freeOnePromotedExport(item);
+		return false;
+	}
+	return true;
+}
+
+private void freeOnePromotedExport(ref creek.emit_state.PromotedExport item) {
+	fp.string.free(item.name);
+	fp.string.free(item.textValue);
+	foreach (ref paramName; fp.dynarray.slice(item.macroParams))
+		fp.string.free(paramName);
+	fp.dynarray.free(item.macroParams);
+}
+
+private void freePromotedList(ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) list) {
+	foreach (ref item; fp.dynarray.slice(list))
+		freeOnePromotedExport(item);
+	fp.dynarray.free(list);
+}
+
+private ecrs.registry.EntityId persistPromotedHeaderEntity(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] rawText, const(char)[] modName, creek.driver.Dialect dialect, ref const creek.preprocess.PreprocessResult pre, ref const creek.emit_state.EmitState childState, ecrs.registry.EntityId modBlockEntity, size_t promotedCount, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
 	creek.components.source.PromotedHeader meta;
 	const pathCopy = fp.string.clone(canonicalPath);
 	const modCopy = fp.string.clone(modName);
@@ -441,8 +1221,6 @@ private ecrs.registry.EntityId persistPromotedHeaderEntity(ref HeaderModuleCache
 	meta.dialect = dialect;
 	meta.promotedConstantCount = promotedCount;
 	foreach (ref item; fp.dynarray.slice(pre.macros.queriedExternal)) {
-		creek.components.source.QueriedMacro copy;
-		copy.presence = item.presence;
 		const qName = fp.string.clone(fp.string.slice(item.name));
 		const qBody = fp.string.clone(fp.string.slice(item.body));
 		if (qName.isNull || qBody.isNull || !fp.dynarray.pushBack(meta.queriedExternalMacros, creek.components.source.QueriedMacro(cast(fp.string.String) qName.get, cast(fp.string.String) qBody.get, item.presence))) {
@@ -453,6 +1231,14 @@ private ecrs.registry.EntityId persistPromotedHeaderEntity(ref HeaderModuleCache
 		}
 	}
 	meta.queriedMacrosHash = creek.components.source.hashQueriedMacros(fp.dynarray.slice(meta.queriedExternalMacros));
+	foreach (ref dep; fp.dynarray.slice(pre.includedDeps)) {
+		const depCopy = fp.string.clone(fp.string.slice(dep.path));
+		if (depCopy.isNull || !fp.dynarray.pushBack(meta.includedDeps, creek.components.source.HeaderDependency(cast(fp.string.String) depCopy.get, dep.contentHash))) {
+			if (!depCopy.isNull) { auto owned = cast(fp.string.String) depCopy.get; fp.string.free(owned); }
+			creek.components.source.free(meta);
+			return ecrs.registry.invalidEntity;
+		}
+	}
 
 	creek.components.source.HeaderMacros headerMacros;
 	foreach (ref item; fp.dynarray.slice(pre.macros.exportedDelta)) {
@@ -471,6 +1257,12 @@ private ecrs.registry.EntityId persistPromotedHeaderEntity(ref HeaderModuleCache
 		creek.components.source.free(headerMacros);
 		creek.components.source.free(meta);
 		return ecrs.registry.invalidEntity;
+	}
+	exports.promotedExports = promotedList;
+	promotedList = fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport).init;
+
+	if (fp.string.size(cache.diskCacheDir) > 0) {
+		cast(void) creek.header_cache.writeDiskHeaderCache(fp.string.slice(cache.diskCacheDir), meta, creek.header_cache.hashBytes(rawText), fp.dynarray.slice(pre.includedDeps), headerMacros, exports, *cache.types);
 	}
 
 	immutable entity = ecrs.context.addEntity(*cache.store);

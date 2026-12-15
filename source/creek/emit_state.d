@@ -104,11 +104,37 @@ struct ScopeFrame {
 	fp.dynarray.DynamicArray!TagEntry tags; /// Struct/union/enum tags; owned.
 }
 
+/// Category of an automatically promoted header macro stored for DOIR replay (`PP-MacroPromote`).
+enum PromotedExportKind : ubyte {
+	intConstant, /// Tier 1 integer constant (`export NAME : T = val`).
+	floatConstant, /// Tier 1 floating constant (`export NAME : T = val`).
+	stringConstant, /// Tier 1 string literal constant (`export NAME : std.c_string = "..."`).
+	nullPointer, /// Tier 1 null pointer constant (`export NAME : std.byte_pointer = std.pointers.null()`).
+	typeAlias, /// Tier 2 type alias (`export NAME : alias = T`).
+	constCastFn, /// Tier 3 numeric constant wrapper macro (`INT32_C`, `UINT64_C`, etc.).
+	exprMacroFn, /// Tier 3 pure expression function-like macro (`SQUARE(x)`, `MAX(a, b)`).
+	runtimeAccessor, /// Tier 4 0-arg runtime accessor macro (`errno` -> `(*__errno_location())`).
+	typeQueryFn, /// Tier 4 `comptime type`-taking macro (`SIZEOF_T(T)` / `ALIGNOF_T(T)`).
+}
+
+/// One promoted Tier 1–4 header macro export recorded on `HeaderExports` so on-disk caches can reconstruct `creek_mod_*` cleanly.
+struct PromotedExport {
+	fp.string.String name; /// Exported DOIR identifier; owned.
+	fp.string.String textValue; /// String bytes, macro expression source, or `"alignof"`/`"sizeof"` tag; owned.
+	fp.dynarray.DynamicArray!(fp.string.String) macroParams; /// Macro parameter names for Tier 3/4 functions; owned.
+	creek.types.TypeId typeId = creek.types.invalidType; /// Canonical C23 type (value, alias target, or return type).
+	long signedValue = 0; /// Integer bit pattern for `intConstant`.
+	double floatValue = 0.0; /// Double value for `floatConstant`.
+	PromotedExportKind kind = PromotedExportKind.intConstant; /// Promotion tier and form.
+	bool isUnsigned = false; /// True for unsigned `intConstant`.
+}
+
 /// Export summary attached to a promoted header entity in the shared ECRS store (`PP-Headers`).
 struct HeaderExports {
 	fp.dynarray.DynamicArray!TypedefEntry typedefs; /// Exported typedefs; owned.
 	fp.dynarray.DynamicArray!TagEntry tags; /// Exported struct/union/enum tags; owned.
 	fp.dynarray.DynamicArray!SymbolEntry symbols; /// Exported functions, extern globals, enums, and promoted constants; owned.
+	fp.dynarray.DynamicArray!PromotedExport promotedExports; /// Promoted Tier 1–4 DOIR exports for on-disk cache replay; owned.
 }
 
 /// Cached `(recordId, fieldIndex) -> std.meta.entity` DOIR binding name.
@@ -175,6 +201,8 @@ struct EmitState {
 	bool sawMain = false; /// True when `main` is defined in the translation unit.
 	bool mainTakesArgs = false; /// True when `main` declares `(int argc, char **argv)`.
 	bool unresolvedType = false; /// True when a candidate header referenced an undefined type (triggers textual fallback).
+	bool bindHeaderExternsToLibc = false; /// True when a promoted header module targets an executable linking `libc.so.6`.
+	bool forbidExternMaterialization = false; /// True while speculatively lowering a pure Tier 3 expression macro.
 	bool failed = false; /// True when a fatal lowering or allocation error occurred.
 }
 
@@ -298,6 +326,14 @@ void freeHeaderExports(ref HeaderExports exports) {
 	foreach (ref item; fp.dynarray.slice(exports.symbols))
 		freeSymbolEntry(item);
 	fp.dynarray.free(exports.symbols);
+	foreach (ref item; fp.dynarray.slice(exports.promotedExports)) {
+		fp.string.free(item.name);
+		fp.string.free(item.textValue);
+		foreach (ref paramName; fp.dynarray.slice(item.macroParams))
+			fp.string.free(paramName);
+		fp.dynarray.free(item.macroParams);
+	}
+	fp.dynarray.free(exports.promotedExports);
 	exports = HeaderExports.init;
 }
 
@@ -951,6 +987,8 @@ bool materializeExternSymbol(ref EmitState state, ref SymbolEntry symbol) {
 	if (symbol.doirMaterialized) return true;
 	if (symbol.kind != SymbolKind.functionDecl && symbol.kind != SymbolKind.externGlobal)
 		return true;
+	if (state.forbidExternMaterialization)
+		return failEmit(state, "external symbol disallowed in pure expression macro");
 	if (state.mode == EmitMode.executable && !ensureLibcLibrary(state)) return false;
 
 	immutable targetType = symbol.kind == SymbolKind.externGlobal
@@ -1003,7 +1041,7 @@ bool materializeExternSymbol(ref EmitState state, ref SymbolEntry symbol) {
 			return failEmit(state, "out of memory emitting set_symbol_name");
 	}
 
-	if (state.mode == EmitMode.executable) {
+	if (state.mode == EmitMode.executable || (state.mode == EmitMode.headerModule && state.bindHeaderExternsToLibc)) {
 		immutable libId = doir.core.strings.intern(*state.strings, "_creek_libc");
 		immutable loadHook = symbol.kind == SymbolKind.externGlobal
 			? doir.core.strings.intern(*state.strings, "std.static.load_from_library")

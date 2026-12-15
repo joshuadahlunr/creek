@@ -554,6 +554,178 @@ def test_multi_tu_compilation(work_dir, cache_dir):
 		raise RuntimeError(f"multi-TU output mismatch: ab={out_ab!r}, ba={out_ba!r}")
 
 
+def parse_header_stats(stderr_text):
+	"""Parses `creek-header-stats:` key-value counters from compiler stderr."""
+	for line in stderr_text.splitlines():
+		if line.startswith("creek-header-stats:"):
+			stats = {}
+			for token in line.split()[1:]:
+				key, value = token.split("=", 1)
+				stats[key] = int(value)
+			return stats
+	raise RuntimeError(f"missing creek-header-stats line in stderr: {stderr_text!r}")
+
+
+def test_tier34_macro_promotion(work_dir, cache_dir):
+	"""Tests Tier 1-4 automatic macro promotion (`constCastFn`, `exprMacroFn`, `runtimeAccessor`, `typeQueryFn`) in DOIR and ELF."""
+	header_path = work_dir / "macros_api.h"
+	header_path.write_text(
+		"#ifndef MACROS_API_H\n"
+		"#define MACROS_API_H\n"
+		"#define SCALE 10\n"
+		"#define MY_U32 unsigned int\n"
+		"#define MAKE_U64(c) c ## UL\n"
+		"#define SQUARE(x) ((x) * (x))\n"
+		"#define MAX2(a, b) ((a) > (b) ? (a) : (b))\n"
+		"#define CLAMP(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (hi) : (v)))\n"
+		"#define SIZEOF_T(T) sizeof(T)\n"
+		"#define ALIGNOF_T(T) alignof(T)\n"
+		"#endif\n",
+		encoding="utf-8",
+	)
+	source_path = work_dir / "tier34_macros.c"
+	bin_path = work_dir / "tier34_macros"
+	source_path.write_text(
+		"#include <stdio.h>\n"
+		"#include <stdint.h>\n"
+		"#include <errno.h>\n"
+		'#include "macros_api.h"\n'
+		"int main(void) {\n"
+		"    errno = EINVAL;\n"
+		"    MY_U32 a = (MY_U32)SQUARE(6);\n"
+		"    long b = MAX2(SCALE, 25);\n"
+		"    long c = CLAMP(150, 0, 100);\n"
+		"    uint64_t u = UINT64_C(42) + MAKE_U64(8);\n"
+		'    printf("a=%u b=%ld c=%ld u=%lu sz=%zu al=%zu e=%d\\n",\n'
+		"           a, b, c, (unsigned long)u, SIZEOF_T(double), ALIGNOF_T(double), errno);\n"
+		"    return 0;\n"
+		"}\n",
+		encoding="utf-8",
+	)
+	ir_text = run_checked([str(CREEK), "--emit-doir", str(source_path)], work_dir, "emit DOIR for Tier 3/4 macro promotion").stdout
+	for expected_export in (
+		"export SCALE :",
+		"export MY_U32 :",
+		"export MAKE_U64 :",
+		"export SQUARE :",
+		"export MAX2 :",
+		"export CLAMP :",
+		"export SIZEOF_T :",
+		"export ALIGNOF_T :",
+		"export UINT64_C :",
+		"export errno :",
+	):
+		if expected_export not in ir_text:
+			raise RuntimeError(f"missing promoted DOIR export `{expected_export}`")
+
+	run_checked([str(CREEK), "--module-root", str(cache_dir), str(source_path), "-o", str(bin_path)], work_dir, "compile tier34_macros")
+	output = run_checked([str(bin_path)], work_dir, "run tier34_macros").stdout
+	expected = "a=36 b=25 c=100 u=50 sz=8 al=8 e=22\n"
+	if output != expected:
+		raise RuntimeError(f"tier34_macros mismatch: got {output!r}, expected {expected!r}")
+
+
+def test_disk_header_cache_and_invalidation(work_dir):
+	"""Tests cross-invocation `.creekhdr` header cache reuse, `-c` reuse, `-D` invalidation, and transitive header edit invalidation."""
+	disk_root = work_dir / "hdr_disk_cache"
+	disk_root.mkdir(parents=True, exist_ok=True)
+	leaf_hdr = work_dir / "leaf_cfg.h"
+	top_hdr = work_dir / "top_api.h"
+	app_src = work_dir / "disk_app.c"
+	obj_src = work_dir / "disk_obj.c"
+
+	leaf_hdr.write_text(
+		"#ifndef LEAF_CFG_H\n"
+		"#define LEAF_CFG_H\n"
+		"#ifdef BOOST_MODE\n"
+		"#define LEAF_K 500\n"
+		"#else\n"
+		"#define LEAF_K 100\n"
+		"#endif\n"
+		"#endif\n",
+		encoding="utf-8",
+	)
+	top_hdr.write_text(
+		"#ifndef TOP_API_H\n"
+		"#define TOP_API_H\n"
+		'#include "leaf_cfg.h"\n'
+		"#define COMBINED(x) ((x) + LEAF_K)\n"
+		"#endif\n",
+		encoding="utf-8",
+	)
+	app_src.write_text(
+		"#include <stdio.h>\n"
+		"#include <errno.h>\n"
+		'#include "top_api.h"\n'
+		"int main(void) {\n"
+		"    errno = EINVAL;\n"
+		'    printf("v=%d e=%d\\n", COMBINED(7), errno);\n'
+		"    return 0;\n"
+		"}\n",
+		encoding="utf-8",
+	)
+	obj_src.write_text(
+		"#include <stdio.h>\n"
+		"#include <errno.h>\n"
+		'#include "top_api.h"\n'
+		"int get_combined(int x) { return COMBINED(x) + (errno == 0 ? 0 : 1); }\n",
+		encoding="utf-8",
+	)
+
+	# 1. Cold compilation populates `_creek_headers/*.creekhdr`.
+	app1 = work_dir / "disk_app1"
+	cold = run_checked([str(CREEK), "--module-root", str(disk_root), "--header-stats", str(app_src), "-o", str(app1)], work_dir, "cold disk cache compile")
+	cold_stats = parse_header_stats(cold.stderr)
+	if cold_stats["promoted"] < 4 or cold_stats["disk_hits"] != 0:
+		raise RuntimeError(f"unexpected cold header stats: {cold_stats}")
+	cached_files = list((disk_root / "_creek_headers").glob("*.creekhdr"))
+	if len(cached_files) < 4:
+		raise RuntimeError(f"expected >=4 .creekhdr files, found {len(cached_files)}")
+	if run_checked([str(app1)], work_dir, "run disk_app1").stdout != "v=107 e=22\n":
+		raise RuntimeError("unexpected disk_app1 output")
+
+	# 2. Warm second process reuses `.creekhdr` files with zero fresh promotions.
+	app2 = work_dir / "disk_app2"
+	warm = run_checked([str(CREEK), "--module-root", str(disk_root), "--header-stats", str(app_src), "-o", str(app2)], work_dir, "warm disk cache compile")
+	warm_stats = parse_header_stats(warm.stderr)
+	if warm_stats["promoted"] != 0 or warm_stats["disk_hits"] < 3:
+		raise RuntimeError(f"expected warm disk cache hits with 0 promotions, got {warm_stats}")
+	if run_checked([str(app2)], work_dir, "run disk_app2").stdout != "v=107 e=22\n":
+		raise RuntimeError("unexpected disk_app2 output")
+
+	# 3. Warm `-c` object compilation reuses the exact same `.creekhdr` files cleanly.
+	obj_out = work_dir / "disk_obj.o"
+	warm_obj = run_checked([str(CREEK), "-c", "--module-root", str(disk_root), "--header-stats", str(obj_src), "-o", str(obj_out)], work_dir, "warm disk cache -c compile")
+	obj_stats = parse_header_stats(warm_obj.stderr)
+	if obj_stats["promoted"] != 0 or obj_stats["disk_hits"] < 2:
+		raise RuntimeError(f"expected warm -c disk hits, got {obj_stats}")
+
+	# 4. Changing `-DBOOST_MODE=1` invalidates `top_api.h` via propagated `queriedExternalMacros` while keeping `<stdio.h>`/`<errno.h>` warm.
+	app_boost = work_dir / "disk_app_boost"
+	boosted = run_checked([str(CREEK), "--module-root", str(disk_root), "--header-stats", "-DBOOST_MODE=1", str(app_src), "-o", str(app_boost)], work_dir, "boost macro invalidation compile")
+	boost_stats = parse_header_stats(boosted.stderr)
+	if boost_stats["promoted"] < 1 or boost_stats["disk_hits"] < 2:
+		raise RuntimeError(f"expected partial invalidation on -DBOOST_MODE=1, got {boost_stats}")
+	if run_checked([str(app_boost)], work_dir, "run disk_app_boost").stdout != "v=507 e=22\n":
+		raise RuntimeError("unexpected disk_app_boost output")
+
+	# 5. Editing transitive grandchild header `leaf_cfg.h` invalidates `top_api.h` cleanly.
+	leaf_hdr.write_text(
+		"#ifndef LEAF_CFG_H\n"
+		"#define LEAF_CFG_H\n"
+		"#define LEAF_K 250\n"
+		"#endif\n",
+		encoding="utf-8",
+	)
+	app_edited = work_dir / "disk_app_edited"
+	edited = run_checked([str(CREEK), "--module-root", str(disk_root), "--header-stats", str(app_src), "-o", str(app_edited)], work_dir, "transitive edit invalidation compile")
+	edited_stats = parse_header_stats(edited.stderr)
+	if edited_stats["promoted"] < 1 or edited_stats["disk_hits"] < 2:
+		raise RuntimeError(f"expected transitive edit invalidation, got {edited_stats}")
+	if run_checked([str(app_edited)], work_dir, "run disk_app_edited").stdout != "v=257 e=22\n":
+		raise RuntimeError("unexpected disk_app_edited output")
+
+
 def test_bitint_rejected(work_dir):
 	"""Verifies `_BitInt(N)` types and `wb`/`WB` literal suffixes produce explicit compiler errors."""
 	type_case = work_dir / "bitint_type.c"
@@ -607,6 +779,8 @@ def main():
 		("wide_complex_and_variadics", True),
 		("modern_c23_features", True),
 		("multi_tu_compilation", True),
+		("tier34_macro_promotion", True),
+		("disk_header_cache_and_invalidation", False),
 		("bitint_rejected", False),
 		("cli_modes", False),
 	]
@@ -621,6 +795,8 @@ def main():
 		"wide_complex_and_variadics": test_wide_complex_and_variadics,
 		"modern_c23_features": test_modern_c23_features,
 		"multi_tu_compilation": test_multi_tu_compilation,
+		"tier34_macro_promotion": test_tier34_macro_promotion,
+		"disk_header_cache_and_invalidation": test_disk_header_cache_and_invalidation,
 		"bitint_rejected": test_bitint_rejected,
 		"cli_modes": test_cli_modes,
 	}

@@ -94,13 +94,20 @@ struct HeaderMacros {
 	fp.dynarray.DynamicArray!MacroDefinition entries; /// Net macro definitions and undefines exported by the header.
 }
 
+/// One disk header file read transitively while building a promoted header module (`PP-Headers`).
+struct HeaderDependency {
+	fp.string.String path; /// Canonical disk path of the depended-on header; owned.
+	ulong contentHash = 0; /// 64-bit FNV-1a hash of the header bytes when promoted.
+}
+
 /// Metadata attached to a promoted header DOIR module entity inside the shared ECRS store (`PP-Headers`).
 struct PromotedHeader {
 	fp.string.String canonicalPath; /// Resolved canonical header path; owned.
 	fp.string.String moduleName; /// Deterministic DOIR namespace name for this header module; owned.
 	fp.dynarray.DynamicArray!QueriedMacro queriedExternalMacros; /// External macros queried while building this module.
+	fp.dynarray.DynamicArray!HeaderDependency includedDeps; /// Transitive disk header dependencies for cache invalidation.
 	ulong queriedMacrosHash = 0; /// FNV-1a fingerprint of `queriedExternalMacros`.
-	size_t promotedConstantCount = 0; /// Number of Tier 1/2 macros promoted to DOIR `comptime` declarations.
+	size_t promotedConstantCount = 0; /// Number of Tier 1-4 macros promoted to DOIR declarations.
 	creek.driver.Dialect dialect = creek.driver.Dialect.strictC23; /// Dialect under which this header was promoted.
 }
 
@@ -232,6 +239,9 @@ void free(ref PromotedHeader header) {
 	foreach (ref queried; fp.dynarray.slice(header.queriedExternalMacros))
 		free(queried);
 	fp.dynarray.free(header.queriedExternalMacros);
+	foreach (ref dep; fp.dynarray.slice(header.includedDeps))
+		fp.string.free(dep.path);
+	fp.dynarray.free(header.includedDeps);
 	header = PromotedHeader.init;
 
 	assert(header.promotedConstantCount == 0, "freed promoted header resets counts");

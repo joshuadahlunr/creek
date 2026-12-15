@@ -88,7 +88,8 @@ struct CompileResult {
 	fp.string.String outputText; /// Preprocessed C (`-E`) or formatted DOIR (`--emit-doir`) output; owned.
 	fp.string.String errorText; /// Human-readable diagnostic text on failure; owned.
 	size_t promotedHeaders = 0; /// Count of newly promoted header DOIR modules.
-	size_t cacheHits = 0; /// Count of promoted header module cache hits.
+	size_t cacheHits = 0; /// Count of promoted header module cache hits (in-memory plus on-disk).
+	size_t diskCacheHits = 0; /// Count of promoted header module hits served from on-disk `.creekhdr` files.
 	size_t textualFallbacks = 0; /// Count of guarded headers that fell back to textual inclusion.
 }
 
@@ -239,6 +240,7 @@ CompileResult compileSource(const(char)[] source, ref const CompileOptions optio
 	scope(exit) creek.preprocess.free(preprocessed);
 	outcome.promotedHeaders = headerCache.cacheMisses;
 	outcome.cacheHits = headerCache.cacheHits;
+	outcome.diskCacheHits = headerCache.diskCacheHits;
 	outcome.textualFallbacks = headerCache.textualFallbacks;
 	if (!preprocessed.ok)
 		return failDriver(outcome, fp.string.slice(preprocessed.errorMessage));
@@ -399,6 +401,7 @@ private CompileResult compileMultipleUnits(ref CompileResult outcome, const(char
 	}
 	outcome.promotedHeaders = headerCache.cacheMisses;
 	outcome.cacheHits = headerCache.cacheHits;
+	outcome.diskCacheHits = headerCache.diskCacheHits;
 	outcome.textualFallbacks = headerCache.textualFallbacks;
 	if (options.action == ActionKind.preprocessOnly)
 		return finishTextAction(outcome, fp.string.slice(combinedPre));
@@ -465,6 +468,11 @@ private creek.preprocess.PreprocessOptions buildPreprocessOptions(ref const Comp
 	if (needsDoir && options.headerModules == HeaderModulePolicy.enabled) {
 		creek.headers.initializeCache(cache, store, strings, grammar, types, rootBlock);
 		cache.typesBlock = typesBlock;
+		cache.targetMode = options.action == ActionKind.compileObject
+			? creek.emit_state.EmitMode.objectFile
+			: creek.emit_state.EmitMode.executable;
+		if (options.doirModuleRoot.length > 0)
+			cast(void) creek.headers.setDiskCacheRoot(cache, options.doirModuleRoot);
 		preOptions.promoteHook = creek.headers.makePromoteHook(cache);
 	}
 	return preOptions;

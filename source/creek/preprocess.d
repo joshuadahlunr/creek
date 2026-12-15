@@ -63,6 +63,7 @@ enum HeaderPromoteOutcome : ubyte {
 struct HeaderPromoteCandidate {
 	const(char)[] canonicalPath; /// Resolved canonical file path (or `<builtin>/name`).
 	const(char)[] rawText; /// Verbatim UTF-8 header text.
+	const(char)[] guardMacro; /// Classic `#ifndef` include guard macro name, or empty for `#pragma once`.
 	creek.components.source.SourceOriginKind originKind = creek.components.source.SourceOriginKind.diskFile; /// Disk or builtin header origin.
 	size_t searchIndex = 0; /// Include search-path index used for `#include_next`.
 }
@@ -91,6 +92,13 @@ struct PreprocessOptions {
 	HeaderPromoteHook promoteHook; /// Optional top-level header-to-DOIR-module promotion hook.
 	creek.preprocess_macro.QueryTracking tracking = creek.preprocess_macro.QueryTracking.disabled; /// External macro tracking mode.
 	size_t startSearchIndex = 0; /// Starting search index for `#include_next` inside a promoted header.
+	const(char)[] ignoreGuardMacro; /// Candidate header's own include guard excluded from `queriedExternalMacros`.
+}
+
+/// One disk file read transitively while preprocessing a candidate header (for on-disk cache staleness verification).
+struct IncludedDep {
+	fp.string.String path; /// Canonical disk path of the included file; owned.
+	ulong contentHash = 0; /// 64-bit FNV-1a hash of the included file's raw bytes.
 }
 
 /// Result of preprocessing one translation unit or candidate header.
@@ -99,6 +107,7 @@ struct PreprocessResult {
 	fp.string.String output; /// Preprocessed UTF-8 C23/Creek source text ready for `libparse`; owned.
 	fp.string.String errorMessage; /// First error diagnostic message when `ok` is false; owned.
 	creek.preprocess_macro.MacroTable macros; /// Final active macro state (plus tracked external queries & exported delta); owned.
+	fp.dynarray.DynamicArray!IncludedDep includedDeps; /// Transitive disk headers read during preprocessing; owned.
 	ecrs.registry.EntityId unitEntity = ecrs.registry.invalidEntity; /// Entity in `store` carrying `OriginMap` and `ImportedHeaders`.
 	size_t errorLine = 0; /// 1-based line number of the first error, if any.
 	bool ok = false; /// True when preprocessing completed without `#error` or fatal failures.
@@ -122,6 +131,9 @@ void free(ref PreprocessResult result) {
 	fp.string.free(result.output);
 	fp.string.free(result.errorMessage);
 	creek.preprocess_macro.free(result.macros);
+	foreach (ref dep; fp.dynarray.slice(result.includedDeps))
+		fp.string.free(dep.path);
+	fp.dynarray.free(result.includedDeps);
 	result = PreprocessResult.init;
 
 	assert(!result.ok, "freed preprocess result is marked not ok");
@@ -173,6 +185,8 @@ PreprocessResult preprocessSource(ref ecrs.context.Context store, const(char)[] 
 			return failPreprocess(result, 0, "out of memory initializing predefined macros");
 	}
 	result.macros.tracking = options.tracking;
+	if (options.ignoreGuardMacro.length > 0 && !creek.preprocess_macro.markLocalMacro(result.macros, options.ignoreGuardMacro))
+		return failPreprocess(result, 0, "out of memory recording include guard name");
 
 	result.unitEntity = ecrs.context.addEntity(store);
 	if (result.unitEntity == ecrs.registry.invalidEntity)
@@ -210,13 +224,9 @@ PreprocessResult preprocessSource(ref ecrs.context.Context store, const(char)[] 
 /// assert(detectIncludeGuard("int unguarded;\n") == IncludeGuardKind.none);
 /// ---
 IncludeGuardKind detectIncludeGuard(const(char)[] source) {
-	fp.string.String clean;
-	scope(exit) fp.string.free(clean);
-	if (!normalizeSource(source, clean)) return IncludeGuardKind.none;
-	const text = fp.string.slice(clean);
-	if (hasTopLevelPragmaOnce(text)) return IncludeGuardKind.pragmaOnce;
-	if (hasClassicIfndefGuard(text)) return IncludeGuardKind.ifndefGuard;
-	return IncludeGuardKind.none;
+	fp.string.String unusedGuard;
+	scope(exit) fp.string.free(unusedGuard);
+	return detectIncludeGuardWithName(source, unusedGuard);
 }
 
 /// Normalizes physical line endings, splices `\`-newline continuations, and strips C/C++ comments into `output`.
@@ -1128,12 +1138,16 @@ private bool handleInclude(ref PreprocessContext context, const(char)[] rest, co
 	}
 
 	const pathSlice = fp.string.slice(resolved.canonicalPath);
+	if (resolved.originKind == creek.components.source.SourceOriginKind.diskFile)
+		recordIncludedDep(*context.result, pathSlice, resolved.textSlice);
 	if (isOnceMarked(context, pathSlice)) return true;
 
 	// Attempt opportunistic header-to-DOIR-module promotion for top-level guarded `#include`s (`PP-Headers`).
 	if (!isNext && context.braceDepth == 0 && context.parenDepth == 0 && context.options.promoteHook.tryPromote !is null) {
-		if (detectIncludeGuard(resolved.textSlice) != IncludeGuardKind.none) {
-			const candidate = HeaderPromoteCandidate(pathSlice, resolved.textSlice, resolved.originKind, resolved.searchIndex);
+		fp.string.String guardName;
+		scope(exit) fp.string.free(guardName);
+		if (detectIncludeGuardWithName(resolved.textSlice, guardName) != IncludeGuardKind.none) {
+			const candidate = HeaderPromoteCandidate(pathSlice, resolved.textSlice, fp.string.slice(guardName), resolved.originKind, resolved.searchIndex);
 			immutable promoted = context.options.promoteHook.tryPromote(cast(void*) context.options.promoteHook.userData, candidate, context.result.macros, *context.options, *context.store);
 			if (promoted.outcome == HeaderPromoteOutcome.failed)
 				return setError(*context.result, lineNumber, "header module promotion failed");
@@ -1148,7 +1162,31 @@ private bool handleInclude(ref PreprocessContext context, const(char)[] rest, co
 	return processFile(context, pathSlice, resolved.textSlice, childFile, resolved.searchIndex, includeDepth + 1);
 }
 
+private void recordIncludedDep(ref PreprocessResult result, const(char)[] path, const(char)[] bytes) {
+	foreach (ref existing; fp.dynarray.slice(result.includedDeps))
+		if (fp.string.slice(existing.path) == path) return;
+	const copy = fp.string.clone(path);
+	if (copy.isNull) return;
+	ulong hash = 14_695_981_039_346_656_037UL;
+	foreach (byteChar; bytes) {
+		hash ^= cast(ubyte) byteChar;
+		hash *= 1_099_511_628_211UL;
+	}
+	if (!fp.dynarray.pushBack(result.includedDeps, IncludedDep(cast(fp.string.String) copy.get, hash))) {
+		auto owned = cast(fp.string.String) copy.get;
+		fp.string.free(owned);
+	}
+}
+
 private bool applyPromotedHeader(ref PreprocessContext context, ecrs.registry.EntityId headerEntity, const(char)[] canonicalPath) @trusted {
+	if (const meta = ecrs.context.findComponent!(creek.components.source.PromotedHeader)(*context.store, headerEntity)) {
+		foreach (ref dep; fp.dynarray.slice(meta.includedDeps))
+			recordIncludedDepHash(*context.result, fp.string.slice(dep.path), dep.contentHash);
+		if (context.result.macros.tracking == creek.preprocess_macro.QueryTracking.recordExternal) {
+			foreach (ref queried; fp.dynarray.slice(meta.queriedExternalMacros))
+				cast(void) creek.preprocess_macro.queryDefined(context.result.macros, fp.string.slice(queried.name));
+		}
+	}
 	if (auto macros = ecrs.context.findComponent!(creek.components.source.HeaderMacros)(*context.store, headerEntity)) {
 		if (!creek.preprocess_macro.replayHeaderMacros(context.result.macros, *macros))
 			return false;
@@ -1159,6 +1197,17 @@ private bool applyPromotedHeader(ref PreprocessContext context, ecrs.registry.En
 	foreach (existing; fp.dynarray.slice(imported.related))
 		if (existing == headerEntity) return true;
 	return fp.dynarray.pushBack(imported.related, headerEntity);
+}
+
+private void recordIncludedDepHash(ref PreprocessResult result, const(char)[] path, ulong hash) {
+	foreach (ref existing; fp.dynarray.slice(result.includedDeps))
+		if (fp.string.slice(existing.path) == path) return;
+	const copy = fp.string.clone(path);
+	if (copy.isNull) return;
+	if (!fp.dynarray.pushBack(result.includedDeps, IncludedDep(cast(fp.string.String) copy.get, hash))) {
+		auto owned = cast(fp.string.String) copy.get;
+		fp.string.free(owned);
+	}
 }
 
 private bool resolveHeaderTarget(ref PreprocessContext context, const(char)[] spec, const(char)[] currentFile, size_t currentSearchIndex, bool isNext, ref ResolvedHeader resolved) {
@@ -1264,7 +1313,17 @@ private bool hasTopLevelPragmaOnce(const(char)[] text) {
 	return false;
 }
 
-private bool hasClassicIfndefGuard(const(char)[] text) {
+private IncludeGuardKind detectIncludeGuardWithName(const(char)[] source, ref fp.string.String guardOut) {
+	fp.string.String clean;
+	scope(exit) fp.string.free(clean);
+	if (!normalizeSource(source, clean)) return IncludeGuardKind.none;
+	const text = fp.string.slice(clean);
+	if (hasTopLevelPragmaOnce(text)) return IncludeGuardKind.pragmaOnce;
+	if (hasClassicIfndefGuard(text, guardOut)) return IncludeGuardKind.ifndefGuard;
+	return IncludeGuardKind.none;
+}
+
+private bool hasClassicIfndefGuard(const(char)[] text, ref fp.string.String guardOut) {
 	size_t cursor = 0;
 	const(char)[] guardName;
 	bool sawDefine = false;
@@ -1308,7 +1367,10 @@ private bool hasClassicIfndefGuard(const(char)[] text) {
 			return false;
 		}
 	}
-	return sawDefine && closedOuter;
+	if (!sawDefine || !closedOuter) return false;
+	const copy = fp.string.clone(guardName);
+	if (!copy.isNull) guardOut = cast(fp.string.String) copy.get;
+	return true;
 }
 
 

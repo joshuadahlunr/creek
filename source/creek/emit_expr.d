@@ -321,10 +321,13 @@ private creek.emit_state.EmittedValue emitIdentifierRef(ref creek.emit_state.Emi
 		cast(void) creek.emit_state.failEmit(state, fp.string.slice(message));
 		return creek.emit_state.EmittedValue.init;
 	}
+	const resolvedDoirName = (sym.moduleBlock != ecrs.registry.invalidEntity && sym.moduleBlock == state.rootBlock.block)
+		? fp.string.slice(sym.name)
+		: fp.string.slice(sym.doirName);
 	if (sym.kind == creek.emit_state.SymbolKind.enumConstant || sym.kind == creek.emit_state.SymbolKind.comptimeConstant) {
-		if (fp.string.size(sym.doirName) > 0) {
+		if (resolvedDoirName.length > 0) {
 			immutable doirType = creek.types.ensureDoirType(*state.types, sym.typeId, state.typesBlock, *state.strings);
-			immutable refId = doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
+			immutable refId = doir.core.strings.intern(*state.strings, resolvedDoirName);
 			immutable runtimeVal = creek.emit_state.emitUnaryCall(state, doirType, "std.comptime_to_runtime", refId);
 			return creek.emit_state.EmittedValue(runtimeVal, sym.typeId, false, false, runtimeVal != doir.core.strings.refused);
 		}
@@ -341,12 +344,12 @@ private creek.emit_state.EmittedValue emitIdentifierRef(ref creek.emit_state.Emi
 		if (!creek.emit_state.materializeExternSymbol(state, *sym)) return creek.emit_state.EmittedValue.init;
 		immutable ptrType = creek.types.makePointer(*state.types, sym.typeId);
 		immutable ptrDoirType = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
-		immutable refId = doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
+		immutable refId = doir.core.strings.intern(*state.strings, resolvedDoirName);
 		immutable runtimeAddr = creek.emit_state.emitUnaryCall(state, ptrDoirType, "std.comptime_to_runtime", refId);
 		return creek.emit_state.EmittedValue(runtimeAddr, sym.typeId, true, false, runtimeAddr != doir.core.strings.refused, sym.isVolatile, sym.isAtomic);
 	}
 	if (!creek.emit_state.materializeExternSymbol(state, *sym)) return creek.emit_state.EmittedValue.init;
-	immutable fnId = doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
+	immutable fnId = doir.core.strings.intern(*state.strings, resolvedDoirName);
 	return creek.emit_state.EmittedValue(fnId, sym.typeId, false, false, true);
 }
 

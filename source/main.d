@@ -20,6 +20,7 @@ static import creek.driver;
 static import fp.dynarray;
 static import fp.io;
 static import fp.string;
+static import fp.string.numbers;
 
 @nogc nothrow:
 
@@ -37,8 +38,9 @@ private enum usageText =
 	~ "  -l <lib>                Link additional dynamic library\n"
 	~ "  --std=c23|--std=creek   Select language dialect (default inferred from extension)\n"
 	~ "  --doir-prelude <dir>    Directory containing DOIR's builtin.doir and std/\n"
-	~ "  --module-root <dir>     Optional DOIR .bin.doir cache directory\n"
+	~ "  --module-root <dir>     Optional DOIR .bin.doir and .creekhdr cache directory\n"
 	~ "  --no-header-modules     Disable opportunistic header-to-DOIR-module promotion\n"
+	~ "  --header-stats          Print header module cache statistics to stderr\n"
 	~ "  -h, --help              Show this help text\n";
 
 private struct CliArguments {
@@ -54,6 +56,7 @@ private struct CliArguments {
 	creek.driver.Dialect dialect = creek.driver.Dialect.strictC23;
 	creek.driver.HeaderModulePolicy headerModules = creek.driver.HeaderModulePolicy.enabled;
 	bool explicitDialect = false;
+	bool headerStats = false;
 	bool showHelp = false;
 }
 
@@ -135,6 +138,10 @@ private bool handleSimpleFlag(const(char)[] token, ref CliArguments parsed) {
 		parsed.headerModules = creek.driver.HeaderModulePolicy.disabled;
 		return true;
 	}
+	if (token == "--header-stats") {
+		parsed.headerStats = true;
+		return true;
+	}
 	if (token == "--std=c23" || token == "-std=c23" || token == "-std=c11") {
 		parsed.dialect = creek.driver.Dialect.strictC23;
 		parsed.explicitDialect = true;
@@ -213,9 +220,26 @@ private int runCompilation(const(char)[] executablePath, ref const CliArguments 
 		cast(void) fp.io.print(fp.io.Console.error, "creek: ", fp.string.slice(outcome.errorText), "\n");
 		return 1;
 	}
+	if (parsed.headerStats)
+		printHeaderStats(outcome);
 	if (parsed.action == creek.driver.ActionKind.preprocessOnly || parsed.action == creek.driver.ActionKind.emitDoir)
 		return writeTextOutput(parsed.outputPath, fp.string.slice(outcome.outputText));
 	return 0;
+}
+
+private void printHeaderStats(ref const creek.driver.CompileResult outcome) {
+	fp.string.String line;
+	scope(exit) fp.string.free(line);
+	cast(void) fp.string.concatenate(line, "creek-header-stats: promoted=");
+	cast(void) fp.string.numbers.appendUnsigned(line, outcome.promotedHeaders);
+	cast(void) fp.string.concatenate(line, " hits=");
+	cast(void) fp.string.numbers.appendUnsigned(line, outcome.cacheHits);
+	cast(void) fp.string.concatenate(line, " disk_hits=");
+	cast(void) fp.string.numbers.appendUnsigned(line, outcome.diskCacheHits);
+	cast(void) fp.string.concatenate(line, " fallbacks=");
+	cast(void) fp.string.numbers.appendUnsigned(line, outcome.textualFallbacks);
+	cast(void) fp.string.concatenate(line, "\n");
+	cast(void) fp.io.writeAll(fp.io.Console.error, fp.string.slice(line));
 }
 
 private int writeTextOutput(const(char)[] outputPath, const(char)[] text) {
