@@ -42,7 +42,7 @@ private enum usageText =
 	~ "  -h, --help              Show this help text\n";
 
 private struct CliArguments {
-	const(char)[] inputPath;
+	fp.dynarray.DynamicArray!(const(char)[]) inputPaths;
 	const(char)[] outputPath;
 	const(char)[] doirPreludeDir;
 	const(char)[] doirModuleRoot;
@@ -78,7 +78,7 @@ extern(C) int main(int argc, const(char)** argv) {
 		cast(void) fp.io.print(usageText);
 		return 0;
 	}
-	if (parsed.inputPath.length == 0) {
+	if (fp.dynarray.size(parsed.inputPaths) == 0) {
 		cast(void) fp.io.print(fp.io.Console.error, "creek: missing input file\n");
 		return 1;
 	}
@@ -86,6 +86,7 @@ extern(C) int main(int argc, const(char)** argv) {
 }
 
 private void freeCliArguments(ref CliArguments parsed) {
+	fp.dynarray.free(parsed.inputPaths);
 	fp.dynarray.free(parsed.includeDirs);
 	fp.dynarray.free(parsed.defines);
 	fp.dynarray.free(parsed.undefines);
@@ -105,11 +106,10 @@ private bool parseCliArguments(int argc, const(char)** argv, ref CliArguments pa
 			cast(void) fp.io.print(fp.io.Console.error, "creek: unknown option `", token, "`\n");
 			return false;
 		}
-		if (parsed.inputPath.length > 0) {
-			cast(void) fp.io.print(fp.io.Console.error, "creek: multiple input files are not yet supported (`", token, "`)\n");
+		if (!fp.dynarray.pushBack(parsed.inputPaths, token)) {
+			cast(void) fp.io.print(fp.io.Console.error, "creek: out of memory recording input file\n");
 			return false;
 		}
-		parsed.inputPath = token;
 	}
 	return true;
 }
@@ -193,8 +193,9 @@ private int runCompilation(const(char)[] executablePath, ref const CliArguments 
 	if (parsed.action == creek.driver.ActionKind.compileExecutable || parsed.action == creek.driver.ActionKind.compileObject)
 		preludeOwned = creek.driver.discoverDoirPrelude(executablePath, parsed.doirPreludeDir);
 
+	const inputs = fp.dynarray.slice(parsed.inputPaths);
 	creek.driver.CompileOptions options;
-	options.sourcePath = parsed.inputPath;
+	options.sourcePath = inputs[0];
 	options.outputPath = parsed.outputPath;
 	options.doirPreludeDir = fp.string.size(preludeOwned) > 0 ? fp.string.slice(preludeOwned) : parsed.doirPreludeDir;
 	options.doirModuleRoot = parsed.doirModuleRoot;
@@ -202,11 +203,11 @@ private int runCompilation(const(char)[] executablePath, ref const CliArguments 
 	options.defines = fp.dynarray.slice(parsed.defines);
 	options.undefines = fp.dynarray.slice(parsed.undefines);
 	options.libraries = fp.dynarray.slice(parsed.libraries);
-	options.dialect = parsed.explicitDialect ? parsed.dialect : creek.driver.dialectForPath(parsed.inputPath);
+	options.dialect = parsed.explicitDialect ? parsed.dialect : creek.driver.dialectForPath(inputs[0]);
 	options.action = parsed.action;
 	options.headerModules = parsed.headerModules;
 
-	auto outcome = creek.driver.compileFile(parsed.inputPath, options);
+	auto outcome = creek.driver.compileFiles(inputs, options);
 	scope(exit) creek.driver.free(outcome);
 	if (!outcome.ok) {
 		cast(void) fp.io.print(fp.io.Console.error, "creek: ", fp.string.slice(outcome.errorText), "\n");

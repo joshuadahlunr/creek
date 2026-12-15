@@ -77,6 +77,10 @@ creek.emit_state.EmittedValue emitExpression(ref creek.emit_state.EmitState stat
 	if (rule == rules.unaryExpression) return emitUnary(state, node, children, depth + 1);
 	if (rule == rules.postfixExpression) return emitPostfix(state, children, depth + 1);
 	if (rule == rules.compoundLiteral) return creek.emit_init.emitCompoundLiteral(state, node, depth + 1);
+	if (rule == rules.genericSelection) {
+		immutable selected = creek.emit_types.selectGenericAssociation(state, node, depth + 1);
+		return selected != ecrs.registry.invalidEntity ? emitExpression(state, selected, depth + 1) : invalid;
+	}
 	if (rule == rules.primaryExpression) return emitPrimary(state, node, children, depth + 1);
 	if (rule == rules.integerConstant) return emitIntegerNode(state, node);
 	if (rule == rules.characterConstant) return emitCharNode(state, node);
@@ -651,13 +655,11 @@ private creek.emit_state.EmittedValue emitSizeofOrAlignof(ref creek.emit_state.E
 	if (targetType == creek.types.invalidType && children.length > 0) {
 		const ident = creek.emit_types.extractIdentifierText(state, children[$ - 1]);
 		const sym = creek.emit_state.lookupSymbol(state, ident);
-		if (sym !is null) {
-			if (!isAlignof && sym.isVla && sym.vlaSizeName != doir.core.strings.unnamed) {
-				immutable sizeTypeId = creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
-				return creek.emit_state.EmittedValue(sym.vlaSizeName, sizeTypeId, false, false, true);
-			}
-			targetType = sym.typeId;
+		if (sym !is null && !isAlignof && sym.isVla && sym.vlaSizeName != doir.core.strings.unnamed) {
+			immutable sizeTypeId = creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
+			return creek.emit_state.EmittedValue(sym.vlaSizeName, sizeTypeId, false, false, true);
 		}
+		targetType = creek.emit_types.inferExpressionType(state, children[$ - 1], depth + 1);
 	}
 	if (targetType == creek.types.invalidType) {
 		cast(void) creek.emit_state.failEmit(state, "cannot determine type for sizeof/alignof");

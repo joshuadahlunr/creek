@@ -81,6 +81,7 @@ struct SymbolEntry {
 	bool isAtomic = false; /// True when declared with `_Atomic`.
 	bool isThreadLocal = false; /// True when declared with `thread_local` / `_Thread_local`.
 	bool isVla = false; /// True when this local slot holds a variable-length array base pointer.
+	bool hasConstexprValue = false; /// True when this `constexpr` object also has a folded compile-time integer value.
 }
 
 /// One typedef binding (`name -> TypeId`) inside a lexical scope.
@@ -159,9 +160,13 @@ struct EmitState {
 	fp.dynarray.DynamicArray!NamedLabel gotoLabels; /// Active function's `goto` label table; owned.
 	fp.dynarray.DynamicArray!SwitchFrame switchStack; /// Active enclosing `switch` label tables; owned.
 	fp.dynarray.DynamicArray!(fp.string.String) extraLibraries; /// Extra `-l` dynamic library names (beyond `libc.so.6`); owned.
+	fp.dynarray.DynamicArray!(fp.string.String) definedAcrossUnits; /// External-linkage symbols defined by any TU in a multi-TU link; owned.
+	fp.dynarray.DynamicArray!(fp.string.String) materializedExterns; /// Root-level external symbols already emitted into `rootBlock`; owned.
 	fp.string.String modulePrefix; /// Qualified DOIR namespace prefix when emitting a promoted header module; owned.
 	fp.string.String errorMessage; /// First lowering error message; owned.
 	creek.types.TypeId currentReturnType = creek.types.invalidType; /// Return type of the function currently being lowered.
+	size_t tuIndex = 0; /// 0-based translation unit index during multi-TU compilation.
+	size_t tuCount = 1; /// Total translation units compiled into `rootBlock`.
 	uint nextTempId = 1; /// Monotonic counter for generated DOIR temporary names.
 	EmitMode mode = EmitMode.executable; /// Active target artifact mode.
 	bool inFunction = false; /// True while lowering a function body.
@@ -260,6 +265,12 @@ void free(ref EmitState state) {
 	foreach (ref lib; fp.dynarray.slice(state.extraLibraries))
 		fp.string.free(lib);
 	fp.dynarray.free(state.extraLibraries);
+	foreach (ref sym; fp.dynarray.slice(state.definedAcrossUnits))
+		fp.string.free(sym);
+	fp.dynarray.free(state.definedAcrossUnits);
+	foreach (ref sym; fp.dynarray.slice(state.materializedExterns))
+		fp.string.free(sym);
+	fp.dynarray.free(state.materializedExterns);
 	fp.string.free(state.modulePrefix);
 	fp.string.free(state.errorMessage);
 	state = EmitState.init;
@@ -330,6 +341,78 @@ bool pushScope(ref EmitState state) {
 	if (fp.dynarray.size(state.scopes) >= maxScopeDepth)
 		return failEmit(state, "lexical scope nesting limit exceeded");
 	return fp.dynarray.pushBack(state.scopes, ScopeFrame.init);
+}
+
+/// Resets lexical scopes for the next translation unit `unitIndex` while preserving shared DOIR root state.
+///
+/// Params:
+///   state = Emitter state.
+///   unitIndex = 0-based index of the translation unit being entered.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(resetUnitScope(state, 1));
+/// assert(state.tuIndex == 1);
+/// ---
+bool resetUnitScope(ref EmitState state, size_t unitIndex) {
+	foreach (ref frame; fp.dynarray.slice(state.scopes))
+		freeScopeFrame(frame);
+	fp.dynarray.clear(state.scopes);
+	state.tuIndex = unitIndex;
+	state.activeBlock = state.rootBlock;
+	state.inFunction = false;
+	state.blockTerminated = false;
+	return pushScope(state);
+}
+
+/// Records `name` as an external-linkage symbol defined by one of the translation units in a multi-TU build.
+///
+/// Params:
+///   state = Emitter state.
+///   name = External C symbol name.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(registerCrossUnitDef(state, "helper_api"));
+/// assert(isDefinedAcrossUnits(state, "helper_api"));
+/// ---
+bool registerCrossUnitDef(ref EmitState state, const(char)[] name) {
+	if (isDefinedAcrossUnits(state, name)) return true;
+	const copy = fp.string.clone(name);
+	if (copy.isNull) return failEmit(state, "out of memory recording cross-unit symbol");
+	if (!fp.dynarray.pushBack(state.definedAcrossUnits, cast(fp.string.String) copy.get)) {
+		auto owned = cast(fp.string.String) copy.get;
+		fp.string.free(owned);
+		return failEmit(state, "out of memory storing cross-unit symbol");
+	}
+	return true;
+}
+
+/// Returns true when `name` has an external-linkage definition in one of the translation units being linked together.
+///
+/// Params:
+///   state = Emitter state.
+///   name = External C symbol name.
+///
+/// Returns: True if defined across translation units.
+///
+/// Examples:
+/// ---
+/// EmitState state;
+/// assert(!isDefinedAcrossUnits(state, "missing"));
+/// ---
+bool isDefinedAcrossUnits(ref const EmitState state, const(char)[] name) {
+	foreach (ref entry; fp.dynarray.slice(state.definedAcrossUnits))
+		if (fp.string.slice(entry) == name) return true;
+	return false;
 }
 
 /// Pops and frees the innermost lexical scope frame on `state.scopes`.
@@ -882,6 +965,17 @@ bool materializeExternSymbol(ref EmitState state, ref SymbolEntry symbol) {
 	const localNameText = symbol.moduleBlock != ecrs.registry.invalidEntity
 		? fp.string.slice(symbol.name)
 		: (fp.string.size(symbol.doirName) > 0 ? fp.string.slice(symbol.doirName) : fp.string.slice(symbol.name));
+	if (symbol.moduleBlock == ecrs.registry.invalidEntity) {
+		if (isDefinedAcrossUnits(state, localNameText) || isMaterializedExtern(state, localNameText)) {
+			symbol.doirMaterialized = true;
+			return true;
+		}
+		const copy = fp.string.clone(localNameText);
+		if (copy.isNull || !fp.dynarray.pushBack(state.materializedExterns, cast(fp.string.String) copy.get)) {
+			if (!copy.isNull) { auto owned = cast(fp.string.String) copy.get; fp.string.free(owned); }
+			return failEmit(state, "out of memory recording materialized extern");
+		}
+	}
 	immutable symId = doir.core.strings.intern(*state.strings, localNameText);
 	immutable declEntity = doir.core.builders.pushValueless(targetBlock, symId, doirTypeName);
 	if (declEntity == ecrs.registry.invalidEntity)
@@ -1740,6 +1834,12 @@ private doir.core.strings.StringId emitComplexConvert(ref EmitState state, doir.
 	return emitBinaryCall(state, destDoir, complexOpName(toKind, "make"), reConv, imConv);
 }
 
+private bool isMaterializedExtern(ref const EmitState state, const(char)[] name) {
+	foreach (ref entry; fp.dynarray.slice(state.materializedExterns))
+		if (fp.string.slice(entry) == name) return true;
+	return false;
+}
+
 private void freeScopeFrame(ref ScopeFrame frame) {
 	foreach (ref item; fp.dynarray.slice(frame.symbols))
 		freeSymbolEntry(item);
@@ -1767,6 +1867,7 @@ private bool cloneSymbolEntry(ref const SymbolEntry source, ref SymbolEntry dest
 	destination.isAtomic = source.isAtomic;
 	destination.isThreadLocal = source.isThreadLocal;
 	destination.isVla = source.isVla;
+	destination.hasConstexprValue = source.hasConstexprValue;
 	const nameCopy = fp.string.clone(fp.string.slice(source.name));
 	const linkCopy = fp.string.clone(fp.string.slice(source.linkName));
 	const doirCopy = fp.string.clone(fp.string.slice(source.doirName));

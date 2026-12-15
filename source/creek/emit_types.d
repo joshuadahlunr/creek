@@ -32,6 +32,7 @@ struct DeclSpecResult {
 	bool isThreadLocal = false; /// True if `thread_local` / `_Thread_local` appeared in the specifiers.
 	bool isConstexpr = false; /// True if `constexpr` appeared in the specifiers.
 	bool isAuto = false; /// True if C23 `auto` appeared in the specifiers.
+	bool hasTypeSpec = false; /// True if an explicit type specifier (scalar, typedef, record, enum, or `typeof`) appeared.
 	bool ok = false; /// True when specifiers resolved cleanly.
 }
 
@@ -309,9 +310,11 @@ DeclSpecResult resolveDeclSpecifiers(ref creek.emit_state.EmitState state, ecrs.
 
 	if (accum.explicitType != creek.types.invalidType) {
 		result.baseType = accum.explicitType;
+		result.hasTypeSpec = true;
 		result.ok = true;
 		return result;
 	}
+	result.hasTypeSpec = hasAnyScalarSpec(accum);
 	result.baseType = finalizeScalarSpec(state, accum);
 	result.ok = result.baseType != creek.types.invalidType;
 	return result;
@@ -820,7 +823,7 @@ ConstantValue evaluateConstantExpr(ref creek.emit_state.EmitState state, ecrs.re
 	if (rule == rules.qualifiedIdentifier) {
 		const ident = extractIdentifierText(state, node);
 		const found = creek.emit_state.lookupSymbol(state, ident);
-		if (found !is null && (found.kind == creek.emit_state.SymbolKind.enumConstant || found.kind == creek.emit_state.SymbolKind.comptimeConstant)) {
+		if (found !is null && (found.kind == creek.emit_state.SymbolKind.enumConstant || found.kind == creek.emit_state.SymbolKind.comptimeConstant || found.hasConstexprValue)) {
 			result.kind = ConstantKind.integer;
 			result.signedValue = found.constantValue;
 			result.isUnsigned = found.isUnsignedConstant;
@@ -828,6 +831,16 @@ ConstantValue evaluateConstantExpr(ref creek.emit_state.EmitState state, ecrs.re
 			return result;
 		}
 		return result;
+	}
+	if (rule == rules.genericSelection) {
+		immutable selected = selectGenericAssociation(state, node, depth + 1);
+		return selected != ecrs.registry.invalidEntity ? evaluateConstantExpr(state, selected, depth + 1) : result;
+	}
+	if (rule == rules.conditionalExpression && children.length == 3) {
+		auto cond = evaluateConstantExpr(state, children[0], depth + 1);
+		scope(exit) freeConstantValue(cond);
+		if (cond.kind != ConstantKind.integer) return result;
+		return evaluateConstantExpr(state, cond.signedValue != 0 ? children[1] : children[2], depth + 1);
 	}
 	if (rule == rules.castExpression && children.length == 2)
 		return evalConstantCast(state, children[0], children[1], depth + 1);
@@ -844,6 +857,248 @@ ConstantValue evaluateConstantExpr(ref creek.emit_state.EmitState state, ecrs.re
 	if (children.length == 1)
 		return evaluateConstantExpr(state, children[0], depth + 1);
 	return result;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, evaluating C23 `static_assert` condition
+/// Evaluates a C23 `static_assert(expr)` or `static_assert(expr, "message")` CST declaration.
+/// Records a diagnostic on `state` and returns false if the condition is non-constant or zero.
+///
+/// Params:
+///   state = Emitter state.
+///   assertNode = `static_assert_declaration` CST entity.
+///   depth = Recursion depth counter.
+///
+/// Returns: True when the assertion holds, or false on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.emit_state;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// creek.emit_state.EmitState state;
+/// scope(exit) creek.emit_state.free(state);
+/// assert(creek.emit_state.initializeEmitState(state, store, strings, grammar, types, root, creek.emit_state.EmitMode.executable));
+/// auto parsed = creek.syntax.grammar.parseInto(grammar, store, "static_assert(sizeof(int) == 4);");
+/// state.cstRoot = parsed.root;
+/// immutable ext = findDirectChild(state, parsed.root, grammar.rules.externalDeclaration);
+/// immutable sa = findDirectChild(state, ext, grammar.rules.staticAssertDeclaration);
+/// assert(evaluateStaticAssert(state, sa));
+/// ---
+bool evaluateStaticAssert(ref creek.emit_state.EmitState state, ecrs.registry.EntityId assertNode, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || assertNode == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "malformed static_assert declaration");
+	immutable condNode = findDirectChild(state, assertNode, state.grammar.rules.constantExpression);
+	if (condNode == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "missing condition in static_assert");
+	auto folded = evaluateConstantExpr(state, condNode, depth + 1);
+	scope(exit) freeConstantValue(folded);
+	if (folded.kind != ConstantKind.integer)
+		return creek.emit_state.failEmit(state, "static_assert condition is not an integer constant expression");
+	if (folded.signedValue != 0) return true;
+
+	fp.string.String detail;
+	scope(exit) fp.string.free(detail);
+	if (decodeAdjacentStrings(state, assertNode, detail) && fp.string.size(detail) > 0) {
+		fp.string.String fullMsg;
+		scope(exit) fp.string.free(fullMsg);
+		cast(void) fp.string.append(fullMsg, "static_assert failed: ", fp.string.slice(detail));
+		return creek.emit_state.failEmit(state, fp.string.slice(fullMsg));
+	}
+	return creek.emit_state.failEmit(state, "static_assert failed");
+}
+
+/// Applies C23 lvalue decay (arrays, functions, and `va_list` decay to pointers).
+///
+/// Params:
+///   types = Session type table.
+///   typeId = Input canonical `TypeId`.
+///
+/// Returns: Decayed `TypeId`.
+///
+/// Examples:
+/// ---
+/// static import creek.types;
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// immutable arrayType = creek.types.makeArray(types, creek.types.builtinType(types, creek.types.TypeKind.int_), 4);
+/// assert(creek.types.typeOf(types, decayType(types, arrayType)).kind == creek.types.TypeKind.pointer);
+/// ---
+creek.types.TypeId decayType(ref creek.types.TypeTable types, creek.types.TypeId typeId) {
+	if (typeId == creek.types.invalidType) return typeId;
+	immutable kind = creek.types.typeOf(types, typeId).kind;
+	if (kind == creek.types.TypeKind.array)
+		return creek.types.makePointer(types, creek.types.typeOf(types, typeId).inner);
+	if (kind == creek.types.TypeKind.function_ || kind == creek.types.TypeKind.vaList)
+		return creek.types.makePointer(types, typeId);
+	return typeId;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, side-effect-free expression type inference (`typeof`, `auto`, `_Generic`, `sizeof`)
+/// Infers the canonical C23 `TypeId` of expression CST node `node` without emitting DOIR code or evaluating side effects.
+///
+/// Params:
+///   state = Emitter state.
+///   node = Expression CST entity.
+///   depth = Recursion depth counter.
+///
+/// Returns: Inferred canonical `TypeId`, or `creek.types.invalidType` if unresolved.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.emit_state;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// creek.emit_state.EmitState state;
+/// scope(exit) creek.emit_state.free(state);
+/// assert(creek.emit_state.initializeEmitState(state, store, strings, grammar, types, root, creek.emit_state.EmitMode.executable));
+/// auto parsed = creek.syntax.grammar.parseInto(grammar, store, "1 + 2.5", creek.syntax.grammar.GrammarEntry.standaloneExpression);
+/// state.cstRoot = parsed.root;
+/// assert(inferExpressionType(state, parsed.root) == creek.types.builtinType(types, creek.types.TypeKind.double_));
+/// ---
+creek.types.TypeId inferExpressionType(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || node == ecrs.registry.invalidEntity)
+		return creek.types.invalidType;
+	immutable rule = parse.cst.syntaxNodeOf(*state.store, node).ruleId;
+	const rules = &state.grammar.rules;
+	const children = parse.cst.childrenOf(*state.store, node);
+
+	if (rule == rules.integerConstant) return parseIntegerLiteral(state, cstTrimmedText(state, node)).typeId;
+	if (rule == rules.characterConstant) return creek.types.builtinType(*state.types, creek.types.TypeKind.int_);
+	if (rule == rules.floatingConstant) return inferFloatLiteralType(state, node);
+	if (rule == rules.predefinedConstant) return evalPredefinedConstant(state, cstTrimmedText(state, node)).typeId;
+	if (rule == rules.stringLiteral) return inferStringLiteralType(state, node);
+	if (rule == rules.qualifiedIdentifier) {
+		const sym = creek.emit_state.lookupSymbol(state, extractIdentifierText(state, node));
+		return sym !is null ? sym.typeId : creek.types.invalidType;
+	}
+	if (rule == rules.genericSelection) {
+		immutable selected = selectGenericAssociation(state, node, depth + 1);
+		return selected != ecrs.registry.invalidEntity ? inferExpressionType(state, selected, depth + 1) : creek.types.invalidType;
+	}
+	if (rule == rules.compoundLiteral) {
+		immutable typeNode = findDirectChild(state, node, rules.typeName);
+		return resolveTypeName(state, typeNode, depth + 1);
+	}
+	if (rule == rules.expression && children.length > 1) return inferExpressionType(state, children[$ - 1], depth + 1);
+	if (rule == rules.assignmentExpression && children.length == 3) return inferExpressionType(state, children[0], depth + 1);
+	if (rule == rules.conditionalExpression && children.length == 3) return inferTernaryType(state, children[1], children[2], depth + 1);
+	if (isPrattBinaryRule(*rules, rule) && children.length == 2) return inferBinaryType(state, rule, children[0], children[1], depth + 1);
+	if (rule == rules.castExpression && children.length == 2) return inferCastType(state, children[0], children[1], depth + 1);
+	if (rule == rules.unaryExpression) return inferUnaryType(state, node, children, depth + 1);
+	if (rule == rules.postfixExpression) return inferPostfixType(state, children, depth + 1);
+	if (rule == rules.primaryExpression && children.length > 1 && parse.cst.syntaxNodeOf(*state.store, children[0]).ruleId == rules.stringLiteral)
+		return inferStringLiteralType(state, node);
+	if (children.length == 1) return inferExpressionType(state, children[0], depth + 1);
+	return creek.types.invalidType;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, C23 `_Generic` association matching
+/// Selects the winning association expression CST entity of a C23 `_Generic(ctrl, T1: e1, default: ed)` node.
+///
+/// Params:
+///   state = Emitter state.
+///   genNode = `generic_selection` CST entity.
+///   depth = Recursion depth counter.
+///
+/// Returns: Selected association's `assignment_expression` CST entity, or `ecrs.registry.invalidEntity` on error.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.emit_state;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.strictC23));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// creek.emit_state.EmitState state;
+/// scope(exit) creek.emit_state.free(state);
+/// assert(creek.emit_state.initializeEmitState(state, store, strings, grammar, types, root, creek.emit_state.EmitMode.executable));
+/// auto parsed = creek.syntax.grammar.parseInto(grammar, store, "_Generic(1, int: 10, default: 20)", creek.syntax.grammar.GrammarEntry.standaloneExpression);
+/// state.cstRoot = parsed.root;
+/// auto folded = evaluateConstantExpr(state, parsed.root);
+/// scope(exit) freeConstantValue(folded);
+/// assert(folded.kind == ConstantKind.integer);
+/// assert(folded.signedValue == 10);
+/// ---
+ecrs.registry.EntityId selectGenericAssociation(ref creek.emit_state.EmitState state, ecrs.registry.EntityId genNode, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || genNode == ecrs.registry.invalidEntity)
+		return ecrs.registry.invalidEntity;
+	const rules = &state.grammar.rules;
+	const children = parse.cst.childrenOf(*state.store, genNode);
+	ecrs.registry.EntityId ctrlNode = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId assocListNode = ecrs.registry.invalidEntity;
+	foreach (child; children) {
+		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (rule == rules.assignmentExpression && ctrlNode == ecrs.registry.invalidEntity) ctrlNode = child;
+		else if (rule != rules.assignmentExpression) assocListNode = child;
+	}
+	immutable rawCtrlType = inferExpressionType(state, ctrlNode, depth + 1);
+	if (rawCtrlType == creek.types.invalidType) {
+		cast(void) creek.emit_state.failEmit(state, "cannot infer controlling expression type in `_Generic`");
+		return ecrs.registry.invalidEntity;
+	}
+	immutable ctrlType = decayType(*state.types, rawCtrlType);
+	ecrs.registry.EntityId defaultExpr = ecrs.registry.invalidEntity;
+	if (assocListNode != ecrs.registry.invalidEntity) {
+		foreach (assoc; parse.cst.childrenOf(*state.store, assocListNode)) {
+			if (parse.cst.syntaxNodeOf(*state.store, assoc).ruleId != rules.genericAssociation) continue;
+			immutable typeNode = findDirectChild(state, assoc, rules.typeName);
+			immutable exprNode = findDirectChild(state, assoc, rules.assignmentExpression);
+			if (typeNode == ecrs.registry.invalidEntity) {
+				defaultExpr = exprNode;
+				continue;
+			}
+			immutable assocType = resolveTypeName(state, typeNode, depth + 1);
+			if (assocType == ctrlType) return exprNode;
+		}
+	}
+	if (defaultExpr != ecrs.registry.invalidEntity) return defaultExpr;
+	cast(void) creek.emit_state.failEmit(state, "`_Generic` controlling expression matches no association");
+	return ecrs.registry.invalidEntity;
 }
 
 
@@ -950,6 +1205,8 @@ private bool collectConcreteTypeSpec(ref creek.emit_state.EmitState state, ecrs.
 			result.isAtomic = true;
 			return accum.explicitType != creek.types.invalidType;
 		}
+		if (childRule == rules.typeofSpecifier)
+			return resolveTypeofSpecifier(state, child, result, accum, depth + 1);
 		if (childRule == rules.structOrUnionSpecifier) {
 			accum.explicitType = resolveRecordSpecifier(state, child, depth + 1);
 			return accum.explicitType != creek.types.invalidType;
@@ -1040,6 +1297,11 @@ private creek.types.TypeId resolveRecordSpecifier(ref creek.emit_state.EmitState
 	BitfieldPackState packState;
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
 		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId != rules.memberDeclaration) continue;
+		immutable saNode = findDirectChild(state, child, rules.staticAssertDeclaration);
+		if (saNode != ecrs.registry.invalidEntity) {
+			if (!evaluateStaticAssert(state, saNode, depth + 1)) return creek.types.invalidType;
+			continue;
+		}
 		if (!populateRecordMember(state, recordId, kind == creek.types.RecordKind.union_, child, packState, depth + 1))
 			return creek.types.invalidType;
 	}
@@ -1533,11 +1795,8 @@ private ConstantValue evalConstantSizeof(ref creek.emit_state.EmitState state, c
 			break;
 		}
 	}
-	if (targetType == creek.types.invalidType && children.length > 0) {
-		const ident = extractIdentifierText(state, children[$ - 1]);
-		const sym = creek.emit_state.lookupSymbol(state, ident);
-		if (sym !is null) targetType = sym.typeId;
-	}
+	if (targetType == creek.types.invalidType && children.length > 0)
+		targetType = inferExpressionType(state, children[$ - 1], depth + 1);
 	if (targetType == creek.types.invalidType) return ConstantValue.init;
 	immutable bytes = isAlignof ? creek.types.typeAlignBytes(*state.types, targetType) : creek.types.typeSizeBytes(*state.types, targetType);
 	if (bytes == 0) return ConstantValue.init;
@@ -1585,8 +1844,214 @@ private ConstantValue evalConstantBinary(ref creek.emit_state.EmitState state, p
 	else if (rule == rules.opShr) result.signedValue = result.isUnsigned ? cast(long) (uLeft >> (right.signedValue & 63)) : (left.signedValue >> (right.signedValue & 63));
 	else if (rule == rules.opDiv && right.signedValue != 0) result.signedValue = result.isUnsigned ? cast(long) (uLeft / uRight) : (left.signedValue / right.signedValue);
 	else if (rule == rules.opRem && right.signedValue != 0) result.signedValue = result.isUnsigned ? cast(long) (uLeft % uRight) : (left.signedValue % right.signedValue);
-	else return ConstantValue.init;
+	else if (rule == rules.opEq || rule == rules.opNe || rule == rules.opLt || rule == rules.opLe || rule == rules.opGt || rule == rules.opGe || rule == rules.opLogAnd || rule == rules.opLogOr) {
+		immutable cmpUnsigned = result.isUnsigned;
+		result.typeId = creek.types.builtinType(*state.types, creek.types.TypeKind.int_);
+		result.isUnsigned = false;
+		bool truth = false;
+		if (rule == rules.opEq) truth = uLeft == uRight;
+		else if (rule == rules.opNe) truth = uLeft != uRight;
+		else if (rule == rules.opLt) truth = cmpUnsigned ? (uLeft < uRight) : (left.signedValue < right.signedValue);
+		else if (rule == rules.opLe) truth = cmpUnsigned ? (uLeft <= uRight) : (left.signedValue <= right.signedValue);
+		else if (rule == rules.opGt) truth = cmpUnsigned ? (uLeft > uRight) : (left.signedValue > right.signedValue);
+		else if (rule == rules.opGe) truth = cmpUnsigned ? (uLeft >= uRight) : (left.signedValue >= right.signedValue);
+		else if (rule == rules.opLogAnd) truth = left.signedValue != 0 && right.signedValue != 0;
+		else truth = left.signedValue != 0 || right.signedValue != 0;
+		result.signedValue = truth ? 1 : 0;
+	} else return ConstantValue.init;
 	return result;
+}
+
+private bool hasAnyScalarSpec(ref const ScalarSpecAccumulator accum) @safe {
+	return accum.hasVoid || accum.hasBool || accum.hasChar || accum.hasShort || accum.hasInt
+		|| accum.hasSigned || accum.hasUnsigned || accum.hasFloat || accum.hasDouble
+		|| accum.hasComplex || accum.hasVaList || accum.hasInt128 || accum.longCount > 0;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, resolving `typeof(...)` and `typeof_unqual(...)`
+private bool resolveTypeofSpecifier(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, ref DeclSpecResult result, ref ScalarSpecAccumulator accum, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	immutable isUnqual = fp.string.startsWith(cstTrimmedText(state, node), "typeof_unqual");
+	creek.types.TypeId inferred = creek.types.invalidType;
+	bool fromVolatile = false;
+	bool fromAtomic = false;
+
+	immutable typeNode = findDirectChild(state, node, rules.typeName);
+	if (typeNode != ecrs.registry.invalidEntity) {
+		const rawInner = cstTrimmedText(state, typeNode);
+		const sym = creek.emit_state.lookupSymbol(state, rawInner);
+		if (creek.emit_state.lookupTypedef(state, rawInner) == creek.types.invalidType && sym !is null) {
+			inferred = sym.typeId;
+			fromVolatile = sym.isVolatile;
+			fromAtomic = sym.isAtomic;
+		} else {
+			immutable savedUnresolved = state.unresolvedType;
+			immutable specNode = findDirectChild(state, typeNode, rules.specifierQualifierList);
+			immutable innerSpec = specNode != ecrs.registry.invalidEntity ? resolveDeclSpecifiers(state, specNode, depth + 1) : DeclSpecResult.init;
+			inferred = resolveTypeName(state, typeNode, depth + 1);
+			state.unresolvedType = savedUnresolved;
+			if (inferred != creek.types.invalidType) {
+				fromVolatile = innerSpec.isVolatile;
+				fromAtomic = innerSpec.isAtomic;
+			} else {
+				immutable savedRoot = state.cstRoot;
+				auto reparsed = creek.syntax.grammar.parseInto(*state.grammar, *state.store, rawInner, creek.syntax.grammar.GrammarEntry.standaloneExpression);
+				if (reparsed.ok) {
+					state.cstRoot = reparsed.root;
+					inferred = inferExpressionType(state, reparsed.root, depth + 1);
+					state.cstRoot = savedRoot;
+				}
+			}
+		}
+	} else {
+		immutable exprNode = findDirectChild(state, node, rules.expression);
+		inferred = inferExpressionType(state, exprNode, depth + 1);
+		const rawExpr = cstTrimmedText(state, exprNode);
+		const sym = creek.emit_state.lookupSymbol(state, rawExpr);
+		if (sym !is null) {
+			fromVolatile = sym.isVolatile;
+			fromAtomic = sym.isAtomic;
+		}
+	}
+	if (inferred == creek.types.invalidType)
+		return creek.emit_state.failEmit(state, "cannot resolve operand of `typeof`");
+	accum.explicitType = inferred;
+	if (isUnqual) {
+		result.isConst = false;
+		result.isVolatile = false;
+		result.isAtomic = false;
+	} else {
+		if (fromVolatile) result.isVolatile = true;
+		if (fromAtomic) result.isAtomic = true;
+	}
+	return true;
+}
+
+private creek.types.TypeId inferFloatLiteralType(ref const creek.emit_state.EmitState state, ecrs.registry.EntityId node) {
+	const lit = parseFloatLiteral(state, cstTrimmedText(state, node));
+	if (lit.kind != ConstantKind.floating) return creek.types.invalidType;
+	if (!lit.isImaginary) return lit.typeId;
+	immutable elemKind = creek.types.typeOf(*state.types, lit.typeId).kind;
+	if (elemKind == creek.types.TypeKind.float_) return creek.types.builtinType(*state.types, creek.types.TypeKind.complexFloat);
+	if (elemKind == creek.types.TypeKind.ldouble) return creek.types.builtinType(*state.types, creek.types.TypeKind.complexLdouble);
+	return creek.types.builtinType(*state.types, creek.types.TypeKind.complexDouble);
+}
+
+private creek.types.TypeId inferStringLiteralType(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node) {
+	fp.string.String decoded;
+	scope(exit) fp.string.free(decoded);
+	if (!decodeAdjacentStrings(state, node, decoded)) return creek.types.invalidType;
+	return creek.types.makeArray(*state.types, creek.types.builtinType(*state.types, creek.types.TypeKind.char_), fp.string.size(decoded) + 1);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, ternary expression type inference
+private creek.types.TypeId inferTernaryType(ref creek.emit_state.EmitState state, ecrs.registry.EntityId thenNode, ecrs.registry.EntityId elseNode, size_t depth) {
+	immutable thenType = decayType(*state.types, inferExpressionType(state, thenNode, depth));
+	immutable elseType = decayType(*state.types, inferExpressionType(state, elseNode, depth));
+	if (thenType == creek.types.invalidType) return elseType;
+	if (elseType == creek.types.invalidType) return thenType;
+	if (creek.types.typeOf(*state.types, thenType).kind == creek.types.TypeKind.pointer) return thenType;
+	if (creek.types.typeOf(*state.types, elseType).kind == creek.types.TypeKind.pointer) return elseType;
+	return creek.types.usualArithmeticType(*state.types, thenType, elseType);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, binary expression type inference
+private creek.types.TypeId inferBinaryType(ref creek.emit_state.EmitState state, parse.grammar.RuleId rule, ecrs.registry.EntityId leftNode, ecrs.registry.EntityId rightNode, size_t depth) {
+	const rules = &state.grammar.rules;
+	if (rule == rules.opEq || rule == rules.opNe || rule == rules.opLt || rule == rules.opLe || rule == rules.opGt || rule == rules.opGe || rule == rules.opLogAnd || rule == rules.opLogOr)
+		return creek.types.builtinType(*state.types, creek.types.TypeKind.int_);
+	immutable leftType = decayType(*state.types, inferExpressionType(state, leftNode, depth));
+	immutable rightType = decayType(*state.types, inferExpressionType(state, rightNode, depth));
+	if (leftType == creek.types.invalidType || rightType == creek.types.invalidType) return creek.types.invalidType;
+	immutable leftIsPtr = creek.types.typeOf(*state.types, leftType).kind == creek.types.TypeKind.pointer;
+	immutable rightIsPtr = creek.types.typeOf(*state.types, rightType).kind == creek.types.TypeKind.pointer;
+	if (leftIsPtr && rightIsPtr && rule == rules.opSub)
+		return creek.types.builtinType(*state.types, creek.types.TypeKind.long_);
+	if (leftIsPtr) return leftType;
+	if (rightIsPtr) return rightType;
+	return creek.types.usualArithmeticType(*state.types, leftType, rightType);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, cast vs SYN-Typedef binary type inference
+private creek.types.TypeId inferCastType(ref creek.emit_state.EmitState state, ecrs.registry.EntityId typeNode, ecrs.registry.EntityId operandNode, size_t depth) @trusted {
+	const typeText = cstTrimmedText(state, typeNode);
+	if (creek.emit_state.lookupTypedef(state, typeText) == creek.types.invalidType) {
+		const sym = creek.emit_state.lookupSymbol(state, typeText);
+		if (sym !is null) {
+			const opChildren = parse.cst.childrenOf(*state.store, operandNode);
+			if (opChildren.length == 1 && parse.cst.syntaxNodeOf(*state.store, opChildren[0]).ruleId == state.grammar.rules.unaryExpression) {
+				const inner = parse.cst.childrenOf(*state.store, opChildren[0]);
+				if (inner.length == 2 && parse.cst.syntaxNodeOf(*state.store, inner[0]).ruleId == state.grammar.rules.unaryOperator) {
+					immutable rightType = decayType(*state.types, inferExpressionType(state, inner[1], depth));
+					return creek.types.usualArithmeticType(*state.types, decayType(*state.types, sym.typeId), rightType);
+				}
+			}
+		}
+	}
+	return resolveTypeName(state, typeNode, depth);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, unary expression type inference
+private creek.types.TypeId inferUnaryType(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, const(ecrs.registry.EntityId)[] children, size_t depth) @trusted {
+	const rawText = cstTrimmedText(state, node);
+	if (fp.string.startsWith(rawText, "__extension__") && children.length > 0)
+		return inferExpressionType(state, children[$ - 1], depth);
+	if (fp.string.startsWith(rawText, "sizeof") || fp.string.startsWith(rawText, "alignof") || fp.string.startsWith(rawText, "_Alignof") || fp.string.startsWith(rawText, "__alignof"))
+		return creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
+	if ((fp.string.startsWith(rawText, "++") || fp.string.startsWith(rawText, "--")) && children.length > 0)
+		return inferExpressionType(state, children[$ - 1], depth);
+	if (children.length == 2 && parse.cst.syntaxNodeOf(*state.store, children[0]).ruleId == state.grammar.rules.unaryOperator) {
+		const opText = cstTrimmedText(state, children[0]);
+		immutable innerType = inferExpressionType(state, children[1], depth);
+		if (innerType == creek.types.invalidType) return creek.types.invalidType;
+		if (opText == "&") return creek.types.makePointer(*state.types, innerType);
+		if (opText == "*") {
+			immutable decayed = decayType(*state.types, innerType);
+			return creek.types.typeOf(*state.types, decayed).kind == creek.types.TypeKind.pointer
+				? creek.types.typeOf(*state.types, decayed).inner
+				: creek.types.invalidType;
+		}
+		if (opText == "!") return creek.types.builtinType(*state.types, creek.types.TypeKind.int_);
+		return creek.types.isIntegerKind(creek.types.typeOf(*state.types, innerType).kind)
+			? creek.types.integerPromote(*state.types, innerType)
+			: innerType;
+	}
+	return children.length == 1 ? inferExpressionType(state, children[0], depth) : creek.types.invalidType;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, postfix chain type inference
+private creek.types.TypeId inferPostfixType(ref creek.emit_state.EmitState state, const(ecrs.registry.EntityId)[] children, size_t depth) @trusted {
+	if (children.length == 0) return creek.types.invalidType;
+	creek.types.TypeId current = inferExpressionType(state, children[0], depth);
+	if (current == creek.types.invalidType) return creek.types.invalidType;
+	foreach (suffix; children[1 .. $]) {
+		const text = cstTrimmedText(state, suffix);
+		if (text.length == 0) continue;
+		if (text[0] == '(') {
+			if (creek.types.typeOf(*state.types, current).kind == creek.types.TypeKind.pointer)
+				current = creek.types.typeOf(*state.types, current).inner;
+			if (creek.types.typeOf(*state.types, current).kind != creek.types.TypeKind.function_)
+				return creek.types.invalidType;
+			current = creek.types.typeOf(*state.types, current).inner;
+		} else if (text[0] == '[') {
+			current = decayType(*state.types, current);
+			if (creek.types.typeOf(*state.types, current).kind != creek.types.TypeKind.pointer)
+				return creek.types.invalidType;
+			current = creek.types.typeOf(*state.types, current).inner;
+		} else if (text[0] == '.' || fp.string.startsWith(text, "->")) {
+			creek.types.TypeId recId = current;
+			if (text[0] == '-') {
+				recId = decayType(*state.types, recId);
+				if (creek.types.typeOf(*state.types, recId).kind != creek.types.TypeKind.pointer) return creek.types.invalidType;
+				recId = creek.types.typeOf(*state.types, recId).inner;
+			}
+			immutable identNode = findDirectChild(state, suffix, state.grammar.rules.identifier);
+			immutable fieldIndex = creek.types.findField(*state.types, recId, extractIdentifierText(state, identNode));
+			if (fieldIndex == fp.pointer.notFound) return creek.types.invalidType;
+			current = creek.types.typeOf(*state.types, recId).fields[fieldIndex].fieldType;
+		}
+	}
+	return current;
 }
 
 

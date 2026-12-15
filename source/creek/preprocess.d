@@ -12,6 +12,7 @@ static import fp.io;
 static import fp.pointer;
 static import fp.string;
 static import fp.string.ascii;
+static import fp.string.numbers;
 
 @nogc nothrow:
 
@@ -378,10 +379,13 @@ private bool stripComments(const(char)[] input, ref fp.string.String output) {
 }
 
 private bool populatePredefinedMacros(ref creek.preprocess_macro.MacroTable macros, ref const PreprocessOptions options) {
-	static immutable string[2][36] builtins = [
+	static immutable string[2][39] builtins = [
 		["__STDC__", "1"],
 		["__STDC_HOSTED__", "1"],
 		["__STDC_VERSION__", "202311L"],
+		["__STDC_EMBED_NOT_FOUND__", "0"],
+		["__STDC_EMBED_FOUND__", "1"],
+		["__STDC_EMBED_EMPTY__", "2"],
 		["__x86_64__", "1"],
 		["__amd64__", "1"],
 		["__linux__", "1"],
@@ -682,6 +686,7 @@ private bool handleDirective(ref PreprocessContext context, const(char)[] afterH
 	if (directive == "undef") return handleUndef(context, rest);
 	if (directive == "include") return handleInclude(context, rest, currentFile, searchIndex, includeDepth, lineNumber, false);
 	if (directive == "include_next") return handleInclude(context, rest, currentFile, searchIndex, includeDepth, lineNumber, true);
+	if (directive == "embed") return handleEmbed(context, rest, currentFile, searchIndex, lineNumber);
 	if (directive == "pragma") return handlePragma(context, rest, currentFile);
 	if (directive == "error") return setError(*context.result, lineNumber, rest.length > 0 ? rest : "#error directive");
 	if (directive == "warning" || directive == "line") return true;
@@ -804,6 +809,11 @@ private bool rewriteIfOperators(ref PreprocessContext context, const(char)[] inp
 				return false;
 			continue;
 		}
+		if (ident == "__has_embed") {
+			if (!rewriteHasEmbedOperator(context, input, cursor, currentFile, searchIndex, output))
+				return false;
+			continue;
+		}
 		if (ident == "__has_builtin" || ident == "__has_attribute" || ident == "__has_c_attribute") {
 			if (!skipBalancedCall(input, cursor)) return false;
 			if (!appendByte(output, '0')) return false;
@@ -828,7 +838,7 @@ private bool rewriteDefinedOperator(ref PreprocessContext context, const(char)[]
 		while (cursor < input.length && (input[cursor] == ' ' || input[cursor] == '\t')) ++cursor;
 		if (cursor < input.length && input[cursor] == ')') ++cursor;
 	}
-	immutable builtinOp = name == "__has_include" || name == "__has_include_next";
+	immutable builtinOp = name == "__has_include" || name == "__has_include_next" || name == "__has_embed";
 	immutable present = builtinOp || (name.length > 0 && creek.preprocess_macro.queryDefined(context.result.macros, name));
 	return appendByte(output, present ? '1' : '0');
 }
@@ -850,6 +860,135 @@ private bool rewriteHasIncludeOperator(ref PreprocessContext context, bool isNex
 	scope(exit) freeResolvedHeader(resolved);
 	immutable found = resolveHeaderTarget(context, headerSpec, currentFile, searchIndex, isNext, resolved);
 	return appendByte(output, found ? '1' : '0');
+}
+
+private struct EmbedParams {
+	bool hasLimit = false;
+	size_t limitBytes = 0;
+	const(char)[] prefixText;
+	const(char)[] suffixText;
+	const(char)[] ifEmptyText;
+}
+
+private bool parseEmbedSpecAndParams(ref PreprocessContext context, const(char)[] rawRest, ref const(char)[] headerSpec, ref EmbedParams embedParams) {
+	const trimmed = trimHorizontal(rawRest);
+	if (trimmed.length < 3) return false;
+	immutable opener = trimmed[0];
+	immutable closer = opener == '<' ? '>' : (opener == '"' ? '"' : '\0');
+	if (closer == '\0') return false;
+	size_t closePos = 1;
+	while (closePos < trimmed.length && trimmed[closePos] != closer) ++closePos;
+	if (closePos >= trimmed.length) return false;
+	headerSpec = trimmed[0 .. closePos + 1];
+	size_t cursor = closePos + 1;
+	while (cursor < trimmed.length) {
+		while (cursor < trimmed.length && !creek.preprocess_macro.isIdentStart(trimmed[cursor])) ++cursor;
+		if (cursor >= trimmed.length) break;
+		immutable wordStart = cursor;
+		while (cursor < trimmed.length && creek.preprocess_macro.isIdentContinue(trimmed[cursor])) ++cursor;
+		const paramName = trimmed[wordStart .. cursor];
+		while (cursor < trimmed.length && (trimmed[cursor] == ' ' || trimmed[cursor] == '\t')) ++cursor;
+		if (cursor >= trimmed.length || trimmed[cursor] != '(') continue;
+		++cursor;
+		immutable argStart = cursor;
+		size_t parenDepth = 1;
+		while (cursor < trimmed.length && parenDepth > 0) {
+			if (trimmed[cursor] == '(') ++parenDepth;
+			else if (trimmed[cursor] == ')') --parenDepth;
+			if (parenDepth > 0) ++cursor;
+		}
+		const argSlice = trimHorizontal(trimmed[argStart .. cursor]);
+		if (cursor < trimmed.length && trimmed[cursor] == ')') ++cursor;
+		if (paramName == "limit" || paramName == "__limit__") {
+			fp.string.String expandedLimit;
+			scope(exit) fp.string.free(expandedLimit);
+			const limitText = creek.preprocess_macro.expandText(context.result.macros, argSlice, expandedLimit)
+				? fp.string.slice(expandedLimit)
+				: argSlice;
+			immutable evalLimit = creek.preprocess_expr.evaluateIfExpression(limitText);
+			if (evalLimit.ok && evalLimit.signedValue >= 0) {
+				embedParams.hasLimit = true;
+				embedParams.limitBytes = cast(size_t) evalLimit.signedValue;
+			}
+		} else if (paramName == "prefix" || paramName == "__prefix__") {
+			embedParams.prefixText = argSlice;
+		} else if (paramName == "suffix" || paramName == "__suffix__") {
+			embedParams.suffixText = argSlice;
+		} else if (paramName == "if_empty" || paramName == "__if_empty__") {
+			embedParams.ifEmptyText = argSlice;
+		}
+	}
+	return true;
+}
+
+private bool rewriteHasEmbedOperator(ref PreprocessContext context, const(char)[] input, ref size_t cursor, const(char)[] currentFile, size_t searchIndex, ref fp.string.String output) {
+	while (cursor < input.length && (input[cursor] == ' ' || input[cursor] == '\t')) ++cursor;
+	if (cursor >= input.length || input[cursor] != '(') return appendByte(output, '0');
+	++cursor;
+	immutable start = cursor;
+	size_t depth = 1;
+	while (cursor < input.length && depth > 0) {
+		if (input[cursor] == '(') ++depth;
+		else if (input[cursor] == ')') --depth;
+		if (depth > 0) ++cursor;
+	}
+	const rawArgs = trimHorizontal(input[start .. cursor]);
+	if (cursor < input.length && input[cursor] == ')') ++cursor;
+	const(char)[] headerSpec;
+	EmbedParams embedParams;
+	if (!parseEmbedSpecAndParams(context, rawArgs, headerSpec, embedParams))
+		return appendByte(output, '0');
+	ResolvedHeader resolved;
+	scope(exit) freeResolvedHeader(resolved);
+	if (!resolveHeaderTarget(context, headerSpec, currentFile, searchIndex, false, resolved))
+		return appendByte(output, '0');
+	const bytes = resolved.textSlice;
+	immutable capped = embedParams.hasLimit && embedParams.limitBytes < bytes.length;
+	immutable effectiveLen = capped ? embedParams.limitBytes : bytes.length;
+	return appendByte(output, effectiveLen == 0 ? '2' : '1');
+}
+
+private bool handleEmbed(ref PreprocessContext context, const(char)[] rest, const(char)[] currentFile, size_t searchIndex, size_t lineNumber) {
+	fp.string.String expandedSpec;
+	scope(exit) fp.string.free(expandedSpec);
+	const rawSpec = (rest.length > 0 && (rest[0] == '<' || rest[0] == '"'))
+		? rest
+		: (creek.preprocess_macro.expandText(context.result.macros, rest, expandedSpec) ? trimHorizontal(fp.string.slice(expandedSpec)) : rest);
+	const(char)[] headerSpec;
+	EmbedParams embedParams;
+	if (!parseEmbedSpecAndParams(context, rawSpec, headerSpec, embedParams))
+		return setError(*context.result, lineNumber, "malformed #embed directive");
+	ResolvedHeader resolved;
+	scope(exit) freeResolvedHeader(resolved);
+	if (!resolveHeaderTarget(context, headerSpec, currentFile, searchIndex, false, resolved))
+		return setError(*context.result, lineNumber, "cannot locate #embed resource");
+	const rawBytes = resolved.textSlice;
+	immutable capped = embedParams.hasLimit && embedParams.limitBytes < rawBytes.length;
+	immutable count = capped ? embedParams.limitBytes : rawBytes.length;
+
+	fp.string.String lineOut;
+	scope(exit) fp.string.free(lineOut);
+	if (count == 0) {
+		if (embedParams.ifEmptyText.length > 0 && !fp.string.concatenate(lineOut, embedParams.ifEmptyText))
+			return setError(*context.result, lineNumber, "out of memory formatting #embed if_empty");
+	} else {
+		if (embedParams.prefixText.length > 0 && !fp.string.concatenate(lineOut, embedParams.prefixText))
+			return setError(*context.result, lineNumber, "out of memory formatting #embed prefix");
+		foreach (index; 0 .. count) {
+			if (index > 0 && !fp.string.concatenate(lineOut, ","))
+				return setError(*context.result, lineNumber, "out of memory formatting #embed bytes");
+			if (!fp.string.numbers.appendUnsigned(lineOut, cast(ulong) cast(ubyte) rawBytes[index]))
+				return setError(*context.result, lineNumber, "out of memory formatting #embed byte value");
+		}
+		if (embedParams.suffixText.length > 0 && !fp.string.concatenate(lineOut, embedParams.suffixText))
+			return setError(*context.result, lineNumber, "out of memory formatting #embed suffix");
+	}
+	if (!appendByte(lineOut, '\n')) return setError(*context.result, lineNumber, "out of memory terminating #embed");
+	if (!fp.string.concatenate(context.result.output, fp.string.slice(lineOut)))
+		return setError(*context.result, lineNumber, "out of memory appending #embed bytes");
+	if (fp.string.size(context.result.output) > maxPreprocessOutputBytes)
+		return setError(*context.result, lineNumber, "PP-Limits: preprocessed output exceeded byte limit");
+	return true;
 }
 
 private bool skipBalancedCall(const(char)[] input, ref size_t cursor) @safe {

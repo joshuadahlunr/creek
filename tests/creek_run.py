@@ -452,6 +452,108 @@ def test_wide_complex_and_variadics(work_dir, cache_dir):
 		raise RuntimeError(f"wide_va.c output mismatch: expected {expected!r}, got {output!r}")
 
 
+def test_modern_c23_features(work_dir, cache_dir):
+	"""Exercises `static_assert`, `constexpr`, `auto`, `typeof`/`typeof_unqual`, `_Generic`, `#embed`, and `__has_embed`."""
+	data_path = work_dir / "payload.bin"
+	data_path.write_bytes(bytes([10, 20, 30, 40, 50, 60]))
+	empty_path = work_dir / "empty.bin"
+	empty_path.write_bytes(b"")
+	source_path = work_dir / "c23_modern.c"
+	binary_path = work_dir / "c23_modern"
+	source_path.write_text(
+		"#include <stdio.h>\n"
+		"#define EMBED_CAP 4\n"
+		"constexpr int LIMIT = 4;\n"
+		"static_assert(LIMIT == 4);\n"
+		"static_assert(_Generic(1.0, double: 1, default: 0), \"double generic\");\n"
+		"static_assert(sizeof(\"abc\") == 4, \"string literal sizeof\");\n"
+		"struct Checked { int a; static_assert(sizeof(int) == 4); };\n"
+		"static int side_effects = 0;\n"
+		"int bump(void) { side_effects += 1; return 7; }\n"
+		"#if __has_embed(\"payload.bin\") != __STDC_EMBED_FOUND__\n"
+		"#error payload.bin missing\n"
+		"#endif\n"
+		"#if __has_embed(\"empty.bin\") != __STDC_EMBED_EMPTY__\n"
+		"#error empty.bin not empty\n"
+		"#endif\n"
+		"#if __has_embed(\"no_such_file.bin\") != __STDC_EMBED_NOT_FOUND__\n"
+		"#error missing file reported found\n"
+		"#endif\n"
+		"int main(void) {\n"
+		"\tconstexpr int CASE_VAL = LIMIT * 2;\n"
+		"\tint hit = 0;\n"
+		"\tswitch (8) { case CASE_VAL: hit = 1; break; default: hit = 0; }\n"
+		"\tauto d = 1 + 2.5;\n"
+		"\tauto msg = \"ok\";\n"
+		"\ttypeof(bump()) unused_val = 99;\n"
+		"\tconst volatile int cv = 5;\n"
+		"\ttypeof_unqual(cv) plain = cv + 1;\n"
+		"\tint g_d = _Generic(d, double: 10, int: 20, default: 30);\n"
+		"\tint g_s = _Generic(msg, char *: 40, default: 50);\n"
+		"\tconst unsigned char raw[] = {\n"
+		"#embed \"payload.bin\" limit(EMBED_CAP) prefix(1,) suffix(,2)\n"
+		"\t};\n"
+		"\tconst unsigned char empty_arr[] = {\n"
+		"#embed \"empty.bin\" if_empty(77)\n"
+		"\t};\n"
+		"\tprintf(\"hit=%d se=%d uv=%d pl=%d g=%d,%d emb=%lu:%u,%u,%u,%u emp=%u\\n\",\n"
+		"\t\thit, side_effects, unused_val, plain, g_d, g_s,\n"
+		"\t\t(unsigned long) sizeof(raw), raw[0], raw[1], raw[4], raw[5], empty_arr[0]);\n"
+		"\tfflush(stdout);\n"
+		"\treturn 0;\n"
+		"}\n",
+		encoding="utf-8",
+	)
+	run_checked([str(CREEK), "--module-root", str(cache_dir), str(source_path), "-o", str(binary_path)], work_dir, "compile c23_modern.c")
+	expected = "hit=1 se=0 uv=99 pl=6 g=10,40 emb=6:1,10,40,2 emp=77\n"
+	output = run_checked([str(binary_path)], work_dir, "run c23_modern").stdout
+	if output != expected:
+		raise RuntimeError(f"c23_modern.c output mismatch: expected {expected!r}, got {output!r}")
+
+	bad_assert = work_dir / "bad_sa.c"
+	bad_assert.write_text("static_assert(1 == 2, \"expected failure\");\nint main(void) { return 0; }\n", encoding="utf-8")
+	failed = subprocess.run([str(CREEK), "--emit-doir", str(bad_assert)], cwd=work_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+	if failed.returncode == 0 or "expected failure" not in failed.stderr:
+		raise RuntimeError(f"expected failing static_assert diagnostic, got rc={failed.returncode}, stderr={failed.stderr!r}")
+
+
+def test_multi_tu_compilation(work_dir, cache_dir):
+	"""Compiles and links multiple `.c` translation units in both argument orders with per-TU `static` isolation and shared `extern`s."""
+	main_tu = work_dir / "main_tu.c"
+	helper_tu = work_dir / "helper_tu.c"
+	bin_ab = work_dir / "multi_ab"
+	bin_ba = work_dir / "multi_ba"
+	main_tu.write_text(
+		"#include <stdio.h>\n"
+		"extern int shared_state;\n"
+		"extern int api_compute(int x);\n"
+		"static int priv_val = 100;\n"
+		"static int priv_fn(int x) { return x + priv_val; }\n"
+		"int main(void) {\n"
+		"\tshared_state += 3;\n"
+		"\tprintf(\"m=%d a=%d s=%d\\n\", priv_fn(5), api_compute(4), shared_state);\n"
+		"\tfflush(stdout);\n"
+		"\treturn 0;\n"
+		"}\n",
+		encoding="utf-8",
+	)
+	helper_tu.write_text(
+		"#include <stdio.h>\n"
+		"int shared_state = 7;\n"
+		"static int priv_val = 20;\n"
+		"static int priv_fn(int x) { return x * priv_val; }\n"
+		"int api_compute(int x) { return priv_fn(x) + shared_state; }\n",
+		encoding="utf-8",
+	)
+	run_checked([str(CREEK), "--module-root", str(cache_dir), str(main_tu), str(helper_tu), "-o", str(bin_ab)], work_dir, "compile main_tu + helper_tu")
+	run_checked([str(CREEK), "--module-root", str(cache_dir), str(helper_tu), str(main_tu), "-o", str(bin_ba)], work_dir, "compile helper_tu + main_tu")
+	expected = "m=105 a=90 s=10\n"
+	out_ab = run_checked([str(bin_ab)], work_dir, "run multi_ab").stdout
+	out_ba = run_checked([str(bin_ba)], work_dir, "run multi_ba").stdout
+	if out_ab != expected or out_ba != expected:
+		raise RuntimeError(f"multi-TU output mismatch: ab={out_ab!r}, ba={out_ba!r}")
+
+
 def test_bitint_rejected(work_dir):
 	"""Verifies `_BitInt(N)` types and `wb`/`WB` literal suffixes produce explicit compiler errors."""
 	type_case = work_dir / "bitint_type.c"
@@ -503,6 +605,8 @@ def main():
 		("initializers_and_statics", True),
 		("c23_types_qualifiers_and_bitfields", True),
 		("wide_complex_and_variadics", True),
+		("modern_c23_features", True),
+		("multi_tu_compilation", True),
 		("bitint_rejected", False),
 		("cli_modes", False),
 	]
@@ -515,6 +619,8 @@ def main():
 		"initializers_and_statics": test_initializers_and_statics,
 		"c23_types_qualifiers_and_bitfields": test_c23_types_qualifiers_and_bitfields,
 		"wide_complex_and_variadics": test_wide_complex_and_variadics,
+		"modern_c23_features": test_modern_c23_features,
+		"multi_tu_compilation": test_multi_tu_compilation,
 		"bitint_rejected": test_bitint_rejected,
 		"cli_modes": test_cli_modes,
 	}
