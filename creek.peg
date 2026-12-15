@@ -394,7 +394,7 @@ balanced_token <-
 
 @braces
 block_expression <-
-	'{' _ (!tail_expression block_item)* tail_expression? '}' _
+	'{' _ block_item* tail_expression? '}' _
 
 block_item <-
 	labeled_item
@@ -408,7 +408,7 @@ block_item <-
 	/ declaration
 
 labeled_item <-
-	label (declaration / unlabeled_statement)?
+	label (unlabeled_statement / declaration)?
 
 label <-
 	attribute_specifier_seq? (

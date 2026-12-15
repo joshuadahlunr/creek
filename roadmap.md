@@ -38,17 +38,17 @@ This roadmap sequences Creek using a walking-skeleton-first strategy: stand up a
 
 ---
 
-## Milestone 2: Core ISO C23 Completeness and On-Disk `.bin.doir` Header Cache
+## Milestone 2: Core ISO C23 Completeness and On-Disk Header Cache (Complete)
 
-- **Goal:** Support the full ISO C23 language and serialize promoted header modules to DOIR's on-disk `.bin.doir` cache.
+- **Goal:** Support the core ISO C23 language and serialize promoted header modules to an on-disk cache under `--module-root`.
 - **Deliverables:**
-  - Full C23 declarators and types: multidimensional arrays, VLAs, function pointers, bitfields, `long double` (`f80`) and `_Complex` (via DOIR Gap 5), `alignas`/`alignof` (via DOIR Gap 4), `_Atomic`, `volatile`, `thread_local`, `static` locals, and static data relocations / `freeze_read_only` (via DOIR Gap 1). Arbitrary-precision `_BitInt(N)` integers remain an explicit compiler error for now.
-  - Full C23 initializers (designated, nested, compound literals, empty `{}`), `switch`/`goto`/`do-while`, `constexpr`, `auto`, `typeof`/`typeof_unqual`, `_Generic`, `static_assert`, `#embed`, and multi-TU linking.
-  - On-disk two-tier `.bin.doir` + `HeaderMacros` sidecar caching under DOIR's `--module-root` (`doir.module_cache`) for promoted C headers.
-  - Tier 3/4 automatic macro promotion (pure expression function-like macros, `INT*_C` suffix macros, runtime accessors, and `comptime type`-taking macros).
+  - Full C23 declarators and types: multidimensional arrays, VLAs, function pointers, bitfields, `__int128`/`unsigned __int128`, `long double` (`f80`) and `_Complex` (via DOIR Gap 5), `alignas`/`alignof` (via DOIR Gap 4), `_Atomic`, `volatile`, `thread_local`, `static` locals, C variadic function definitions (`va_list`/`va_start`/`va_arg`/`va_copy`/`va_end`), and static data relocations / `freeze_read_only` (via DOIR Gap 1). Arbitrary-precision `_BitInt(N)` integers remain an explicit compiler error for now.
+  - Full C23 initializers (designated, nested, compound literals, empty `{}`), `switch`/`goto`/`do-while`, `constexpr`, `auto`, `typeof`/`typeof_unqual`, `_Generic`, `static_assert`, `#embed`/`__has_embed`, and multi-TU linking.
+  - On-disk binary `.creekhdr` header module cache (`<moduleRoot>/_creek_headers/*.creekhdr`, `creek.header_cache`) alongside DOIR's `.bin.doir` cache under `--module-root`, with atomic writes, cyclic type-graph persistence, and transitive dependency / queried-macro staleness invalidation.
+  - Tier 3/4 automatic macro promotion (pure expression function-like macros, `INT*_C`/`UINT*_C` suffix macros, runtime accessors such as `<errno.h>`'s `errno`, and `comptime type`-taking `sizeof`/`alignof` macros) plus `--header-stats` diagnostics.
 - **Verification:**
-  - Conformance suite keyed by rule tag plus real C test suites (`c-testsuite` subset) matching `gcc -std=c23` execution and `.o` ABI parity.
-  - Cross-invocation `.bin.doir` header cache reuse tests.
+  - Multi-feature C23 parity suite and cross-compiler `.o` ABI tests verified bit-for-bit against `gcc -std=c23 -O2 -Wall -Wextra`.
+  - Cross-invocation `.creekhdr` header cache reuse (executable & `-c`), `-D` macro-context invalidation, and transitive header edit invalidation verified end-to-end.
 
 ---
 

@@ -726,6 +726,192 @@ def test_disk_header_cache_and_invalidation(work_dir):
 		raise RuntimeError("unexpected disk_app_edited output")
 
 
+def test_c23_parity_against_gcc(work_dir, cache_dir):
+	"""Compiles multi-feature C23 suites and cross-ABI `.o` objects with both Creek and `cc -std=c23`, verifying exact stdout parity."""
+	embed_file = work_dir / "parity_payload.bin"
+	embed_file.write_bytes(bytes([3, 1, 4, 1, 5, 9, 2, 6]))
+
+	cases = [
+		(
+			"c_algorithms_control_flow",
+			"#include <stdio.h>\n"
+			"typedef int (*binop_fn)(int, int);\n"
+			"static int op_add(int a, int b) { return a + b; }\n"
+			"static int op_mul(int a, int b) { return a * b; }\n"
+			"static int side_hits = 0;\n"
+			"static int bump(int v) { side_hits += 1; return v; }\n"
+			"static void sort_ints(int *arr, int n) {\n"
+			"    for (int i = 0; i < n; ++i)\n"
+			"        for (int j = i + 1; j < n; ++j)\n"
+			"            if (arr[j] < arr[i]) { int t = arr[i]; arr[i] = arr[j]; arr[j] = t; }\n"
+			"}\n"
+			"static int classify(int x) {\n"
+			"    int acc = 0;\n"
+			"    switch (x) {\n"
+			"        case 1: acc += 10;\n"
+			"        case 2: acc += 20; break;\n"
+			"        case 3: acc += 30; break;\n"
+			"        default: acc = -1; break;\n"
+			"    }\n"
+			"    return acc;\n"
+			"}\n"
+			"int main(void) {\n"
+			"    int data[6] = {42, -5, 17, 0, 99, 17};\n"
+			"    sort_ints(data, 6);\n"
+			"    binop_fn ops[2] = {op_add, op_mul};\n"
+			"    int sc = (0 && bump(1)) + (1 || bump(2)) + (1 && bump(3));\n"
+			"    int found = -1;\n"
+			"    for (int r = 0; r < 4; ++r) {\n"
+			"        for (int c = 0; c < 4; ++c) {\n"
+			"            if (r * 4 + c == 11) { found = r * 10 + c; goto done; }\n"
+			"        }\n"
+			"    }\n"
+			"done:\n"
+			'    printf("sorted=%d,%d,%d,%d,%d,%d ops=%d,%d cls=%d,%d,%d sc=%d/%d goto=%d\\n",\n'
+			"           data[0], data[1], data[2], data[3], data[4], data[5],\n"
+			"           ops[0](7, 8), ops[1](7, 8), classify(1), classify(2), classify(9),\n"
+			"           sc, side_hits, found);\n"
+			"    return 0;\n"
+			"}\n",
+		),
+		(
+			"c_types_bitfields_unions_align",
+			"#include <stdio.h>\n"
+			"#include <stdalign.h>\n"
+			"#include <stdatomic.h>\n"
+			"struct Bits { signed int s : 5; unsigned int u : 6; int : 0; unsigned int hi : 4; };\n"
+			"union U { int i; unsigned char b[4]; };\n"
+			"struct AlignedRec { alignas(32) int tag; double val; };\n"
+			"static int next_seq(void) { static int cur = 100; cur += 5; return cur; }\n"
+			"static int sum_vla(int n) {\n"
+			"    int buf[n];\n"
+			"    int total = 0;\n"
+			"    for (int i = 0; i < n; ++i) buf[i] = i * i;\n"
+			"    for (int i = 0; i < n; ++i) total += buf[i];\n"
+			"    return total + (int)(sizeof(buf) / sizeof(int));\n"
+			"}\n"
+			"int main(void) {\n"
+			"    struct Bits bf = { .s = -7, .u = 45, .hi = 11 };\n"
+			"    union U u = { .i = 0x01020304 };\n"
+			"    alignas(32) struct AlignedRec rec = { .tag = 9, .val = 2.5 };\n"
+			"    _Atomic int counter = 10;\n"
+			"    int prev = atomic_fetch_add(&counter, 7);\n"
+			"    int exp = 17;\n"
+			"    bool swapped = atomic_compare_exchange_strong(&counter, &exp, 30);\n"
+			"    int emp_arr[3] = {};\n"
+			"    int s1 = next_seq();\n"
+			"    int s2 = next_seq();\n"
+			'    printf("bf=%d,%u,%u u=%u,%u al=%zu/%zu seq=%d,%d vla=%d at=%d,%d,%d emp=%d\\n",\n'
+			"           bf.s, bf.u, bf.hi, (unsigned)u.b[0], (unsigned)u.b[3],\n"
+			"           alignof(struct AlignedRec), (size_t)((unsigned long)&rec % 32),\n"
+			"           s1, s2, sum_vla(6), prev, atomic_load(&counter), (int)swapped,\n"
+			"           emp_arr[0] + emp_arr[2]);\n"
+			"    return 0;\n"
+			"}\n",
+		),
+		(
+			"c_modern_c23_and_wide_abi",
+			"#include <stdio.h>\n"
+			"#include <stdint.h>\n"
+			"#include <stdarg.h>\n"
+			"#include <complex.h>\n"
+			"#include <errno.h>\n"
+			"constexpr int BASE = 12;\n"
+			"static_assert(BASE * 3 == 36, \"constexpr math\");\n"
+			"static const unsigned char embedded[] = {\n"
+			'#embed "parity_payload.bin"\n'
+			"};\n"
+			"static int sum_va(int count, ...) {\n"
+			"    va_list ap, cp;\n"
+			"    va_start(ap, count);\n"
+			"    va_copy(cp, ap);\n"
+			"    int s1 = 0, s2 = 0;\n"
+			"    for (int i = 0; i < count; ++i) s1 += va_arg(ap, int);\n"
+			"    for (int i = 0; i < count; ++i) s2 += va_arg(cp, int);\n"
+			"    va_end(cp);\n"
+			"    va_end(ap);\n"
+			"    return s1 + s2;\n"
+			"}\n"
+			"int main(void) {\n"
+			"    auto x = BASE + 8;\n"
+			"    typeof(x) y = x * 2;\n"
+			"    int gen = _Generic(y, int: 1, double: 2, default: 3);\n"
+			"    int esum = 0;\n"
+			"    for (size_t i = 0; i < sizeof(embedded); ++i) esum += embedded[i];\n"
+			"    __int128 big = ((__int128)1000000000LL) * ((__int128)1000000000LL) + 7;\n"
+			"    long double ld = 1.5L + 2.25L;\n"
+			"    double _Complex z = CMPLX(3.0, 4.0) * CMPLX(1.0, -2.0);\n"
+			"    errno = EAGAIN;\n"
+			'    printf("xy=%d,%d gen=%d emb=%zu/%d i128=%ld ld=%.2Lf z=%.1f,%.1f va=%d e=%d\\n",\n'
+			"           x, y, gen, sizeof(embedded), esum,\n"
+			"           (long)(big - ((__int128)1000000000LL) * ((__int128)1000000000LL)),\n"
+			"           ld, creal(z), cimag(z), sum_va(4, 1, 2, 3, 4), errno);\n"
+			"    return 0;\n"
+			"}\n",
+		),
+	]
+
+	for case_name, source in cases:
+		src_path = work_dir / f"parity_{case_name}.c"
+		creek_bin = work_dir / f"parity_{case_name}_creek"
+		gcc_bin = work_dir / f"parity_{case_name}_gcc"
+		src_path.write_text(source, encoding="utf-8")
+		run_checked([str(CREEK), "--module-root", str(cache_dir), str(src_path), "-o", str(creek_bin)], work_dir, f"creek compile {case_name}")
+		run_checked(["cc", "-std=c23", "-O2", "-Wall", "-Wextra", str(src_path), "-o", str(gcc_bin)], work_dir, f"gcc compile {case_name}")
+		creek_out = run_checked([str(creek_bin)], work_dir, f"run creek {case_name}").stdout
+		gcc_out = run_checked([str(gcc_bin)], work_dir, f"run gcc {case_name}").stdout
+		if creek_out != gcc_out:
+			raise RuntimeError(f"C23 parity mismatch in {case_name}: creek={creek_out!r} vs gcc={gcc_out!r}")
+
+	# Cross-compiler `.o` ABI parity (`creek -c` linked with `cc -std=c23`) across wide, complex, variadic, and relocated const globals.
+	abi_lib = work_dir / "parity_abi_lib.c"
+	abi_obj = work_dir / "parity_abi_lib.o"
+	abi_host = work_dir / "parity_abi_host.c"
+	abi_bin = work_dir / "parity_abi_bin"
+	abi_lib.write_text(
+		"#include <stdarg.h>\n"
+		"#include <complex.h>\n"
+		"static int target_num = 77;\n"
+		"int *const abi_target_ptr = &target_num;\n"
+		"__int128 creek_add128(__int128 a, __int128 b) { return a + b; }\n"
+		"long double creek_fma_ld(long double a, long double b, long double c) { return a * b + c; }\n"
+		"double _Complex creek_mul_cd(double _Complex a, double _Complex b) { return a * b; }\n"
+		"int creek_sum_va(int n, ...) {\n"
+		"    va_list ap;\n"
+		"    va_start(ap, n);\n"
+		"    int sum = 0;\n"
+		"    for (int i = 0; i < n; ++i) sum += va_arg(ap, int);\n"
+		"    va_end(ap);\n"
+		"    return sum;\n"
+		"}\n",
+		encoding="utf-8",
+	)
+	abi_host.write_text(
+		"#include <stdio.h>\n"
+		"#include <complex.h>\n"
+		"extern int *const abi_target_ptr;\n"
+		"extern __int128 creek_add128(__int128 a, __int128 b);\n"
+		"extern long double creek_fma_ld(long double a, long double b, long double c);\n"
+		"extern double _Complex creek_mul_cd(double _Complex a, double _Complex b);\n"
+		"extern int creek_sum_va(int n, ...);\n"
+		"int main(void) {\n"
+		"    __int128 r128 = creek_add128(((__int128)1 << 70) + 5, ((__int128)1 << 70) + 9);\n"
+		"    long double rld = creek_fma_ld(2.5L, 4.0L, 1.25L);\n"
+		"    double _Complex rz = creek_mul_cd(CMPLX(2.0, 3.0), CMPLX(4.0, -1.0));\n"
+		"    int rva = creek_sum_va(5, 10, 20, 30, 40, 50);\n"
+		'    printf("ptr=%d i128=%ld ld=%.2Lf z=%.1f,%.1f va=%d\\n",\n'
+		"           *abi_target_ptr, (long)(r128 - ((__int128)2 << 70)), rld, creal(rz), cimag(rz), rva);\n"
+		"    return 0;\n"
+		"}\n",
+		encoding="utf-8",
+	)
+	run_checked([str(CREEK), "-c", "--module-root", str(cache_dir), str(abi_lib), "-o", str(abi_obj)], work_dir, "creek -c parity_abi_lib")
+	run_checked(["cc", "-std=c23", "-O2", "-Wall", "-Wextra", str(abi_host), str(abi_obj), "-o", str(abi_bin)], work_dir, "link parity_abi with cc")
+	abi_out = run_checked([str(abi_bin)], work_dir, "run parity_abi_bin").stdout
+	if abi_out != "ptr=77 i128=14 ld=11.25 z=11.0,10.0 va=150\n":
+		raise RuntimeError(f"cross-ABI parity mismatch: got {abi_out!r}")
+
+
 def test_bitint_rejected(work_dir):
 	"""Verifies `_BitInt(N)` types and `wb`/`WB` literal suffixes produce explicit compiler errors."""
 	type_case = work_dir / "bitint_type.c"
@@ -781,6 +967,7 @@ def main():
 		("multi_tu_compilation", True),
 		("tier34_macro_promotion", True),
 		("disk_header_cache_and_invalidation", False),
+		("c23_parity_against_gcc", True),
 		("bitint_rejected", False),
 		("cli_modes", False),
 	]
@@ -797,6 +984,7 @@ def main():
 		"multi_tu_compilation": test_multi_tu_compilation,
 		"tier34_macro_promotion": test_tier34_macro_promotion,
 		"disk_header_cache_and_invalidation": test_disk_header_cache_and_invalidation,
+		"c23_parity_against_gcc": test_c23_parity_against_gcc,
 		"bitint_rejected": test_bitint_rejected,
 		"cli_modes": test_cli_modes,
 	}
