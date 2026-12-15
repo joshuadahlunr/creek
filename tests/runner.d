@@ -9,6 +9,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"creek.emit_comptime",
 	"creek.emit_expr",
 	"creek.emit_init",
+	"creek.emit_ns",
 	"creek.emit_state",
 	"creek.emit_stmt",
 	"creek.emit_types",

@@ -68,12 +68,13 @@ enum ParamStage : ubyte {
 	deducedType, /// Deduced compile-time type parameter (`auto type T` -> DOIR `deduced type`).
 }
 
-/// Whether a pointer's pointee carries `volatile` and/or `_Atomic` qualifiers.
+/// Whether a pointer's pointee carries `volatile`, `_Atomic`, and/or `const` qualifiers.
 enum PointerQualifiers : ubyte {
 	none = 0, /// Plain unqualified pointee.
 	volatile_ = 1, /// `volatile T *`
 	atomic_ = 2, /// `_Atomic T *`
 	volatileAtomic = 3, /// `volatile _Atomic T *`
+	const_ = 4, /// `const T *`
 }
 
 /// Whether a `record` type represents a C `struct` or `union`.
@@ -108,10 +109,12 @@ struct CType {
 	PointerQualifiers pointerQuals = PointerQualifiers.none; /// Pointee qualifiers for `TypeKind.pointer`.
 	bool recordComplete = false; /// True once a struct/union definition body has been populated.
 	bool recordEmitting = false; /// True while `emitRecordDoirType` is actively lowering this record's fields.
+	bool isCxxClass = false; /// True when annotated with `[[creek::cxx_class]]` (MSVC `V` vs `U`).
 	bool doirEmitted = false; /// True once any required DOIR type declaration has been emitted.
 	TypeId inner = invalidType; /// Pointee, element, or function return type.
 	size_t arraySize = 0; /// Element count for `TypeKind.array` (`0` for incomplete).
 	size_t recordAlignBytes = 0; /// Explicit minimum record alignment from `alignas(...)`, or `0` for natural.
+	size_t ownerNamespace = 0; /// Owning Creek namespace index (`0` = global root).
 	fp.string.String tagName; /// Optional struct/union tag or type-parameter name; owned.
 	fp.string.String doirName; /// DOIR type identifier (e.g. `"creek.types.c_int"` or `"_ct_ptr_5"`); owned.
 	fp.dynarray.DynamicArray!FieldEntry fields; /// Member fields for `TypeKind.record`; owned.
@@ -528,6 +531,47 @@ void raiseRecordAlignment(ref TypeTable table, TypeId recordId, size_t alignByte
 void markRecordComplete(ref TypeTable table, TypeId recordId) {
 	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
 	table.entries[recordId].recordComplete = true;
+}
+
+/// Records the owning Creek namespace index on `recordId` (`0` = global root).
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Target `TypeKind.record` type id.
+///   namespaceIndex = Index into `EmitState.namespaces`.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "Vec2");
+/// setRecordNamespace(table, rec, 2);
+/// assert(typeOf(table, rec).ownerNamespace == 2);
+/// ---
+void setRecordNamespace(ref TypeTable table, TypeId recordId, size_t namespaceIndex) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
+	table.entries[recordId].ownerNamespace = namespaceIndex;
+}
+
+/// Marks `recordId` as a C++ class (`[[creek::cxx_class]]`) for MSVC `V` vs `U` mangling.
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Target `TypeKind.record` type id.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "Box");
+/// markCxxClass(table, rec);
+/// assert(typeOf(table, rec).isCxxClass);
+/// ---
+void markCxxClass(ref TypeTable table, TypeId recordId) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
+	table.entries[recordId].isCxxClass = true;
 }
 
 /// Looks up field index by `fieldName` inside `recordId`, or returns `fp.pointer.notFound`.

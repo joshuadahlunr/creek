@@ -329,6 +329,59 @@ def test_relocatable_object_abi(work_dir, cache_dir):
 			raise RuntimeError(f"cross-ABI parity mismatch: got {wide_out!r}")
 
 
+def test_cxx_abi_crosslink(work_dir, cache_dir):
+	"""Compiles Creek namespaces, `[[creek::method]]`, `[[creek::cxx_class]]`, and specializations via `-c` under `jit` and `mizu` (`H-Det`) and links directly against host `g++`."""
+	cxx_dir = TESTS_DIR / "creek" / "cxx_abi"
+	jit_obj = work_dir / "cxx_lib_jit.o"
+	mizu_obj = work_dir / "cxx_lib_mizu.o"
+	run_checked(
+		[str(CREEK), "-c", "--comptime-host=jit", "--module-root", str(cache_dir), str(cxx_dir / "cxx_lib.ck"), "-o", str(jit_obj)],
+		work_dir,
+		"compile cxx_lib.ck (jit)",
+	)
+	run_checked(
+		[str(CREEK), "-c", "--comptime-host=mizu", "--module-root", str(cache_dir), str(cxx_dir / "cxx_lib.ck"), "-o", str(mizu_obj)],
+		work_dir,
+		"compile cxx_lib.ck (mizu)",
+	)
+	if jit_obj.read_bytes() != mizu_obj.read_bytes():
+		raise RuntimeError("cxx_lib.o H-Det mismatch between --comptime-host=jit and --comptime-host=mizu")
+
+	nm = shutil.which("nm")
+	if nm is not None:
+		syms = run_checked([nm, str(jit_obj)], work_dir, "nm cxx_lib_jit.o").stdout
+		for expected_sym in (
+			"_ZN4math3addEii",
+			"_ZN4math5inner3subEii",
+			"_ZN4math7counterE",
+			"_ZNK4math4Vec25norm2Ev",
+			"_ZN4math4Vec25scaleEd",
+			"_ZN4math3dotEPKNS_4Vec2ES2_",
+			"_ZNK4math3Box3getEv",
+			"_ZN4math7box_sumEPKNS_3BoxES2_",
+			"_ZN4math4pickIiEET_S1_S1_",
+			"_ZN4math4pickIdEET_S1_S1_",
+			"_ZN4math5add_nILi5EEEii",
+			"plain_c_api",
+			"custom_creek_symbol",
+		):
+			if expected_sym not in syms:
+				raise RuntimeError(f"missing expected C++ ABI symbol {expected_sym!r} in nm output:\n{syms}")
+
+	cxx = shutil.which("g++") or shutil.which("clang++")
+	if cxx is not None:
+		linked = work_dir / "cxx_abi_host_bin"
+		run_checked(
+			[cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", str(cxx_dir / "cxx_host.cpp"), str(jit_obj), "-o", str(linked)],
+			work_dir,
+			"link cxx_host.cpp + cxx_lib_jit.o",
+		)
+		output = run_checked([str(linked)], work_dir, "run cxx_abi_host_bin").stdout
+		expected = "42 42 42 25 100 22 17 42 19 4.5 42 42 1023\n"
+		if output != expected:
+			raise RuntimeError(f"C++ cross-link output mismatch: got {output!r}, expected {expected!r}")
+
+
 def test_cli_modes(work_dir):
 	"""Exercises `-E`, `-D`, `--syntax`, `--std=c23`, `--std=creek`, `__CREEK__` macros, and syntax failure exit codes."""
 	cli_dir = TESTS_DIR / "c23" / "cli"
@@ -365,6 +418,7 @@ def collect_cases():
 	if creek_dir.is_dir():
 		for path in sorted(creek_dir.glob("*.ck")):
 			cases.append((f"creek/{path.name}", lambda work_dir, cache_dir, fixture_path=path: run_single_file_case(fixture_path, work_dir, cache_dir)))
+	cases.append(("creek/cxx_abi_crosslink", lambda work_dir, cache_dir: test_cxx_abi_crosslink(work_dir, cache_dir)))
 	neg_dir = TESTS_DIR / "negative"
 	if neg_dir.is_dir():
 		for path in sorted(list(neg_dir.glob("*.c")) + list(neg_dir.glob("*.ck"))):

@@ -1,6 +1,7 @@
 /// Shared-store DOIR emitter state, scoped C23 symbol tables, lazy `extern` materialization, and `doir/creek.doir` mounting (`CK-Store`, `CK-Library`).
 module creek.emit_state;
 
+static import creek.emit_ns;
 static import creek.syntax.grammar;
 static import creek.types;
 static import doir.core.builders;
@@ -76,6 +77,9 @@ struct SymbolEntry {
 	long constantValue = 0; /// Integer value for `enumConstant` / `comptimeConstant`.
 	double floatConstantValue = 0.0; /// Floating-point value for `comptimeConstant` when `hasFloatConstant`.
 	creek.types.TypeId comptimeTypeVal = creek.types.invalidType; /// Concrete `TypeId` for `comptime type` aliases.
+	creek.types.TypeId methodRecordType = creek.types.invalidType; /// Owning record `TypeId` when annotated with `[[creek::method(TYPE)]]`.
+	creek.types.PointerQualifiers methodQuals = creek.types.PointerQualifiers.none; /// Receiver CV qualifiers copied from 1st runtime param of `[[creek::method(TYPE)]]`.
+	size_t ownerNamespace = 0; /// Owning Creek namespace index (`0` = global root).
 	ecrs.registry.EntityId templateNode = ecrs.registry.invalidEntity; /// CST `function_definition` entity for `typeConstructor` functions.
 	SymbolKind kind = SymbolKind.localSlot; /// Storage and linkage category.
 	ecrs.registry.EntityId moduleBlock = ecrs.registry.invalidEntity; /// Owning header DOIR namespace block, or `invalidEntity` for TU root.
@@ -83,6 +87,8 @@ struct SymbolEntry {
 	bool isUnsignedConstant = false; /// True when `constantValue` is unsigned.
 	bool hasFloatConstant = false; /// True when `floatConstantValue` holds a folded floating-point comptime value.
 	bool isStatic = false; /// True when declared `static` (internal linkage).
+	bool isUnmangled = false; /// True when annotated with `[[creek::unmangled]]`.
+	bool hasCustomLinkName = false; /// True when annotated with `[[creek::link_name("...")]]`.
 	bool isDefined = false; /// True once a function body or global definition has been emitted.
 	bool doirMaterialized = false; /// True once its DOIR declaration has been emitted.
 	bool isVolatile = false; /// True when declared with `volatile`.
@@ -111,11 +117,41 @@ struct ScopeDeferSnap {
 	size_t deferCount = 0; /// Number of `defer` registrations active in that scope at snapshot time.
 }
 
+/// One `namespace alias = target;` binding inside a scope or namespace.
+struct NamespaceAlias {
+	fp.string.String aliasName; /// Local alias identifier; owned.
+	size_t targetNamespace = 0; /// Target namespace index in `EmitState.namespaces`.
+}
+
+/// One `using a::b::sym;` single-name import binding inside a scope or namespace.
+struct UsingBinding {
+	fp.string.String name; /// Imported leaf identifier; owned.
+	size_t targetNamespace = 0; /// Owning namespace index in `EmitState.namespaces`.
+}
+
+/// One Creek namespace (`namespace a::b { ... }`, `CK-Namespace`, `R-Merge`).
+struct NamespaceEntry {
+	fp.string.String name; /// Leaf segment identifier (empty for global root `0`); owned.
+	fp.string.String fullPath; /// Canonical `::`-joined path (empty for global root `0`); owned.
+	fp.string.String doirPath; /// Dot-joined DOIR namespace path (empty for global root `0`); owned.
+	size_t parentIndex = 0; /// Parent namespace index (`0` for root and top-level namespaces).
+	ecrs.registry.EntityId doirBlock = ecrs.registry.invalidEntity; /// DOIR `namespace` block entity.
+	fp.dynarray.DynamicArray!SymbolEntry symbols; /// Declared symbols inside this namespace; owned.
+	fp.dynarray.DynamicArray!TypedefEntry typedefs; /// Typedefs and `using Alias = Type` inside this namespace; owned.
+	fp.dynarray.DynamicArray!TagEntry tags; /// Struct/union/enum tags inside this namespace; owned.
+	fp.dynarray.DynamicArray!NamespaceAlias aliases; /// Namespace aliases declared in this namespace; owned.
+	fp.dynarray.DynamicArray!size_t usedNamespaces; /// `using namespace` directives in this namespace; owned.
+	fp.dynarray.DynamicArray!UsingBinding usingBindings; /// `using a::b::x;` declarations in this namespace; owned.
+}
+
 /// One lexical scope frame (file scope at depth 0, block/function scopes above).
 struct ScopeFrame {
 	fp.dynarray.DynamicArray!SymbolEntry symbols; /// Value and function bindings; owned.
 	fp.dynarray.DynamicArray!TypedefEntry typedefs; /// Typedef bindings; owned.
 	fp.dynarray.DynamicArray!TagEntry tags; /// Struct/union/enum tags; owned.
+	fp.dynarray.DynamicArray!NamespaceAlias nsAliases; /// Local `namespace a = b;` bindings; owned.
+	fp.dynarray.DynamicArray!size_t usedNamespaces; /// Local `using namespace a;` imports; owned.
+	fp.dynarray.DynamicArray!UsingBinding usingBindings; /// Local `using a::b::x;` imports; owned.
 	uint scopeId = 0; /// Unique monotonic identifier for this scope instance.
 	size_t deferCount = 0; /// Number of `defer` statements registered in this lexical scope.
 }
@@ -232,6 +268,8 @@ struct EmitState {
 	doir.core.builders.BlockBuilder typesBlock; /// Top-level TU root block receiving canonical `_c_*` DOIR types.
 	doir.core.builders.BlockBuilder activeBlock; /// Currently active block receiving statements.
 	fp.dynarray.DynamicArray!ScopeFrame scopes; /// Lexical scope stack (index 0 = file scope); owned.
+	fp.dynarray.DynamicArray!NamespaceEntry namespaces; /// Creek namespace table (index 0 = global root); owned.
+	size_t currentNamespace = 0; /// Active namespace index while lowering inside `namespace a::b { ... }`.
 	fp.dynarray.DynamicArray!FieldEntityCache fieldEntities; /// Cached `std.meta.entity_of` declarations; owned.
 	fp.dynarray.DynamicArray!LoopTargets loopStack; /// Enclosing loop/switch break and continue labels; owned.
 	fp.dynarray.DynamicArray!NamedLabel gotoLabels; /// Active function's `goto` label table; owned.
@@ -326,12 +364,54 @@ bool initializeEmitState(ref EmitState state, ref ecrs.context.Context store, re
 	state.typesBlock = rootBlock;
 	state.activeBlock = rootBlock;
 	state.mode = mode;
-	if (!pushScope(state)) {
+	NamespaceEntry rootNs;
+	rootNs.doirBlock = rootBlock.block;
+	if (!fp.dynarray.pushBack(state.namespaces, rootNs) || !pushScope(state)) {
 		free(state);
 		return false;
 	}
 	assert(validateInvariants(state), "initialized emit state satisfies invariants");
 	return true;
+}
+
+/// Returns the DOIR `BlockBuilder` receiving top-level declarations for the active namespace (`state.rootBlock` at global root).
+///
+/// Params:
+///   state = Emitter state.
+///
+/// Returns: Active declaration `BlockBuilder`.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.creek));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(targetDeclBlock(state).block == root.block);
+/// ---
+doir.core.builders.BlockBuilder targetDeclBlock(ref EmitState state) @trusted {
+	if (state.currentNamespace != 0 && state.currentNamespace < fp.dynarray.size(state.namespaces)) {
+		immutable nsBlock = state.namespaces[state.currentNamespace].doirBlock;
+		if (nsBlock != ecrs.registry.invalidEntity)
+			return doir.core.builders.BlockBuilder(state.store, nsBlock);
+	}
+	return state.rootBlock;
 }
 
 /// Releases all owned buffers and scope frames inside `state`.
@@ -350,6 +430,9 @@ void free(ref EmitState state) {
 	foreach (ref frame; fp.dynarray.slice(state.scopes))
 		freeScopeFrame(frame);
 	fp.dynarray.free(state.scopes);
+	foreach (ref entry; fp.dynarray.slice(state.namespaces))
+		freeNamespaceEntry(entry);
+	fp.dynarray.free(state.namespaces);
 	fp.dynarray.free(state.fieldEntities);
 	foreach (ref frame; fp.dynarray.slice(state.loopStack))
 		fp.string.free(frame.labelName);
@@ -477,6 +560,7 @@ bool resetUnitScope(ref EmitState state, size_t unitIndex) {
 		freeScopeFrame(frame);
 	fp.dynarray.clear(state.scopes);
 	state.tuIndex = unitIndex;
+	state.currentNamespace = 0;
 	state.activeBlock = state.rootBlock;
 	state.inFunction = false;
 	state.blockTerminated = false;
@@ -571,8 +655,13 @@ void popScope(ref EmitState state) {
 /// ---
 bool registerTypedef(ref EmitState state, const(char)[] name, creek.types.TypeId typeId, creek.types.PointerQualifiers qualifiers = creek.types.PointerQualifiers.none) {
 	assert(fp.dynarray.size(state.scopes) > 0, "scope stack non-empty");
-	auto frame = &state.scopes[fp.dynarray.size(state.scopes) - 1];
-	foreach (ref item; fp.dynarray.slice(frame.typedefs)) {
+	if (fp.dynarray.size(state.scopes) == 1 && state.currentNamespace != 0 && state.currentNamespace < fp.dynarray.size(state.namespaces))
+		return registerTypedefInto(state, state.namespaces[state.currentNamespace].typedefs, name, typeId, qualifiers);
+	return registerTypedefInto(state, state.scopes[fp.dynarray.size(state.scopes) - 1].typedefs, name, typeId, qualifiers);
+}
+
+private bool registerTypedefInto(ref EmitState state, ref fp.dynarray.DynamicArray!TypedefEntry list, const(char)[] name, creek.types.TypeId typeId, creek.types.PointerQualifiers qualifiers) {
+	foreach (ref item; fp.dynarray.slice(list)) {
 		if (fp.string.slice(item.name) == name) {
 			item.typeId = typeId;
 			item.qualifiers = qualifiers;
@@ -581,7 +670,7 @@ bool registerTypedef(ref EmitState state, const(char)[] name, creek.types.TypeId
 	}
 	const copy = fp.string.clone(name);
 	if (copy.isNull) return failEmit(state, "out of memory registering typedef");
-	if (!fp.dynarray.pushBack(frame.typedefs, TypedefEntry(cast(fp.string.String) copy.get, typeId, qualifiers))) {
+	if (!fp.dynarray.pushBack(list, TypedefEntry(cast(fp.string.String) copy.get, typeId, qualifiers))) {
 		auto owned = cast(fp.string.String) copy.get;
 		fp.string.free(owned);
 		return failEmit(state, "out of memory storing typedef");
@@ -606,12 +695,20 @@ bool registerTypedef(ref EmitState state, const(char)[] name, creek.types.TypeId
 /// assert(lookupTypedef(state, "missing") == creek.types.invalidType);
 /// ---
 creek.types.TypeId lookupTypedef(ref const EmitState state, const(char)[] name) {
+	if (fp.string.contains(name, "::"))
+		return creek.emit_ns.lookupQualifiedTypedef(state, name);
 	immutable depth = fp.dynarray.size(state.scopes);
 	for (size_t index = depth; index > 0; --index) {
 		const frame = &fp.dynarray.slice(state.scopes)[index - 1];
 		foreach (ref item; fp.dynarray.slice(frame.typedefs))
 			if (fp.string.slice(item.name) == name) return item.typeId;
+		if (fp.dynarray.size(frame.usingBindings) > 0 || fp.dynarray.size(frame.usedNamespaces) > 0) {
+			immutable viaUsing = creek.emit_ns.lookupFrameUsingTypedef(state, *frame, name);
+			if (viaUsing != creek.types.invalidType) return viaUsing;
+		}
 	}
+	if (fp.dynarray.size(state.namespaces) > 1)
+		return creek.emit_ns.lookupNamespaceTypedef(state, name);
 	return creek.types.invalidType;
 }
 
@@ -661,8 +758,13 @@ creek.types.PointerQualifiers lookupTypedefQualifiers(ref const EmitState state,
 /// ---
 bool registerTag(ref EmitState state, const(char)[] name, creek.types.TypeId typeId) {
 	assert(fp.dynarray.size(state.scopes) > 0, "scope stack non-empty");
-	auto frame = &state.scopes[fp.dynarray.size(state.scopes) - 1];
-	foreach (ref item; fp.dynarray.slice(frame.tags)) {
+	if (fp.dynarray.size(state.scopes) == 1 && state.currentNamespace != 0 && state.currentNamespace < fp.dynarray.size(state.namespaces))
+		return registerTagInto(state, state.namespaces[state.currentNamespace].tags, name, typeId);
+	return registerTagInto(state, state.scopes[fp.dynarray.size(state.scopes) - 1].tags, name, typeId);
+}
+
+private bool registerTagInto(ref EmitState state, ref fp.dynarray.DynamicArray!TagEntry list, const(char)[] name, creek.types.TypeId typeId) {
+	foreach (ref item; fp.dynarray.slice(list)) {
 		if (fp.string.slice(item.name) == name) {
 			item.typeId = typeId;
 			return true;
@@ -670,7 +772,7 @@ bool registerTag(ref EmitState state, const(char)[] name, creek.types.TypeId typ
 	}
 	const copy = fp.string.clone(name);
 	if (copy.isNull) return failEmit(state, "out of memory registering tag");
-	if (!fp.dynarray.pushBack(frame.tags, TagEntry(cast(fp.string.String) copy.get, typeId))) {
+	if (!fp.dynarray.pushBack(list, TagEntry(cast(fp.string.String) copy.get, typeId))) {
 		auto owned = cast(fp.string.String) copy.get;
 		fp.string.free(owned);
 		return failEmit(state, "out of memory storing tag");
@@ -695,12 +797,20 @@ bool registerTag(ref EmitState state, const(char)[] name, creek.types.TypeId typ
 /// assert(lookupTag(state, "None") == creek.types.invalidType);
 /// ---
 creek.types.TypeId lookupTag(ref const EmitState state, const(char)[] name) {
+	if (fp.string.contains(name, "::"))
+		return creek.emit_ns.lookupQualifiedTag(state, name);
 	immutable depth = fp.dynarray.size(state.scopes);
 	for (size_t index = depth; index > 0; --index) {
 		const frame = &fp.dynarray.slice(state.scopes)[index - 1];
 		foreach (ref item; fp.dynarray.slice(frame.tags))
 			if (fp.string.slice(item.name) == name) return item.typeId;
+		if (fp.dynarray.size(frame.usingBindings) > 0 || fp.dynarray.size(frame.usedNamespaces) > 0) {
+			immutable viaUsing = creek.emit_ns.lookupFrameUsingTag(state, *frame, name);
+			if (viaUsing != creek.types.invalidType) return viaUsing;
+		}
 	}
+	if (fp.dynarray.size(state.namespaces) > 1)
+		return creek.emit_ns.lookupNamespaceTag(state, name);
 	return creek.types.invalidType;
 }
 
@@ -724,28 +834,34 @@ creek.types.TypeId lookupTag(ref const EmitState state, const(char)[] name) {
 /// ---
 SymbolEntry* registerSymbol(ref EmitState state, ref SymbolEntry entry) {
 	assert(fp.dynarray.size(state.scopes) > 0, "scope stack non-empty");
-	auto frame = &state.scopes[fp.dynarray.size(state.scopes) - 1];
+	if (fp.dynarray.size(state.scopes) == 1 && state.currentNamespace != 0 && state.currentNamespace < fp.dynarray.size(state.namespaces)) {
+		entry.ownerNamespace = state.currentNamespace;
+		return registerSymbolInto(state, state.namespaces[state.currentNamespace].symbols, entry);
+	}
+	return registerSymbolInto(state, state.scopes[fp.dynarray.size(state.scopes) - 1].symbols, entry);
+}
+
+private SymbolEntry* registerSymbolInto(ref EmitState state, ref fp.dynarray.DynamicArray!SymbolEntry list, ref SymbolEntry entry) {
 	const nameSlice = fp.string.slice(entry.name);
-	foreach (index, ref existing; fp.dynarray.slice(frame.symbols)) {
+	foreach (index, ref existing; fp.dynarray.slice(list)) {
 		if (fp.string.slice(existing.name) == nameSlice) {
-			// Preserve an already-materialized extern or defined prototype when redeclared identically.
 			if (existing.doirMaterialized && !entry.doirMaterialized && !entry.isDefined) {
 				freeSymbolEntry(entry);
-				return &frame.symbols[index];
+				return &list[index];
 			}
 			freeSymbolEntry(existing);
-			frame.symbols[index] = entry;
+			list[index] = entry;
 			entry = SymbolEntry.init;
-			return &frame.symbols[index];
+			return &list[index];
 		}
 	}
-	if (!fp.dynarray.pushBack(frame.symbols, entry)) {
+	if (!fp.dynarray.pushBack(list, entry)) {
 		freeSymbolEntry(entry);
 		cast(void) failEmit(state, "out of memory registering symbol");
 		return null;
 	}
 	entry = SymbolEntry.init;
-	return &frame.symbols[fp.dynarray.size(frame.symbols) - 1];
+	return &list[fp.dynarray.size(list) - 1];
 }
 
 /// Looks up value or function symbol `name` from innermost scope outward.
@@ -764,12 +880,24 @@ SymbolEntry* registerSymbol(ref EmitState state, ref SymbolEntry entry) {
 /// assert(lookupSymbol(state, "unknown") is null);
 /// ---
 SymbolEntry* lookupSymbol(ref EmitState state, const(char)[] name) {
+	if (fp.string.contains(name, "::"))
+		return creek.emit_ns.lookupQualifiedSymbol(state, name);
 	immutable depth = fp.dynarray.size(state.scopes);
 	for (size_t index = depth; index > 0; --index) {
 		auto frame = &state.scopes[index - 1];
 		foreach (symIndex, ref item; fp.dynarray.slice(frame.symbols))
 			if (fp.string.slice(item.name) == name) return &frame.symbols[symIndex];
+		if (fp.dynarray.size(frame.usingBindings) > 0 || fp.dynarray.size(frame.usedNamespaces) > 0) {
+			auto viaUsing = creek.emit_ns.lookupFrameUsingSymbol(state, *frame, name);
+			if (viaUsing !is null || state.failed) return viaUsing;
+		}
+		if (index == 1 && state.currentNamespace != 0) {
+			auto inNs = creek.emit_ns.lookupNamespaceSymbol(state, name);
+			if (inNs !is null || state.failed) return inNs;
+		}
 	}
+	if (fp.dynarray.size(state.namespaces) > 1 && state.currentNamespace == 0)
+		return creek.emit_ns.lookupNamespaceSymbol(state, name);
 	return null;
 }
 
@@ -1101,32 +1229,49 @@ bool materializeExternSymbol(ref EmitState state, ref SymbolEntry symbol) {
 	immutable doirTypeName = creek.types.ensureDoirType(*state.types, targetType, state.typesBlock, *state.strings);
 	if (doirTypeName == doir.core.strings.refused) return failEmit(state, "out of memory emitting extern type");
 
+	immutable inNamespace = symbol.moduleBlock == ecrs.registry.invalidEntity
+		&& symbol.ownerNamespace != 0
+		&& symbol.ownerNamespace < fp.dynarray.size(state.namespaces);
 	auto targetBlock = symbol.moduleBlock != ecrs.registry.invalidEntity
 		? doir.core.builders.BlockBuilder(state.store, symbol.moduleBlock)
-		: state.rootBlock;
-	const localNameText = symbol.moduleBlock != ecrs.registry.invalidEntity
+		: (inNamespace
+			? doir.core.builders.BlockBuilder(state.store, state.namespaces[symbol.ownerNamespace].doirBlock)
+			: state.rootBlock);
+	const localNameText = (symbol.moduleBlock != ecrs.registry.invalidEntity || inNamespace)
 		? fp.string.slice(symbol.name)
 		: (fp.string.size(symbol.doirName) > 0 ? fp.string.slice(symbol.doirName) : fp.string.slice(symbol.name));
+	const dedupKey = fp.string.size(symbol.doirName) > 0 ? fp.string.slice(symbol.doirName) : fp.string.slice(symbol.name);
 	if (symbol.moduleBlock == ecrs.registry.invalidEntity) {
-		if (isDefinedAcrossUnits(state, localNameText) || isMaterializedExtern(state, localNameText)) {
+		if (isDefinedAcrossUnits(state, dedupKey) || isMaterializedExtern(state, dedupKey)) {
 			symbol.doirMaterialized = true;
 			return true;
 		}
-		const copy = fp.string.clone(localNameText);
-		if (copy.isNull || !fp.dynarray.pushBack(state.materializedExterns, cast(fp.string.String) copy.get)) {
-			if (!copy.isNull) { auto owned = cast(fp.string.String) copy.get; fp.string.free(owned); }
-			return failEmit(state, "out of memory recording materialized extern");
-		}
+		if (!recordMaterializedExtern(state, dedupKey)) return false;
 	}
 	immutable symId = doir.core.strings.intern(*state.strings, localNameText);
 	immutable declEntity = doir.core.builders.pushValueless(targetBlock, symId, doirTypeName);
 	if (declEntity == ecrs.registry.invalidEntity)
 		return failEmit(state, "out of memory emitting extern declaration");
-	if (symbol.moduleBlock != ecrs.registry.invalidEntity) {
-		if (!doir.core.builders.addFlags(*state.store, declEntity, doir.core.components.ast.Flags.Export))
-			return failEmit(state, "out of memory marking header export flag");
-	}
+	if ((symbol.moduleBlock != ecrs.registry.invalidEntity || inNamespace)
+		&& !doir.core.builders.addFlags(*state.store, declEntity, doir.core.components.ast.Flags.Export))
+		return failEmit(state, "out of memory marking export flag on extern declaration");
 
+	if (!attachExternMetadata(state, targetBlock, symbol, symId, doirTypeName, localNameText, dedupKey, inNamespace))
+		return false;
+	symbol.doirMaterialized = true;
+	return true;
+}
+
+private bool recordMaterializedExtern(ref EmitState state, const(char)[] dedupKey) {
+	const copy = fp.string.clone(dedupKey);
+	if (copy.isNull || !fp.dynarray.pushBack(state.materializedExterns, cast(fp.string.String) copy.get)) {
+		if (!copy.isNull) { auto owned = cast(fp.string.String) copy.get; fp.string.free(owned); }
+		return failEmit(state, "out of memory recording materialized extern");
+	}
+	return true;
+}
+
+private bool attachExternMetadata(ref EmitState state, doir.core.builders.BlockBuilder targetBlock, ref const SymbolEntry symbol, doir.core.strings.StringId symId, doir.core.strings.StringId doirTypeName, const(char)[] localNameText, const(char)[] dedupKey, bool inNamespace) {
 	if (symbol.kind == SymbolKind.externGlobal && symbol.isThreadLocal) {
 		immutable tlsCallee = doir.core.strings.intern(*state.strings, "std.static.thread_local");
 		immutable doir.core.strings.StringId[1] tlsArgs = [symId];
@@ -1143,8 +1288,16 @@ bool materializeExternSymbol(ref EmitState state, ref SymbolEntry symbol) {
 		immutable doir.core.strings.StringId[2] renameArgs = [symId, linkLitName];
 		if (doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, doirTypeName, renameCallee, renameArgs[]) == ecrs.registry.invalidEntity)
 			return failEmit(state, "out of memory emitting set_symbol_name");
+	} else if (symbol.moduleBlock == ecrs.registry.invalidEntity && !symbol.isUnmangled
+		&& (inNamespace || symbol.methodRecordType != creek.types.invalidType)) {
+		creek.emit_ns.DeclAttrInfo synthAttrs;
+		immutable qualRef = doir.core.strings.intern(*state.strings, dedupKey);
+		immutable entKind = symbol.kind == SymbolKind.externGlobal
+			? creek.emit_ns.MangleEntityKind.variable_
+			: creek.emit_ns.MangleEntityKind.function_;
+		if (!creek.emit_ns.applyCxxSymbolMangling(state, qualRef, doirTypeName, fp.string.slice(symbol.name), symbol.typeId, symbol.ownerNamespace, symbol.methodRecordType, symbol.methodQuals, synthAttrs, entKind))
+			return false;
 	}
-
 	if (state.mode == EmitMode.executable || (state.mode == EmitMode.headerModule && state.bindHeaderExternsToLibc)) {
 		immutable libId = doir.core.strings.intern(*state.strings, "_creek_libc");
 		immutable loadHook = symbol.kind == SymbolKind.externGlobal
@@ -1154,7 +1307,6 @@ bool materializeExternSymbol(ref EmitState state, ref SymbolEntry symbol) {
 		if (doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, doirTypeName, loadHook, loadArgs[]) == ecrs.registry.invalidEntity)
 			return failEmit(state, "out of memory emitting load_from_library");
 	}
-	symbol.doirMaterialized = true;
 	return true;
 }
 
@@ -2293,6 +2445,35 @@ private void freeScopeFrame(ref ScopeFrame frame) {
 	foreach (ref item; fp.dynarray.slice(frame.tags))
 		fp.string.free(item.name);
 	fp.dynarray.free(frame.tags);
+	foreach (ref item; fp.dynarray.slice(frame.nsAliases))
+		fp.string.free(item.aliasName);
+	fp.dynarray.free(frame.nsAliases);
+	fp.dynarray.free(frame.usedNamespaces);
+	foreach (ref item; fp.dynarray.slice(frame.usingBindings))
+		fp.string.free(item.name);
+	fp.dynarray.free(frame.usingBindings);
+}
+
+private void freeNamespaceEntry(ref NamespaceEntry entry) {
+	fp.string.free(entry.name);
+	fp.string.free(entry.fullPath);
+	fp.string.free(entry.doirPath);
+	foreach (ref item; fp.dynarray.slice(entry.symbols))
+		freeSymbolEntry(item);
+	fp.dynarray.free(entry.symbols);
+	foreach (ref item; fp.dynarray.slice(entry.typedefs))
+		fp.string.free(item.name);
+	fp.dynarray.free(entry.typedefs);
+	foreach (ref item; fp.dynarray.slice(entry.tags))
+		fp.string.free(item.name);
+	fp.dynarray.free(entry.tags);
+	foreach (ref item; fp.dynarray.slice(entry.aliases))
+		fp.string.free(item.aliasName);
+	fp.dynarray.free(entry.aliases);
+	fp.dynarray.free(entry.usedNamespaces);
+	foreach (ref item; fp.dynarray.slice(entry.usingBindings))
+		fp.string.free(item.name);
+	fp.dynarray.free(entry.usingBindings);
 }
 
 private bool cloneSymbolEntry(ref const SymbolEntry source, ref SymbolEntry destination) {

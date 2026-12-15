@@ -3,6 +3,7 @@ module creek.emit_expr;
 
 static import creek.emit_comptime;
 static import creek.emit_init;
+static import creek.emit_ns;
 static import creek.emit_state;
 static import creek.emit_stmt;
 static import creek.emit_types;
@@ -335,10 +336,30 @@ private creek.emit_state.EmittedValue emitStringNode(ref creek.emit_state.EmitSt
 	return creek.emit_state.EmittedValue(name, charPtr, false, false, name != doir.core.strings.refused);
 }
 
+private creek.emit_state.EmittedValue emitComptimeSymbolValue(ref creek.emit_state.EmitState state, ref const creek.emit_state.SymbolEntry sym, const(char)[] resolvedDoirName) {
+	if (resolvedDoirName.length > 0) {
+		immutable refId = doir.core.strings.intern(*state.strings, resolvedDoirName);
+		if (state.emitPureComptime)
+			return creek.emit_state.EmittedValue(refId, sym.typeId, false, false, true);
+		immutable doirType = creek.emit_state.emitTypeName(state, sym.typeId);
+		immutable runtimeVal = creek.emit_state.emitUnaryCall(state, doirType, "std.comptime_to_runtime", refId);
+		return creek.emit_state.EmittedValue(runtimeVal, sym.typeId, false, false, runtimeVal != doir.core.strings.refused);
+	}
+	if (sym.hasFloatConstant) {
+		immutable fName = creek.emit_state.emitRuntimeFloat(state, sym.typeId, sym.floatConstantValue);
+		return creek.emit_state.EmittedValue(fName, sym.typeId, false, false, fName != doir.core.strings.refused);
+	}
+	immutable isNeg = !sym.isUnsignedConstant && sym.constantValue < 0;
+	immutable magnitude = isNeg ? (0UL - cast(ulong) sym.constantValue) : cast(ulong) sym.constantValue;
+	immutable valName = creek.emit_state.emitRuntimeInteger(state, sym.typeId, magnitude, isNeg ? creek.emit_state.SignKind.negative : creek.emit_state.SignKind.positive);
+	return creek.emit_state.EmittedValue(valName, sym.typeId, false, false, valName != doir.core.strings.refused);
+}
+
 private creek.emit_state.EmittedValue emitIdentifierRef(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node) {
 	const name = creek.emit_types.extractIdentifierText(state, node);
 	auto sym = creek.emit_state.lookupSymbol(state, name);
 	if (sym is null) {
+		if (state.failed) return creek.emit_state.EmittedValue.init;
 		fp.string.String message;
 		scope(exit) fp.string.free(message);
 		cast(void) fp.string.append(message, "undeclared identifier `", name, "`");
@@ -348,51 +369,20 @@ private creek.emit_state.EmittedValue emitIdentifierRef(ref creek.emit_state.Emi
 	const resolvedDoirName = (sym.moduleBlock != ecrs.registry.invalidEntity && sym.moduleBlock == state.rootBlock.block)
 		? fp.string.slice(sym.name)
 		: fp.string.slice(sym.doirName);
-	if (sym.kind == creek.emit_state.SymbolKind.comptimeParam) {
-		immutable refId = doir.core.strings.intern(*state.strings, resolvedDoirName);
-		if (state.emitPureComptime)
-			return creek.emit_state.EmittedValue(refId, sym.typeId, false, false, true);
-		immutable doirType = creek.emit_state.emitTypeName(state, sym.typeId);
-		immutable runtimeVal = creek.emit_state.emitUnaryCall(state, doirType, "std.comptime_to_runtime", refId);
-		return creek.emit_state.EmittedValue(runtimeVal, sym.typeId, false, false, runtimeVal != doir.core.strings.refused);
-	}
-	if (sym.kind == creek.emit_state.SymbolKind.enumConstant || sym.kind == creek.emit_state.SymbolKind.comptimeConstant) {
-		if (resolvedDoirName.length > 0) {
-			immutable refId = doir.core.strings.intern(*state.strings, resolvedDoirName);
-			if (state.emitPureComptime)
-				return creek.emit_state.EmittedValue(refId, sym.typeId, false, false, true);
-			immutable doirType = creek.emit_state.emitTypeName(state, sym.typeId);
-			immutable runtimeVal = creek.emit_state.emitUnaryCall(state, doirType, "std.comptime_to_runtime", refId);
-			return creek.emit_state.EmittedValue(runtimeVal, sym.typeId, false, false, runtimeVal != doir.core.strings.refused);
-		}
-		if (sym.hasFloatConstant) {
-			immutable fName = creek.emit_state.emitRuntimeFloat(state, sym.typeId, sym.floatConstantValue);
-			return creek.emit_state.EmittedValue(fName, sym.typeId, false, false, fName != doir.core.strings.refused);
-		}
-		immutable isNeg = !sym.isUnsignedConstant && sym.constantValue < 0;
-		immutable magnitude = isNeg ? (0UL - cast(ulong) sym.constantValue) : cast(ulong) sym.constantValue;
-		immutable valName = creek.emit_state.emitRuntimeInteger(state, sym.typeId, magnitude, isNeg ? creek.emit_state.SignKind.negative : creek.emit_state.SignKind.positive);
-		return creek.emit_state.EmittedValue(valName, sym.typeId, false, false, valName != doir.core.strings.refused);
-	}
+	if (sym.kind == creek.emit_state.SymbolKind.comptimeParam || sym.kind == creek.emit_state.SymbolKind.enumConstant || sym.kind == creek.emit_state.SymbolKind.comptimeConstant)
+		return emitComptimeSymbolValue(state, *sym, resolvedDoirName);
 	if (sym.kind == creek.emit_state.SymbolKind.localSlot) {
-		if (state.inComptimeExpr) {
-			immutable symDepth = creek.emit_state.lookupSymbolScopeDepth(state, name);
-			if (symDepth < state.comptimeScopeFloor) {
-				cast(void) creek.emit_state.failEmit(state, "cannot reference runtime variable inside `comptime`");
-				return creek.emit_state.EmittedValue.init;
-			}
+		if (state.inComptimeExpr && creek.emit_state.lookupSymbolScopeDepth(state, name) < state.comptimeScopeFloor) {
+			cast(void) creek.emit_state.failEmit(state, "cannot reference runtime variable inside `comptime`");
+			return creek.emit_state.EmittedValue.init;
 		}
 		immutable slotId = doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
 		return creek.emit_state.EmittedValue(slotId, sym.typeId, true, false, true, sym.isVolatile, sym.isAtomic);
 	}
 	if (sym.kind == creek.emit_state.SymbolKind.globalSlot || sym.kind == creek.emit_state.SymbolKind.externGlobal) {
 		if (state.inComptimeExpr) {
-			if (sym.hasConstexprValue) {
-				immutable isNeg = !sym.isUnsignedConstant && sym.constantValue < 0;
-				immutable magnitude = isNeg ? (0UL - cast(ulong) sym.constantValue) : cast(ulong) sym.constantValue;
-				immutable valName = creek.emit_state.emitRuntimeInteger(state, sym.typeId, magnitude, isNeg ? creek.emit_state.SignKind.negative : creek.emit_state.SignKind.positive);
-				return creek.emit_state.EmittedValue(valName, sym.typeId, false, false, valName != doir.core.strings.refused);
-			}
+			if (sym.hasConstexprValue)
+				return emitComptimeSymbolValue(state, *sym, null);
 			cast(void) creek.emit_state.failEmit(state, "cannot reference mutable runtime global inside `comptime`");
 			return creek.emit_state.EmittedValue.init;
 		}
@@ -443,13 +433,41 @@ private creek.emit_state.EmittedValue emitPostfix(ref creek.emit_state.EmitState
 		current = emitExpression(state, children[0], depth);
 		if (!current.valid) return current;
 	}
-	foreach (suffix; children[suffixStart .. $]) {
+	size_t index = suffixStart;
+	while (index < children.length) {
+		immutable suffix = children[index];
 		const text = creek.emit_types.cstTrimmedText(state, suffix);
-		if (text.length == 0) continue;
-		if (text[0] == '(') current = emitCall(state, current, suffix, depth + 1);
-		else if (text[0] == '[') current = emitSubscript(state, current, suffix, depth + 1);
-		else if (text[0] == '.' || fp.string.startsWith(text, "->")) current = emitMemberAccess(state, current, suffix, text[0] == '-');
-		else if (text == "++" || text == "--") current = emitIncDec(state, current, text == "++", false);
+		if (text.length == 0) { ++index; continue; }
+		if (text[0] == '(') {
+			current = emitCall(state, current, suffix, depth + 1);
+			++index;
+		} else if (text[0] == '[') {
+			current = emitSubscript(state, current, suffix, depth + 1);
+			++index;
+		} else if (text[0] == '.' || fp.string.startsWith(text, "->")) {
+			if (index + 1 < children.length) {
+				const nextText = creek.emit_types.cstTrimmedText(state, children[index + 1]);
+				if (nextText.length > 0 && nextText[0] == '(') {
+					creek.emit_state.EmittedValue ufcsResult;
+					immutable accessKind = text[0] == '-' ? creek.emit_ns.MemberAccessKind.arrow : creek.emit_ns.MemberAccessKind.dot;
+					immutable outcome = creek.emit_ns.tryEmitUfcsCall(state, current, suffix, children[index + 1], accessKind, depth + 1, ufcsResult);
+					if (outcome == creek.emit_ns.UfcsOutcome.matched) {
+						current = ufcsResult;
+						index += 2;
+						continue;
+					}
+					if (outcome == creek.emit_ns.UfcsOutcome.failed)
+						return creek.emit_state.EmittedValue.init;
+				}
+			}
+			current = emitMemberAccess(state, current, suffix, text[0] == '-');
+			++index;
+		} else if (text == "++" || text == "--") {
+			current = emitIncDec(state, current, text == "++", false);
+			++index;
+		} else {
+			++index;
+		}
 		if (!current.valid) return current;
 	}
 	return current;

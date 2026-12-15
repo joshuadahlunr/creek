@@ -67,10 +67,10 @@ standalone_type_definition <-
 	)
 
 struct_or_union_definition <-
-	struct_or_union attribute_specifier_seq? qualified_identifier? '{' _ member_declaration* '}' _ attribute_specifier_seq?
+	struct_or_union attribute_specifier_seq? qualified_identifier? '{' _ member_declaration* '}' _
 
 enum_definition <-
-	kw_enum attribute_specifier_seq? qualified_identifier? enum_type_specifier? '{' _ enumerator_list (',' _)? '}' _ attribute_specifier_seq?
+	kw_enum attribute_specifier_seq? qualified_identifier? enum_type_specifier? '{' _ enumerator_list (',' _)? '}' _
 
 @braces
 matching_braces <-

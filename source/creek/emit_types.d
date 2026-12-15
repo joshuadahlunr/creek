@@ -3,6 +3,7 @@ module creek.emit_types;
 
 static import creek.comptime_eval;
 static import creek.emit_comptime;
+static import creek.emit_ns;
 static import creek.emit_state;
 static import creek.syntax.grammar;
 static import creek.types;
@@ -69,6 +70,7 @@ creek.types.PointerQualifiers specQualifiers(ref const DeclSpecResult spec) @saf
 	ubyte bits = 0;
 	if (spec.isVolatile) bits |= cast(ubyte) creek.types.PointerQualifiers.volatile_;
 	if (spec.isAtomic) bits |= cast(ubyte) creek.types.PointerQualifiers.atomic_;
+	if (spec.isConst) bits |= cast(ubyte) creek.types.PointerQualifiers.const_;
 	return cast(creek.types.PointerQualifiers) bits;
 }
 
@@ -445,11 +447,18 @@ struct ControlBodyAnalysis {
 creek.types.TypeId resolveStandaloneTypeDef(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth = 0) @trusted {
 	if (depth >= creek.emit_state.maxEmitDepth || node == ecrs.registry.invalidEntity)
 		return creek.types.invalidType;
+	creek.emit_ns.DeclAttrInfo attrs;
+	scope(exit) creek.emit_ns.freeDeclAttrInfo(attrs);
+	creek.emit_ns.extractDeclAttrs(state, node, attrs);
 	const rules = &state.grammar.rules;
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
 		immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
-		if (childRule == rules.structOrUnionDefinition || childRule == rules.structOrUnionSpecifier)
-			return resolveRecordSpecifier(state, child, depth + 1);
+		if (childRule == rules.structOrUnionDefinition || childRule == rules.structOrUnionSpecifier) {
+			immutable recId = resolveRecordSpecifier(state, child, depth + 1);
+			if (recId != creek.types.invalidType && attrs.isCxxClass)
+				creek.types.markCxxClass(*state.types, recId);
+			return recId;
+		}
 		if (childRule == rules.enumDefinition || childRule == rules.enumSpecifier)
 			return resolveEnumSpecifier(state, child, depth + 1);
 	}
@@ -1769,14 +1778,20 @@ creek.types.TypeId resolveRecordSpecifier(ref creek.emit_state.EmitState state, 
 		else if (childRule == rules.qualifiedIdentifier)
 			tagName = extractIdentifierText(state, child);
 	}
+	creek.emit_ns.DeclAttrInfo attrs;
+	scope(exit) creek.emit_ns.freeDeclAttrInfo(attrs);
+	creek.emit_ns.extractDeclAttrs(state, node, attrs);
 	creek.types.TypeId recordId = creek.types.invalidType;
 	if (tagName.length > 0) recordId = creek.emit_state.lookupTag(state, tagName);
 	if (recordId == creek.types.invalidType) {
 		recordId = creek.types.createRecord(*state.types, kind, tagName);
 		if (recordId == creek.types.invalidType) return creek.types.invalidType;
+		creek.types.setRecordNamespace(*state.types, recordId, state.currentNamespace);
 		if (tagName.length > 0 && !creek.emit_state.registerTag(state, tagName, recordId))
 			return creek.types.invalidType;
 	}
+	if (attrs.isCxxClass)
+		creek.types.markCxxClass(*state.types, recordId);
 	if (!hasBody || creek.types.typeOf(*state.types, recordId).recordComplete)
 		return recordId;
 
@@ -1972,6 +1987,8 @@ private creek.types.TypeId applyPointerStars(ref creek.emit_state.EmitState stat
 				pendingQuals = cast(creek.types.PointerQualifiers) (cast(ubyte) pendingQuals | cast(ubyte) creek.types.PointerQualifiers.volatile_);
 			else if (word == "_Atomic")
 				pendingQuals = cast(creek.types.PointerQualifiers) (cast(ubyte) pendingQuals | cast(ubyte) creek.types.PointerQualifiers.atomic_);
+			else if (word == "const" || word == "__const" || word == "__const__")
+				pendingQuals = cast(creek.types.PointerQualifiers) (cast(ubyte) pendingQuals | cast(ubyte) creek.types.PointerQualifiers.const_);
 		} else {
 			++cursor;
 		}
@@ -2599,9 +2616,11 @@ private creek.types.TypeId inferPostfixType(ref creek.emit_state.EmitState state
 	}
 	creek.types.TypeId current = inferExpressionType(state, children[0], depth);
 	if (current == creek.types.invalidType) return creek.types.invalidType;
-	foreach (suffix; children[1 .. $]) {
+	size_t index = 1;
+	while (index < children.length) {
+		immutable suffix = children[index];
 		const text = cstTrimmedText(state, suffix);
-		if (text.length == 0) continue;
+		if (text.length == 0) { ++index; continue; }
 		if (text[0] == '(') {
 			if (creek.types.typeOf(*state.types, current).kind == creek.types.TypeKind.pointer)
 				current = creek.types.typeOf(*state.types, current).inner;
@@ -2611,12 +2630,23 @@ private creek.types.TypeId inferPostfixType(ref creek.emit_state.EmitState state
 				current = creek.emit_comptime.inferParameterizedCallType(state, current, suffix, depth + 1);
 			else
 				current = creek.types.typeOf(*state.types, current).inner;
+			++index;
 		} else if (text[0] == '[') {
 			current = decayType(*state.types, current);
 			if (creek.types.typeOf(*state.types, current).kind != creek.types.TypeKind.pointer)
 				return creek.types.invalidType;
 			current = creek.types.typeOf(*state.types, current).inner;
+			++index;
 		} else if (text[0] == '.' || fp.string.startsWith(text, "->")) {
+			if (index + 1 < children.length && cstTrimmedText(state, children[index + 1]).length > 0 && cstTrimmedText(state, children[index + 1])[0] == '(') {
+				immutable accessKind = text[0] == '-' ? creek.emit_ns.MemberAccessKind.arrow : creek.emit_ns.MemberAccessKind.dot;
+				immutable ufcsType = creek.emit_ns.tryInferUfcsCallType(state, current, suffix, children[index + 1], accessKind, depth + 1);
+				if (ufcsType != creek.types.invalidType) {
+					current = ufcsType;
+					index += 2;
+					continue;
+				}
+			}
 			creek.types.TypeId recId = current;
 			if (text[0] == '-') {
 				recId = decayType(*state.types, recId);
@@ -2627,6 +2657,9 @@ private creek.types.TypeId inferPostfixType(ref creek.emit_state.EmitState state
 			immutable fieldIndex = creek.types.findField(*state.types, recId, extractIdentifierText(state, identNode));
 			if (fieldIndex == fp.pointer.notFound) return creek.types.invalidType;
 			current = creek.types.typeOf(*state.types, recId).fields[fieldIndex].fieldType;
+			++index;
+		} else {
+			++index;
 		}
 	}
 	return current;
