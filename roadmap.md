@@ -42,7 +42,7 @@ This roadmap sequences Creek using a walking-skeleton-first strategy: stand up a
 
 - **Goal:** Support the full ISO C23 language and serialize promoted header modules to DOIR's on-disk `.bin.doir` cache.
 - **Deliverables:**
-  - Full C23 declarators and types: multidimensional arrays, VLAs, function pointers, bitfields, `_BitInt(N)`, `long double` (`f80`) and `_Complex` (via DOIR Gap 5), `alignas`/`alignof` (via DOIR Gap 4), `_Atomic`, `volatile`, `thread_local`, `static` locals, and static data relocations / `freeze_read_only` (via DOIR Gap 1).
+  - Full C23 declarators and types: multidimensional arrays, VLAs, function pointers, bitfields, `long double` (`f80`) and `_Complex` (via DOIR Gap 5), `alignas`/`alignof` (via DOIR Gap 4), `_Atomic`, `volatile`, `thread_local`, `static` locals, and static data relocations / `freeze_read_only` (via DOIR Gap 1). Arbitrary-precision `_BitInt(N)` integers remain an explicit compiler error for now.
   - Full C23 initializers (designated, nested, compound literals, empty `{}`), `switch`/`goto`/`do-while`, `constexpr`, `auto`, `typeof`/`typeof_unqual`, `_Generic`, `static_assert`, `#embed`, and multi-TU linking.
   - On-disk two-tier `.bin.doir` + `HeaderMacros` sidecar caching under DOIR's `--module-root` (`doir.module_cache`) for promoted C headers.
   - Tier 3/4 automatic macro promotion (pure expression function-like macros, `INT*_C` suffix macros, runtime accessors, and `comptime type`-taking macros).

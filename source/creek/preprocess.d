@@ -37,6 +37,12 @@ enum string builtinStdbool = import("stdbool.h");
 enum string builtinLimits = import("limits.h");
 /// Embedded `<float.h>` builtin header.
 enum string builtinFloat = import("float.h");
+/// Embedded `<stdalign.h>` builtin header.
+enum string builtinStdalign = import("stdalign.h");
+/// Embedded `<stdatomic.h>` builtin header.
+enum string builtinStdatomic = import("stdatomic.h");
+/// Embedded `<complex.h>` builtin wrapper ensuring C23 `CMPLX`/`CMPLXF`/`CMPLXL`.
+enum string builtinComplex = import("complex.h");
 
 /// Classification of a header file's top-level include guard for opportunistic module promotion (`PP-Headers`).
 enum IncludeGuardKind : ubyte {
@@ -253,6 +259,9 @@ const(char)[] lookupBuiltinHeader(const(char)[] headerName) @safe {
 	if (headerName == "stdbool.h") return builtinStdbool;
 	if (headerName == "limits.h") return builtinLimits;
 	if (headerName == "float.h") return builtinFloat;
+	if (headerName == "stdalign.h") return builtinStdalign;
+	if (headerName == "stdatomic.h") return builtinStdatomic;
+	if (headerName == "complex.h") return builtinComplex;
 	return null;
 }
 

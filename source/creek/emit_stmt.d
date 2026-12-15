@@ -2,6 +2,7 @@
 module creek.emit_stmt;
 
 static import creek.emit_expr;
+static import creek.emit_init;
 static import creek.emit_state;
 static import creek.emit_types;
 static import creek.syntax.grammar;
@@ -194,7 +195,7 @@ private bool emitFileInitDeclarator(ref creek.emit_state.EmitState state, ref co
 	const rules = &state.grammar.rules;
 	immutable declNode = creek.emit_types.findDirectChild(state, initDecl, rules.declarator);
 	if (declNode == ecrs.registry.invalidEntity) return true;
-	auto resolved = creek.emit_types.resolveDeclarator(state, declNode, spec.baseType);
+	auto resolved = creek.emit_types.resolveDeclarator(state, declNode, spec.baseType, 0, creek.emit_types.specQualifiers(spec));
 	scope(exit) creek.emit_types.freeDeclarator(resolved);
 	if (!resolved.ok) {
 		if (state.unresolvedType) return false;
@@ -203,15 +204,15 @@ private bool emitFileInitDeclarator(ref creek.emit_state.EmitState state, ref co
 	const nameSlice = fp.string.slice(resolved.name);
 	if (nameSlice.length == 0) return true;
 	if (spec.isTypedef)
-		return creek.emit_state.registerTypedef(state, nameSlice, resolved.fullType);
+		return creek.emit_state.registerTypedef(state, nameSlice, resolved.fullType, resolved.topQuals);
 
 	immutable initNode = creek.emit_types.findDirectChild(state, initDecl, rules.initializer);
 	immutable typeKind = creek.types.typeOf(*state.types, resolved.fullType).kind;
 	if (typeKind == creek.types.TypeKind.function_)
 		return registerFunctionPrototype(state, spec, nameSlice, resolved.fullType, initDecl);
 	if (spec.isExtern && initNode == ecrs.registry.invalidEntity)
-		return registerExternGlobal(state, nameSlice, resolved.fullType, initDecl);
-	return emitGlobalVariable(state, spec, nameSlice, resolved.fullType, initNode);
+		return registerExternGlobal(state, spec, nameSlice, resolved.fullType, resolved.topQuals, initDecl);
+	return emitGlobalVariable(state, spec, nameSlice, resolved.fullType, resolved.topQuals, initNode);
 }
 
 private bool registerFunctionPrototype(ref creek.emit_state.EmitState state, ref const creek.emit_types.DeclSpecResult spec, const(char)[] nameSlice, creek.types.TypeId fnType, ecrs.registry.EntityId initDecl) {
@@ -242,13 +243,16 @@ private bool registerFunctionPrototype(ref creek.emit_state.EmitState state, ref
 	return creek.emit_state.registerSymbol(state, entry) !is null;
 }
 
-private bool registerExternGlobal(ref creek.emit_state.EmitState state, const(char)[] nameSlice, creek.types.TypeId varType, ecrs.registry.EntityId initDecl) {
+private bool registerExternGlobal(ref creek.emit_state.EmitState state, ref const creek.emit_types.DeclSpecResult spec, const(char)[] nameSlice, creek.types.TypeId varType, creek.types.PointerQualifiers topQuals, ecrs.registry.EntityId initDecl) {
 	creek.emit_state.SymbolEntry entry;
 	const nameCopy = fp.string.clone(nameSlice);
 	if (nameCopy.isNull) return creek.emit_state.failEmit(state, "out of memory cloning extern global name");
 	entry.name = cast(fp.string.String) nameCopy.get;
 	entry.typeId = varType;
 	entry.kind = creek.emit_state.SymbolKind.externGlobal;
+	entry.isThreadLocal = spec.isThreadLocal;
+	entry.isVolatile = (cast(ubyte) topQuals & cast(ubyte) creek.types.PointerQualifiers.volatile_) != 0;
+	entry.isAtomic = (cast(ubyte) topQuals & cast(ubyte) creek.types.PointerQualifiers.atomic_) != 0;
 	if (state.mode == creek.emit_state.EmitMode.headerModule) {
 		entry.moduleBlock = state.rootBlock.block;
 		const qualified = fp.string.joined(fp.string.slice(state.modulePrefix), ".", nameSlice);
@@ -269,10 +273,28 @@ private bool registerExternGlobal(ref creek.emit_state.EmitState state, const(ch
 	return creek.emit_state.registerSymbol(state, entry) !is null;
 }
 
-private bool emitGlobalVariable(ref creek.emit_state.EmitState state, ref const creek.emit_types.DeclSpecResult spec, const(char)[] nameSlice, creek.types.TypeId varType, ecrs.registry.EntityId initNode) {
-	if (state.mode == creek.emit_state.EmitMode.headerModule)
-		return registerExternGlobal(state, nameSlice, varType, initNode);
+private ecrs.registry.EntityId emitStaticAllocation(ref creek.emit_state.EmitState state, doir.core.strings.StringId symId, doir.core.strings.StringId valDoirType, doir.core.strings.StringId ptrDoirType, bool isThreadLocal, size_t alignBytes) {
+	if (alignBytes > 0) {
+		immutable alignConst = creek.emit_state.freshName(state, "_c_sal_");
+		immutable ptrSizeId = doir.core.strings.intern(*state.strings, "std.pointer_sized");
+		if (doir.core.builders.pushConstant(state.rootBlock, alignConst, ptrSizeId, doir.core.components.ast.integerConstant(cast(ulong) alignBytes)) == ecrs.registry.invalidEntity)
+			return ecrs.registry.invalidEntity;
+		const calleeName = isThreadLocal ? "std.static.allocate_thread_local_aligned" : "std.static.allocate_aligned";
+		immutable callee = doir.core.strings.intern(*state.strings, calleeName);
+		immutable doir.core.strings.StringId[2] allocArgs = [valDoirType, alignConst];
+		return doir.core.builders.pushCall(state.rootBlock, symId, ptrDoirType, callee, allocArgs[]);
+	}
+	const calleeName = isThreadLocal ? "std.static.allocate_thread_local" : "std.static.allocate";
+	immutable callee = doir.core.strings.intern(*state.strings, calleeName);
+	immutable doir.core.strings.StringId[1] allocArgs = [valDoirType];
+	return doir.core.builders.pushCall(state.rootBlock, symId, ptrDoirType, callee, allocArgs[]);
+}
 
+private bool emitGlobalVariable(ref creek.emit_state.EmitState state, ref const creek.emit_types.DeclSpecResult spec, const(char)[] nameSlice, creek.types.TypeId varType, creek.types.PointerQualifiers topQuals, ecrs.registry.EntityId initNode) {
+	if (state.mode == creek.emit_state.EmitMode.headerModule)
+		return registerExternGlobal(state, spec, nameSlice, varType, topQuals, initNode);
+
+	varType = creek.emit_init.inferArrayTypeFromInitializer(state, varType, initNode);
 	immutable valDoirType = creek.types.ensureDoirType(*state.types, varType, state.typesBlock, *state.strings);
 	immutable ptrType = creek.types.makePointer(*state.types, varType);
 	immutable ptrDoirType = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
@@ -280,22 +302,14 @@ private bool emitGlobalVariable(ref creek.emit_state.EmitState state, ref const 
 		return creek.emit_state.failEmit(state, "out of memory emitting global variable type");
 
 	immutable symId = doir.core.strings.intern(*state.strings, nameSlice);
-	immutable allocCallee = doir.core.strings.intern(*state.strings, "std.static.allocate");
-	immutable doir.core.strings.StringId[1] allocArgs = [valDoirType];
-	immutable entity = doir.core.builders.pushCall(state.rootBlock, symId, ptrDoirType, allocCallee, allocArgs[]);
+	immutable entity = emitStaticAllocation(state, symId, valDoirType, ptrDoirType, spec.isThreadLocal, spec.alignBytes);
 	if (entity == ecrs.registry.invalidEntity)
 		return creek.emit_state.failEmit(state, "out of memory emitting static allocation");
 	if (!spec.isStatic && state.mode == creek.emit_state.EmitMode.objectFile) {
 		if (!doir.core.builders.addFlags(*state.store, entity, doir.core.components.ast.Flags.Export))
 			return creek.emit_state.failEmit(state, "out of memory exporting global symbol");
 	}
-	if (initNode != ecrs.registry.invalidEntity) {
-		auto folded = creek.emit_types.evaluateConstantExpr(state, initNode);
-		scope(exit) creek.emit_types.freeConstantValue(folded);
-		if (folded.kind == creek.emit_types.ConstantKind.integer)
-			if (!emitComptimeGlobalInit(state, symId, ptrDoirType, valDoirType, folded.signedValue, folded.isUnsigned))
-				return false;
-	}
+	// Register before initializing so self-referential static initializers (`&g`) resolve `g`.
 	creek.emit_state.SymbolEntry entry;
 	const nameCopy = fp.string.clone(nameSlice);
 	const doirCopy = fp.string.clone(nameSlice);
@@ -311,47 +325,16 @@ private bool emitGlobalVariable(ref creek.emit_state.EmitState state, ref const 
 	entry.isStatic = spec.isStatic;
 	entry.isDefined = true;
 	entry.doirMaterialized = true;
-	return creek.emit_state.registerSymbol(state, entry) !is null;
-}
+	entry.isThreadLocal = spec.isThreadLocal;
+	entry.isVolatile = (cast(ubyte) topQuals & cast(ubyte) creek.types.PointerQualifiers.volatile_) != 0;
+	entry.isAtomic = (cast(ubyte) topQuals & cast(ubyte) creek.types.PointerQualifiers.atomic_) != 0;
+	if (creek.emit_state.registerSymbol(state, entry) is null) return false;
 
-private bool emitComptimeGlobalInit(ref creek.emit_state.EmitState state, doir.core.strings.StringId slotName, doir.core.strings.StringId ptrType, doir.core.strings.StringId valType, long value, bool isUnsigned) {
-	immutable fnTypeName = creek.emit_state.freshName(state, "_c_ginit_t_");
-	immutable fnName = creek.emit_state.freshName(state, "_c_ginit_");
-	immutable typeId = doir.core.strings.intern(*state.strings, "type");
-	immutable intDoir = doir.core.strings.intern(*state.strings, "creek.types.c_int");
-	immutable fnTypeEntity = doir.core.builders.pushFunctionType(state.rootBlock, fnTypeName, typeId);
-	if (fnTypeEntity == ecrs.registry.invalidEntity) return false;
-	immutable slotParam = doir.core.strings.intern(*state.strings, "slot");
-	if (doir.core.builders.pushParameter(*state.store, fnTypeEntity, slotParam, ptrType) == ecrs.registry.invalidEntity)
-		return false;
-	if (!doir.core.builders.setReturnType(*state.store, fnTypeEntity, intDoir)) return false;
-	immutable alwaysComp = doir.core.strings.intern(*state.strings, "std.types.always_comptime");
-	immutable doir.core.strings.StringId[1] flagArgs = [fnTypeName];
-	if (doir.core.builders.pushCall(state.rootBlock, doir.core.strings.unnamed, typeId, alwaysComp, flagArgs[]) == ecrs.registry.invalidEntity)
-		return false;
-
-	auto bodyBlock = doir.core.builders.pushBlock(state.rootBlock, fnName, fnTypeName);
-	if (bodyBlock.block == ecrs.registry.invalidEntity) return false;
-	immutable valName = doir.core.strings.intern(*state.strings, "val");
-	immutable isNeg = !isUnsigned && value < 0;
-	immutable magnitude = isNeg ? (0UL - cast(ulong) value) : cast(ulong) value;
-	immutable constVal = isNeg ? doir.core.components.ast.negativeIntegerConstant(magnitude) : doir.core.components.ast.integerConstant(magnitude);
-	if (doir.core.builders.pushConstant(bodyBlock, valName, valType, constVal) == ecrs.registry.invalidEntity)
-		return false;
-	immutable storeCallee = doir.core.strings.intern(*state.strings, "std.pointers.store");
-	immutable doir.core.strings.StringId[2] storeArgs = [slotParam, valName];
-	if (doir.core.builders.pushCall(bodyBlock, doir.core.strings.unnamed, valType, storeCallee, storeArgs[]) == ecrs.registry.invalidEntity)
-		return false;
-	immutable okName = doir.core.strings.intern(*state.strings, "ok");
-	if (doir.core.builders.pushConstant(bodyBlock, okName, intDoir, doir.core.components.ast.integerConstant(1)) == ecrs.registry.invalidEntity)
-		return false;
-	immutable retCallee = doir.core.strings.intern(*state.strings, "std.return");
-	immutable doir.core.strings.StringId[1] retArgs = [okName];
-	if (doir.core.builders.pushCall(bodyBlock, doir.core.strings.unnamed, doir.core.strings.intern(*state.strings, "_"), retCallee, retArgs[]) == ecrs.registry.invalidEntity)
-		return false;
-
-	immutable doir.core.strings.StringId[1] callArgs = [slotName];
-	return doir.core.builders.pushCall(state.rootBlock, doir.core.strings.unnamed, intDoir, fnName, callArgs[]) != ecrs.registry.invalidEntity;
+	immutable isReadOnly = spec.isConst && !spec.isVolatile && !spec.isThreadLocal;
+	immutable freeze = isReadOnly
+		? creek.emit_init.FreezeKind.readOnly
+		: creek.emit_init.FreezeKind.mutable_;
+	return creek.emit_init.emitGlobalInitializer(state, symId, varType, initNode, freeze);
 }
 
 
@@ -422,12 +405,14 @@ private bool emitFunctionBody(ref creek.emit_state.EmitState state, doir.core.bu
 	immutable savedRet = state.currentReturnType;
 	immutable savedTerm = state.blockTerminated;
 	scope(exit) {
+		creek.emit_state.clearGotoLabels(state);
 		state.activeBlock.block = savedBlock;
 		state.inFunction = savedInFn;
 		state.currentReturnType = savedRet;
 		state.blockTerminated = savedTerm;
 	}
 
+	creek.emit_state.clearGotoLabels(state);
 	state.activeBlock = fnBlock;
 	state.inFunction = true;
 	state.currentReturnType = creek.types.typeOf(*state.types, fnType).inner;
@@ -446,15 +431,21 @@ private bool emitFunctionBody(ref creek.emit_state.EmitState state, doir.core.bu
 
 	if (!state.blockTerminated) {
 		immutable retKind = creek.types.typeOf(*state.types, state.currentReturnType).kind;
-		if (retKind == creek.types.TypeKind.void_) {
-			return emitVoidReturn(state);
+		if (retKind == creek.types.TypeKind.void_) return emitVoidReturn(state);
+		if (creek.types.isFloatKind(retKind)) {
+			immutable zeroF = creek.emit_state.emitRuntimeFloat(state, state.currentReturnType, 0.0);
+			return emitValueReturn(state, zeroF);
 		}
-		if (isMain) {
+		if (creek.types.isIntegerKind(retKind) || isMain) {
 			immutable zero = creek.emit_state.emitRuntimeInteger(state, state.currentReturnType, 0UL, creek.emit_state.SignKind.positive);
 			return emitValueReturn(state, zero);
 		}
-		immutable zero = creek.emit_state.emitRuntimeInteger(state, state.currentReturnType, 0UL, creek.emit_state.SignKind.positive);
-		return emitValueReturn(state, zero);
+		immutable retDoir = creek.types.ensureDoirType(*state.types, state.currentReturnType, state.typesBlock, *state.strings);
+		immutable ptrType = creek.types.makePointer(*state.types, state.currentReturnType);
+		immutable ptrDoir = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
+		immutable tmpSlot = creek.emit_state.emitUnaryCall(state, ptrDoir, "std.stack.allocate", retDoir);
+		immutable zeroLoaded = creek.emit_state.emitUnaryCall(state, retDoir, "std.pointers.load", tmpSlot);
+		return emitValueReturn(state, zeroLoaded);
 	}
 	return true;
 }
@@ -506,11 +497,11 @@ private bool emitBlockBody(ref creek.emit_state.EmitState state, ecrs.registry.E
 
 	const rules = &state.grammar.rules;
 	foreach (child; parse.cst.childrenOf(*state.store, blockNode)) {
-		if (state.blockTerminated) break;
+		if (state.blockTerminated && !subtreeContainsLabel(state, child)) continue;
 		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
 		if (rule == rules.blockItem) {
 			if (!emitBlockItem(state, child, depth + 1)) return false;
-		} else if (rule == rules.tailExpression && isFunctionBody) {
+		} else if (rule == rules.tailExpression && isFunctionBody && !state.blockTerminated) {
 			immutable tailVal = creek.emit_expr.emitRvalue(state, child, depth + 1);
 			if (!tailVal.valid) return false;
 			if (creek.types.typeOf(*state.types, state.currentReturnType).kind == creek.types.TypeKind.void_) {
@@ -539,9 +530,10 @@ private bool emitBlockItem(ref creek.emit_state.EmitState state, ecrs.registry.E
 private bool emitStatement(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
 	if (depth >= creek.emit_state.maxEmitDepth)
 		return creek.emit_state.failEmit(state, "statement nesting limit exceeded");
-	if (state.blockTerminated) return true;
 	const rules = &state.grammar.rules;
 	immutable rule = parse.cst.syntaxNodeOf(*state.store, node).ruleId;
+	if (rule == rules.labeledItem) return emitLabeledItem(state, node, depth + 1);
+	if (state.blockTerminated && !subtreeContainsLabel(state, node)) return true;
 
 	if (rule == rules.blockExpression) return emitBlockBody(state, node, false, depth + 1);
 	if (rule == rules.expressionStatement) return emitExpressionStatement(state, node, depth + 1);
@@ -550,9 +542,55 @@ private bool emitStatement(ref creek.emit_state.EmitState state, ecrs.registry.E
 	if (rule == rules.jumpStatement) return emitJumpStatement(state, node, depth + 1);
 
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
-		if (state.blockTerminated) break;
+		if (state.blockTerminated && !subtreeContainsLabel(state, child)) continue;
 		if (!emitStatement(state, child, depth + 1)) return false;
 	}
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, checking whether a dead subtree contains a reachable `label`
+private bool subtreeContainsLabel(ref const creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || node == ecrs.registry.invalidEntity) return false;
+	immutable rule = parse.cst.syntaxNodeOf(*state.store, node).ruleId;
+	if (rule == state.grammar.rules.label || rule == state.grammar.rules.labeledItem) return true;
+	foreach (child; parse.cst.childrenOf(*state.store, node))
+		if (subtreeContainsLabel(state, child, depth + 1)) return true;
+	return false;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, `case`, `default`, and `goto` labeled statements
+private bool emitLabeledItem(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, node)) {
+		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (rule == rules.label) {
+			if (!placeCstLabel(state, child)) return false;
+		} else if (rule == rules.declaration) {
+			if (!emitLocalDeclaration(state, child, depth + 1)) return false;
+		} else {
+			if (!emitStatement(state, child, depth + 1)) return false;
+		}
+	}
+	return true;
+}
+
+private bool placeCstLabel(ref creek.emit_state.EmitState state, ecrs.registry.EntityId labelNode) @trusted {
+	const raw = creek.emit_types.cstTrimmedText(state, labelNode);
+	if (fp.string.startsWith(raw, "case") || fp.string.startsWith(raw, "default")) {
+		immutable swLabel = creek.emit_state.lookupSwitchLabel(state, labelNode);
+		if (swLabel == doir.core.strings.refused)
+			return creek.emit_state.failEmit(state, "`case`/`default` label outside switch statement");
+		emitPlaceLabel(state, swLabel);
+		state.blockTerminated = false;
+		return true;
+	}
+	immutable identNode = creek.emit_types.findDirectChild(state, labelNode, state.grammar.rules.identifier);
+	const labelName = creek.emit_types.extractIdentifierText(state, identNode);
+	if (labelName.length == 0) return creek.emit_state.failEmit(state, "malformed statement label");
+	immutable doirLabel = creek.emit_state.getOrCreateGotoLabel(state, labelName);
+	if (doirLabel == doir.core.strings.refused) return creek.emit_state.failEmit(state, "out of memory registering goto label");
+	emitPlaceLabel(state, doirLabel);
+	state.blockTerminated = false;
 	return true;
 }
 
@@ -592,7 +630,7 @@ private bool tryEmitDisambiguatedLocalDecl(ref creek.emit_state.EmitState state,
 		immutable varStart = cursor;
 		while (cursor < text.length && isIdentByte(text[cursor])) ++cursor;
 		if (cursor == text.length && cursor > varStart) {
-			cast(void) allocateLocalVariable(state, text[varStart .. cursor], ptrType, ecrs.registry.invalidEntity, 0);
+			cast(void) allocateLocalVariable(state, text[varStart .. cursor], ptrType, creek.types.PointerQualifiers.none, 0, ecrs.registry.invalidEntity, 0);
 			return true;
 		}
 	}
@@ -606,7 +644,7 @@ private bool tryEmitDisambiguatedLocalDecl(ref creek.emit_state.EmitState state,
 		size_t tail = cursor;
 		while (tail < trimmed.length && (trimmed[tail] == ' ' || trimmed[tail] == '\t')) ++tail;
 		if (tail == trimmed.length && cursor > varStart) {
-			cast(void) allocateLocalVariable(state, trimmed[varStart .. cursor], typedefId, ecrs.registry.invalidEntity, 0);
+			cast(void) allocateLocalVariable(state, trimmed[varStart .. cursor], typedefId, creek.types.PointerQualifiers.none, 0, ecrs.registry.invalidEntity, 0);
 			return true;
 		}
 	}
@@ -633,39 +671,151 @@ private bool emitLocalDeclaration(ref creek.emit_state.EmitState state, ecrs.reg
 	foreach (initDecl; fp.dynarray.slice(initDecls)) {
 		immutable declaratorNode = creek.emit_types.findDirectChild(state, initDecl, rules.declarator);
 		if (declaratorNode == ecrs.registry.invalidEntity) continue;
-		auto resolved = creek.emit_types.resolveDeclarator(state, declaratorNode, spec.baseType, depth);
+		auto resolved = creek.emit_types.resolveDeclarator(state, declaratorNode, spec.baseType, depth, creek.emit_types.specQualifiers(spec));
 		scope(exit) creek.emit_types.freeDeclarator(resolved);
 		if (!resolved.ok) return creek.emit_state.failEmit(state, "invalid local declarator");
 		const nameSlice = fp.string.slice(resolved.name);
 		if (nameSlice.length == 0) continue;
 		if (spec.isTypedef) {
-			if (!creek.emit_state.registerTypedef(state, nameSlice, resolved.fullType)) return false;
+			if (!creek.emit_state.registerTypedef(state, nameSlice, resolved.fullType, resolved.topQuals)) return false;
 			continue;
 		}
 		immutable initNode = creek.emit_types.findDirectChild(state, initDecl, rules.initializer);
-		if (!allocateLocalVariable(state, nameSlice, resolved.fullType, initNode, depth)) return false;
+		if (resolved.vlaLengthExpr != ecrs.registry.invalidEntity) {
+			if (!allocateVlaVariable(state, spec, nameSlice, resolved.fullType, resolved.topQuals, resolved.vlaLengthExpr, depth)) return false;
+		} else if (spec.isStatic || spec.isThreadLocal) {
+			if (!allocateStaticLocalVariable(state, spec, nameSlice, resolved.fullType, resolved.topQuals, initNode, depth)) return false;
+		} else {
+			if (!allocateLocalVariable(state, nameSlice, resolved.fullType, resolved.topQuals, spec.alignBytes, initNode, depth)) return false;
+		}
 	}
 	return true;
 }
 
+// bounded: `creek.emit_state.maxEmitDepth`, function-scoped static or thread_local variable allocation & comptime init
+private bool allocateStaticLocalVariable(ref creek.emit_state.EmitState state, ref const creek.emit_types.DeclSpecResult spec, const(char)[] cName, creek.types.TypeId varType, creek.types.PointerQualifiers topQuals, ecrs.registry.EntityId initNode, size_t depth) {
+	varType = creek.emit_init.inferArrayTypeFromInitializer(state, varType, initNode, depth + 1);
+	immutable valDoir = creek.types.ensureDoirType(*state.types, varType, state.typesBlock, *state.strings);
+	immutable ptrType = creek.types.makePointer(*state.types, varType);
+	immutable ptrDoir = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
+	immutable mangledId = creek.emit_state.freshName(state, "_c_sloc_");
+	if (emitStaticAllocation(state, mangledId, valDoir, ptrDoir, spec.isThreadLocal, spec.alignBytes) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory allocating static local variable");
+
+	creek.emit_state.SymbolEntry entry;
+	const nameCopy = fp.string.clone(cName);
+	const slotCopy = fp.string.clone(doir.core.strings.text(*state.strings, mangledId));
+	if (nameCopy.isNull || slotCopy.isNull) {
+		if (!nameCopy.isNull) { auto owned = cast(fp.string.String) nameCopy.get; fp.string.free(owned); }
+		if (!slotCopy.isNull) { auto owned = cast(fp.string.String) slotCopy.get; fp.string.free(owned); }
+		return creek.emit_state.failEmit(state, "out of memory registering static local variable");
+	}
+	entry.name = cast(fp.string.String) nameCopy.get;
+	entry.doirName = cast(fp.string.String) slotCopy.get;
+	entry.typeId = varType;
+	entry.kind = creek.emit_state.SymbolKind.globalSlot;
+	entry.isStatic = true;
+	entry.isDefined = true;
+	entry.doirMaterialized = true;
+	entry.isThreadLocal = spec.isThreadLocal;
+	entry.isVolatile = (cast(ubyte) topQuals & cast(ubyte) creek.types.PointerQualifiers.volatile_) != 0;
+	entry.isAtomic = (cast(ubyte) topQuals & cast(ubyte) creek.types.PointerQualifiers.atomic_) != 0;
+	if (creek.emit_state.registerSymbol(state, entry) is null) return false;
+
+	immutable isReadOnly = spec.isConst && !spec.isVolatile && !spec.isThreadLocal;
+	immutable freeze = isReadOnly
+		? creek.emit_init.FreezeKind.readOnly
+		: creek.emit_init.FreezeKind.mutable_;
+	return creek.emit_init.emitGlobalInitializer(state, mangledId, varType, initNode, freeze, depth + 1);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, local variable-length array (VLA) allocation with deferred cleanup
+private bool allocateVlaVariable(ref creek.emit_state.EmitState state, ref const creek.emit_types.DeclSpecResult spec, const(char)[] cName, creek.types.TypeId arrayType, creek.types.PointerQualifiers topQuals, ecrs.registry.EntityId lengthExpr, size_t depth) {
+	immutable elemType = creek.types.typeOf(*state.types, arrayType).inner;
+	immutable elemDoir = creek.types.ensureDoirType(*state.types, elemType, state.typesBlock, *state.strings);
+	immutable lenVal = creek.emit_expr.emitRvalue(state, lengthExpr, depth + 1);
+	if (!lenVal.valid) return false;
+	immutable u64Id = creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
+	immutable u64Doir = doir.core.strings.intern(*state.strings, "creek.types.c_size");
+	immutable lenU64 = creek.emit_state.emitConvert(state, lenVal.doirName, lenVal.typeId, u64Id);
+	immutable elemSizeComp = creek.emit_state.emitUnaryCall(state, u64Doir, "creek.ops.sizeof_bytes", elemDoir);
+	immutable elemSizeRt = creek.emit_state.emitUnaryCall(state, u64Doir, "std.comptime_to_runtime", elemSizeComp);
+	immutable byteCount = creek.emit_state.emitBinaryCall(state, u64Doir, "std.integer.multiply", lenU64, elemSizeRt);
+
+	size_t vlaAlign = creek.types.typeAlignBytes(*state.types, elemType);
+	if (spec.alignBytes > vlaAlign) vlaAlign = spec.alignBytes;
+	if (vlaAlign < 8) vlaAlign = 8;
+	immutable alignRt = creek.emit_state.emitRuntimeInteger(state, u64Id, cast(ulong) vlaAlign, creek.emit_state.SignKind.positive);
+	immutable bpDoir = doir.core.strings.intern(*state.strings, "std.byte_pointer");
+	immutable rawPtr = creek.emit_state.emitBinaryCall(state, bpDoir, "std.os.heap.allocate", byteCount, alignRt);
+	if (rawPtr == doir.core.strings.refused) return creek.emit_state.failEmit(state, "out of memory emitting VLA allocation");
+
+	immutable deferBlockName = creek.emit_state.freshName(state, "_vla_free_");
+	immutable blockType = doir.core.strings.intern(*state.strings, "block");
+	auto cleanupBlock = doir.core.builders.pushBlock(state.activeBlock, deferBlockName, blockType);
+	if (cleanupBlock.block == ecrs.registry.invalidEntity) return creek.emit_state.failEmit(state, "out of memory emitting VLA cleanup block");
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	immutable doir.core.strings.StringId[1] freeArgs = [rawPtr];
+	immutable doir.core.strings.StringId[1] nothingArgs = [doir.core.strings.intern(*state.strings, "std.nothing")];
+	if (doir.core.builders.pushCall(cleanupBlock, doir.core.strings.unnamed, voidDoir, doir.core.strings.intern(*state.strings, "std.os.heap.free"), freeArgs[]) == ecrs.registry.invalidEntity
+		|| doir.core.builders.pushCall(cleanupBlock, doir.core.strings.unnamed, doir.core.strings.intern(*state.strings, "_"), doir.core.strings.intern(*state.strings, "std.block_result"), nothingArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting VLA defer cleanup");
+	immutable doir.core.strings.StringId[1] deferArgs = [deferBlockName];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, doir.core.strings.intern(*state.strings, "std.defer"), deferArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory registering VLA defer");
+
+	immutable ptrType = creek.types.makePointer(*state.types, elemType, topQuals);
+	immutable ptrDoir = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
+	immutable ptrPtrType = creek.types.makePointer(*state.types, ptrType);
+	immutable ptrPtrDoir = creek.types.ensureDoirType(*state.types, ptrPtrType, state.typesBlock, *state.strings);
+	immutable typedPtr = creek.emit_state.emitUnaryCall(state, ptrDoir, "std.reinterpret_bits", rawPtr);
+	immutable slotId = creek.emit_state.emitUnaryCall(state, ptrPtrDoir, "std.stack.allocate", ptrDoir);
+	if (creek.emit_state.emitBinaryCall(state, ptrDoir, "std.pointers.store", slotId, typedPtr) == doir.core.strings.refused)
+		return creek.emit_state.failEmit(state, "out of memory storing VLA slot");
+
+	creek.emit_state.SymbolEntry entry;
+	const nameCopy = fp.string.clone(cName);
+	const slotCopy = fp.string.clone(doir.core.strings.text(*state.strings, slotId));
+	if (nameCopy.isNull || slotCopy.isNull) {
+		if (!nameCopy.isNull) { auto owned = cast(fp.string.String) nameCopy.get; fp.string.free(owned); }
+		if (!slotCopy.isNull) { auto owned = cast(fp.string.String) slotCopy.get; fp.string.free(owned); }
+		return creek.emit_state.failEmit(state, "out of memory registering VLA variable");
+	}
+	entry.name = cast(fp.string.String) nameCopy.get;
+	entry.doirName = cast(fp.string.String) slotCopy.get;
+	entry.typeId = ptrType;
+	entry.kind = creek.emit_state.SymbolKind.localSlot;
+	entry.vlaSizeName = byteCount;
+	entry.isVla = true;
+	entry.doirMaterialized = true;
+	return creek.emit_state.registerSymbol(state, entry) !is null;
+}
+
 // bounded: `creek.emit_state.maxEmitDepth`, local stack allocation and initializer
-private bool allocateLocalVariable(ref creek.emit_state.EmitState state, const(char)[] cName, creek.types.TypeId varType, ecrs.registry.EntityId initNode, size_t depth) {
+private bool allocateLocalVariable(ref creek.emit_state.EmitState state, const(char)[] cName, creek.types.TypeId varType, creek.types.PointerQualifiers topQuals, size_t alignBytes, ecrs.registry.EntityId initNode, size_t depth) {
+	varType = creek.emit_init.inferArrayTypeFromInitializer(state, varType, initNode, depth + 1);
 	immutable valDoir = creek.types.ensureDoirType(*state.types, varType, state.typesBlock, *state.strings);
 	immutable ptrType = creek.types.makePointer(*state.types, varType);
 	immutable ptrDoir = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
 	immutable slotId = creek.emit_state.freshName(state, "_loc_");
-	immutable allocCallee = doir.core.strings.intern(*state.strings, "std.stack.allocate");
-	immutable doir.core.strings.StringId[1] allocArgs = [valDoir];
-	if (doir.core.builders.pushCall(state.activeBlock, slotId, ptrDoir, allocCallee, allocArgs[]) == ecrs.registry.invalidEntity)
-		return creek.emit_state.failEmit(state, "out of memory allocating local stack slot");
-
-	if (initNode != ecrs.registry.invalidEntity) {
-		immutable initValue = creek.emit_expr.emitRvalue(state, initNode, depth + 1);
-		if (!initValue.valid) return false;
-		immutable converted = creek.emit_state.emitConvert(state, initValue.doirName, initValue.typeId, varType);
-		if (creek.emit_state.emitBinaryCall(state, valDoir, "std.pointers.store", slotId, converted) == doir.core.strings.refused)
-			return creek.emit_state.failEmit(state, "out of memory storing local initializer");
+	if (alignBytes > 0) {
+		immutable alignConst = creek.emit_state.freshName(state, "_c_lal_");
+		immutable ptrSizeId = doir.core.strings.intern(*state.strings, "std.pointer_sized");
+		if (doir.core.builders.pushConstant(state.activeBlock, alignConst, ptrSizeId, doir.core.components.ast.integerConstant(cast(ulong) alignBytes)) == ecrs.registry.invalidEntity)
+			return creek.emit_state.failEmit(state, "out of memory emitting stack alignment constant");
+		immutable allocCallee = doir.core.strings.intern(*state.strings, "std.stack.allocate_aligned");
+		immutable doir.core.strings.StringId[2] allocArgs = [valDoir, alignConst];
+		if (doir.core.builders.pushCall(state.activeBlock, slotId, ptrDoir, allocCallee, allocArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.failEmit(state, "out of memory allocating aligned local stack slot");
+	} else {
+		immutable allocCallee = doir.core.strings.intern(*state.strings, "std.stack.allocate");
+		immutable doir.core.strings.StringId[1] allocArgs = [valDoir];
+		if (doir.core.builders.pushCall(state.activeBlock, slotId, ptrDoir, allocCallee, allocArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.failEmit(state, "out of memory allocating local stack slot");
 	}
+
+	if (initNode != ecrs.registry.invalidEntity && !creek.emit_init.emitLocalInitializer(state, slotId, varType, initNode, depth + 1))
+		return false;
 	creek.emit_state.SymbolEntry entry;
 	const nameCopy = fp.string.clone(cName);
 	const slotCopy = fp.string.clone(doir.core.strings.text(*state.strings, slotId));
@@ -679,11 +829,15 @@ private bool allocateLocalVariable(ref creek.emit_state.EmitState state, const(c
 	entry.typeId = varType;
 	entry.kind = creek.emit_state.SymbolKind.localSlot;
 	entry.doirMaterialized = true;
+	entry.isVolatile = (cast(ubyte) topQuals & cast(ubyte) creek.types.PointerQualifiers.volatile_) != 0;
+	entry.isAtomic = (cast(ubyte) topQuals & cast(ubyte) creek.types.PointerQualifiers.atomic_) != 0;
 	return creek.emit_state.registerSymbol(state, entry) !is null;
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, `if`/`else` lowering
+// bounded: `creek.emit_state.maxEmitDepth`, `if`/`else` and `switch` lowering
 private bool emitSelectionStatement(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
+	if (fp.string.startsWith(creek.emit_types.cstTrimmedText(state, node), "switch"))
+		return emitSwitchStatement(state, node, depth);
 	const rules = &state.grammar.rules;
 	ecrs.registry.EntityId condNode = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId thenNode = ecrs.registry.invalidEntity;
@@ -726,6 +880,98 @@ private bool emitSelectionStatement(ref creek.emit_state.EmitState state, ecrs.r
 		emitPlaceLabel(state, falseLabel);
 		state.blockTerminated = false;
 	}
+	return true;
+}
+
+private struct SwitchDispatchArm {
+	long caseValue = 0;
+	bool isUnsigned = false;
+	doir.core.strings.StringId labelName = doir.core.strings.unnamed;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, `switch` pre-scan, dispatch, and body lowering
+private bool emitSwitchStatement(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	immutable exprNode = creek.emit_types.findDirectChild(state, node, rules.expression);
+	immutable bodyNode = creek.emit_types.findDirectChild(state, node, rules.statement);
+	if (exprNode == ecrs.registry.invalidEntity || bodyNode == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "malformed switch statement");
+
+	immutable rawVal = creek.emit_expr.emitRvalue(state, exprNode, depth + 1);
+	if (!rawVal.valid) return false;
+	immutable promotedType = creek.types.integerPromote(*state.types, rawVal.typeId);
+	immutable switchVal = creek.emit_state.emitConvert(state, rawVal.doirName, rawVal.typeId, promotedType);
+
+	creek.emit_state.SwitchFrame frame;
+	fp.dynarray.DynamicArray!SwitchDispatchArm arms;
+	scope(exit) fp.dynarray.free(arms);
+	doir.core.strings.StringId defaultLabel = doir.core.strings.refused;
+	if (!collectSwitchLabels(state, bodyNode, frame, arms, defaultLabel, depth + 1)) {
+		fp.dynarray.free(frame.bindings);
+		return false;
+	}
+
+	immutable endLabel = creek.emit_state.freshName(state, "_sw_end_");
+	immutable u1Doir = doir.core.strings.intern(*state.strings, "std.numbers.u1");
+	immutable bpDoir = doir.core.strings.intern(*state.strings, "std.byte_pointer");
+	foreach (ref arm; fp.dynarray.slice(arms)) {
+		immutable isNeg = !arm.isUnsigned && arm.caseValue < 0 && creek.types.isSignedKind(creek.types.typeOf(*state.types, promotedType).kind);
+		immutable magnitude = isNeg ? (0UL - cast(ulong) arm.caseValue) : cast(ulong) arm.caseValue;
+		immutable armConst = creek.emit_state.emitRuntimeInteger(state, promotedType, magnitude, isNeg ? creek.emit_state.SignKind.negative : creek.emit_state.SignKind.positive);
+		immutable matched = creek.emit_state.emitBinaryCall(state, u1Doir, "std.integer.is_equal", switchVal, armConst);
+		cast(void) creek.emit_state.emitBinaryCall(state, bpDoir, "std.jump_to_if", matched, arm.labelName);
+	}
+	emitJumpTo(state, defaultLabel != doir.core.strings.refused ? defaultLabel : endLabel);
+
+	if (!fp.dynarray.pushBack(state.switchStack, frame)) {
+		fp.dynarray.free(frame.bindings);
+		return creek.emit_state.failEmit(state, "out of memory pushing switch frame");
+	}
+	scope(exit) {
+		immutable lastIdx = fp.dynarray.size(state.switchStack) - 1;
+		fp.dynarray.free(state.switchStack[lastIdx].bindings);
+		fp.dynarray.removeAt(state.switchStack, lastIdx);
+	}
+	if (!fp.dynarray.pushBack(state.loopStack, creek.emit_state.LoopTargets(endLabel, doir.core.strings.refused, true)))
+		return creek.emit_state.failEmit(state, "out of memory pushing switch break target");
+	scope(exit) fp.dynarray.removeAt(state.loopStack, fp.dynarray.size(state.loopStack) - 1);
+
+	if (!emitStatement(state, bodyNode, depth + 1)) return false;
+	emitPlaceLabel(state, endLabel);
+	state.blockTerminated = false;
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, collecting direct `case`/`default` labels for one switch
+private bool collectSwitchLabels(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, ref creek.emit_state.SwitchFrame frame, ref fp.dynarray.DynamicArray!SwitchDispatchArm arms, ref doir.core.strings.StringId defaultLabel, size_t depth) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || node == ecrs.registry.invalidEntity) return true;
+	const rules = &state.grammar.rules;
+	immutable rule = parse.cst.syntaxNodeOf(*state.store, node).ruleId;
+	if (rule == rules.selectionStatement && fp.string.startsWith(creek.emit_types.cstTrimmedText(state, node), "switch"))
+		return true;
+	if (rule == rules.label) {
+		const raw = creek.emit_types.cstTrimmedText(state, node);
+		if (fp.string.startsWith(raw, "case")) {
+			immutable constExpr = creek.emit_types.findDirectChild(state, node, rules.constantExpression);
+			auto folded = creek.emit_types.evaluateConstantExpr(state, constExpr, depth + 1);
+			scope(exit) creek.emit_types.freeConstantValue(folded);
+			if (folded.kind != creek.emit_types.ConstantKind.integer)
+				return creek.emit_state.failEmit(state, "`case` label requires an integer constant expression");
+			immutable lbl = creek.emit_state.freshName(state, "_sw_case_");
+			if (!fp.dynarray.pushBack(frame.bindings, creek.emit_state.SwitchCaseBinding(node, lbl))
+				|| !fp.dynarray.pushBack(arms, SwitchDispatchArm(folded.signedValue, folded.isUnsigned, lbl)))
+				return creek.emit_state.failEmit(state, "out of memory recording switch case");
+		} else if (fp.string.startsWith(raw, "default")) {
+			if (defaultLabel != doir.core.strings.refused)
+				return creek.emit_state.failEmit(state, "duplicate `default:` label in switch statement");
+			defaultLabel = creek.emit_state.freshName(state, "_sw_def_");
+			if (!fp.dynarray.pushBack(frame.bindings, creek.emit_state.SwitchCaseBinding(node, defaultLabel)))
+				return creek.emit_state.failEmit(state, "out of memory recording switch default");
+		}
+		return true;
+	}
+	foreach (child; parse.cst.childrenOf(*state.store, node))
+		if (!collectSwitchLabels(state, child, frame, arms, defaultLabel, depth + 1)) return false;
 	return true;
 }
 
@@ -873,20 +1119,32 @@ private bool emitDoWhileLoop(ref creek.emit_state.EmitState state, ecrs.registry
 	return true;
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, `return`, `break`, `continue`
+// bounded: `creek.emit_state.maxEmitDepth`, `return`, `break`, `continue`, `goto`
 private bool emitJumpStatement(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
 	const raw = creek.emit_types.cstTrimmedText(state, node);
+	if (fp.string.startsWith(raw, "goto")) {
+		immutable identNode = creek.emit_types.findDirectChild(state, node, state.grammar.rules.identifier);
+		const targetName = creek.emit_types.extractIdentifierText(state, identNode);
+		if (targetName.length == 0) return creek.emit_state.failEmit(state, "malformed `goto` target");
+		immutable doirLabel = creek.emit_state.getOrCreateGotoLabel(state, targetName);
+		if (doirLabel == doir.core.strings.refused) return creek.emit_state.failEmit(state, "out of memory registering goto target");
+		emitJumpTo(state, doirLabel);
+		return true;
+	}
 	if (fp.string.startsWith(raw, "break")) {
 		immutable loopDepth = fp.dynarray.size(state.loopStack);
-		if (loopDepth == 0) return creek.emit_state.failEmit(state, "`break` outside loop");
+		if (loopDepth == 0) return creek.emit_state.failEmit(state, "`break` outside loop or switch");
 		emitJumpTo(state, state.loopStack[loopDepth - 1].breakLabel);
 		return true;
 	}
 	if (fp.string.startsWith(raw, "continue")) {
-		immutable loopDepth = fp.dynarray.size(state.loopStack);
-		if (loopDepth == 0) return creek.emit_state.failEmit(state, "`continue` outside loop");
-		emitJumpTo(state, state.loopStack[loopDepth - 1].continueLabel);
-		return true;
+		for (size_t index = fp.dynarray.size(state.loopStack); index > 0; --index) {
+			if (!state.loopStack[index - 1].isSwitch) {
+				emitJumpTo(state, state.loopStack[index - 1].continueLabel);
+				return true;
+			}
+		}
+		return creek.emit_state.failEmit(state, "`continue` outside loop");
 	}
 	if (fp.string.startsWith(raw, "return")) {
 		immutable exprNode = creek.emit_types.findDirectChild(state, node, state.grammar.rules.expression);

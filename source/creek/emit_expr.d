@@ -1,6 +1,7 @@
 /// Expression lowering and `SYN-Typedef` cast-vs-binary disambiguation over `libparse` CSTs (`creek.spec.md` §3–4).
 module creek.emit_expr;
 
+static import creek.emit_init;
 static import creek.emit_state;
 static import creek.emit_types;
 static import creek.syntax.grammar;
@@ -75,6 +76,7 @@ creek.emit_state.EmittedValue emitExpression(ref creek.emit_state.EmitState stat
 	if (rule == rules.castExpression && children.length == 2) return emitCastOrBinary(state, children[0], children[1], depth + 1);
 	if (rule == rules.unaryExpression) return emitUnary(state, node, children, depth + 1);
 	if (rule == rules.postfixExpression) return emitPostfix(state, children, depth + 1);
+	if (rule == rules.compoundLiteral) return creek.emit_init.emitCompoundLiteral(state, node, depth + 1);
 	if (rule == rules.primaryExpression) return emitPrimary(state, node, children, depth + 1);
 	if (rule == rules.integerConstant) return emitIntegerNode(state, node);
 	if (rule == rules.characterConstant) return emitCharNode(state, node);
@@ -148,19 +150,79 @@ creek.emit_state.EmittedValue emitRvalue(ref creek.emit_state.EmitState state, e
 /// assert(!toRvalue(state, empty).valid);
 /// ---
 creek.emit_state.EmittedValue toRvalue(ref creek.emit_state.EmitState state, const creek.emit_state.EmittedValue value) {
-	if (!value.valid || !value.isLvalue) return value;
+	if (!value.valid) return value;
 	immutable kind = creek.types.typeOf(*state.types, value.typeId).kind;
+	if (!value.isLvalue) {
+		if (kind == creek.types.TypeKind.function_)
+			return creek.emit_state.emitFunctionAddress(state, value.doirName, value.typeId);
+		return value;
+	}
+	if (kind == creek.types.TypeKind.vaList) {
+		immutable vaPtrType = creek.types.makePointer(*state.types, value.typeId);
+		return creek.emit_state.EmittedValue(value.doirName, vaPtrType, false, false, true);
+	}
 	if (kind == creek.types.TypeKind.array) {
-		immutable elemPtrType = creek.types.makePointer(*state.types, creek.types.typeOf(*state.types, value.typeId).inner);
+		immutable quals = lvalueQualifiers(value);
+		immutable elemPtrType = creek.types.makePointer(*state.types, creek.types.typeOf(*state.types, value.typeId).inner, quals);
 		immutable destDoirType = creek.types.ensureDoirType(*state.types, elemPtrType, state.typesBlock, *state.strings);
 		if (destDoirType == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
 		immutable decayed = creek.emit_state.emitUnaryCall(state, destDoirType, "std.reinterpret_bits", value.doirName);
 		return creek.emit_state.EmittedValue(decayed, elemPtrType, false, false, decayed != doir.core.strings.refused);
 	}
+	if (value.isBitfield) return emitBitfieldLoad(state, value);
 	immutable valDoirType = creek.types.ensureDoirType(*state.types, value.typeId, state.typesBlock, *state.strings);
 	if (valDoirType == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
-	immutable loaded = creek.emit_state.emitUnaryCall(state, valDoirType, "std.pointers.load", value.doirName);
+	if (value.isAtomic) {
+		immutable orderId = doir.core.strings.intern(*state.strings, "std.atomics.sequentially_consistent");
+		immutable loaded = creek.emit_state.emitBinaryCall(state, valDoirType, "std.atomics.load", value.doirName, orderId);
+		return creek.emit_state.EmittedValue(loaded, value.typeId, false, false, loaded != doir.core.strings.refused);
+	}
+	const loadCallee = value.isVolatile ? "std.pointers.load_volatile" : "std.pointers.load";
+	immutable loaded = creek.emit_state.emitUnaryCall(state, valDoirType, loadCallee, value.doirName);
 	return creek.emit_state.EmittedValue(loaded, value.typeId, false, false, loaded != doir.core.strings.refused);
+}
+
+/// Stores `sourceValue` into a packed struct/union bitfield lvalue `target` via read-modify-write on its backing storage unit.
+///
+/// Params:
+///   state = Emitter state.
+///   target = Bitfield lvalue (`target.isBitfield == true`).
+///   sourceValue = Value to convert and pack into the bitfield.
+///
+/// Returns: Converted value stored into the bitfield, or invalid on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.emit_state;
+/// creek.emit_state.EmitState state;
+/// creek.emit_state.EmittedValue empty;
+/// assert(!emitBitfieldStore(state, empty, empty).valid);
+/// ---
+creek.emit_state.EmittedValue emitBitfieldStore(ref creek.emit_state.EmitState state, const creek.emit_state.EmittedValue target, const creek.emit_state.EmittedValue sourceValue) {
+	if (!target.valid || !target.isBitfield || !sourceValue.valid) return creek.emit_state.EmittedValue.init;
+	immutable storageType = target.bitfieldStorageType;
+	immutable storageBits = creek.types.scalarBits(creek.types.typeOf(*state.types, storageType).kind);
+	immutable storageDoir = creek.types.ensureDoirType(*state.types, storageType, state.typesBlock, *state.strings);
+	immutable convertedTarget = creek.emit_state.emitConvert(state, sourceValue.doirName, sourceValue.typeId, target.typeId);
+	immutable inStorage = creek.emit_state.emitConvert(state, convertedTarget, target.typeId, storageType);
+
+	immutable ulong widthMask = target.bitWidth >= 64 ? ~0UL : ((1UL << target.bitWidth) - 1UL);
+	immutable ulong shiftedMask = widthMask << target.bitOffset;
+	immutable ulong clearMask = storageBits == 32 ? ((~shiftedMask) & 0xFFFF_FFFFUL) : (~shiftedMask);
+
+	immutable maskConst = creek.emit_state.emitRuntimeInteger(state, storageType, widthMask, creek.emit_state.SignKind.positive);
+	auto packed = creek.emit_state.emitBinaryCall(state, storageDoir, "std.bitwise_and", inStorage, maskConst);
+	if (target.bitOffset > 0) {
+		immutable shiftConst = creek.emit_state.emitRuntimeInteger(state, storageType, cast(ulong) target.bitOffset, creek.emit_state.SignKind.positive);
+		packed = creek.emit_state.emitBinaryCall(state, storageDoir, "std.shift_left", packed, shiftConst);
+	}
+	immutable oldWord = creek.emit_state.emitUnaryCall(state, storageDoir, "std.pointers.load", target.doirName);
+	immutable clearConst = creek.emit_state.emitRuntimeInteger(state, storageType, clearMask, creek.emit_state.SignKind.positive);
+	immutable cleared = creek.emit_state.emitBinaryCall(state, storageDoir, "std.bitwise_and", oldWord, clearConst);
+	immutable merged = creek.emit_state.emitBinaryCall(state, storageDoir, "std.bitwise_or", cleared, packed);
+	immutable stored = creek.emit_state.emitBinaryCall(state, storageDoir, "std.pointers.store", target.doirName, merged);
+	if (stored == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
+	return creek.emit_state.EmittedValue(convertedTarget, target.typeId, false, false, true);
 }
 
 
@@ -176,7 +238,12 @@ private bool isPrattBinaryOp(ref const creek.syntax.grammar.RuleIds rules, parse
 }
 
 private creek.emit_state.EmittedValue emitIntegerNode(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node) {
-	const lit = creek.emit_types.parseIntegerLiteral(state, creek.emit_types.cstTrimmedText(state, node));
+	const raw = creek.emit_types.cstTrimmedText(state, node);
+	if (fp.string.endsWith(raw, "wb") || fp.string.endsWith(raw, "WB")) {
+		cast(void) creek.emit_state.failEmit(state, "arbitrary-precision _BitInt literal suffixes are not yet supported");
+		return creek.emit_state.EmittedValue.init;
+	}
+	const lit = creek.emit_types.parseIntegerLiteral(state, raw);
 	if (lit.kind != creek.emit_types.ConstantKind.integer) return creek.emit_state.EmittedValue.init;
 	immutable name = creek.emit_state.emitRuntimeInteger(state, lit.typeId, cast(ulong) lit.signedValue, creek.emit_state.SignKind.positive);
 	return creek.emit_state.EmittedValue(name, lit.typeId, false, false, name != doir.core.strings.refused);
@@ -192,8 +259,20 @@ private creek.emit_state.EmittedValue emitCharNode(ref creek.emit_state.EmitStat
 private creek.emit_state.EmittedValue emitFloatNode(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node) {
 	const lit = creek.emit_types.parseFloatLiteral(state, creek.emit_types.cstTrimmedText(state, node));
 	if (lit.kind != creek.emit_types.ConstantKind.floating) return creek.emit_state.EmittedValue.init;
-	immutable name = creek.emit_state.emitRuntimeFloat(state, lit.typeId, lit.floatValue);
-	return creek.emit_state.EmittedValue(name, lit.typeId, false, false, name != doir.core.strings.refused);
+	immutable elemKind = creek.types.typeOf(*state.types, lit.typeId).kind;
+	const rawText = elemKind == creek.types.TypeKind.ldouble ? lit.rawFloatText : null;
+	immutable name = creek.emit_state.emitRuntimeFloat(state, lit.typeId, lit.floatValue, rawText);
+	if (name == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
+	if (!lit.isImaginary)
+		return creek.emit_state.EmittedValue(name, lit.typeId, false, false, true);
+	immutable complexKind = elemKind == creek.types.TypeKind.float_
+		? creek.types.TypeKind.complexFloat
+		: (elemKind == creek.types.TypeKind.ldouble ? creek.types.TypeKind.complexLdouble : creek.types.TypeKind.complexDouble);
+	immutable complexType = creek.types.builtinType(*state.types, complexKind);
+	immutable complexDoir = creek.types.ensureDoirType(*state.types, complexType, state.typesBlock, *state.strings);
+	immutable zeroRe = creek.emit_state.emitRuntimeFloat(state, lit.typeId, 0.0);
+	immutable made = creek.emit_state.emitBinaryCall(state, complexDoir, creek.emit_state.complexOpName(complexKind, "make"), zeroRe, name);
+	return creek.emit_state.EmittedValue(made, complexType, false, false, made != doir.core.strings.refused);
 }
 
 private creek.emit_state.EmittedValue emitPredefinedNode(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node) {
@@ -252,7 +331,7 @@ private creek.emit_state.EmittedValue emitIdentifierRef(ref creek.emit_state.Emi
 	}
 	if (sym.kind == creek.emit_state.SymbolKind.localSlot) {
 		immutable slotId = doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
-		return creek.emit_state.EmittedValue(slotId, sym.typeId, true, false, true);
+		return creek.emit_state.EmittedValue(slotId, sym.typeId, true, false, true, sym.isVolatile, sym.isAtomic);
 	}
 	if (sym.kind == creek.emit_state.SymbolKind.globalSlot || sym.kind == creek.emit_state.SymbolKind.externGlobal) {
 		if (!creek.emit_state.materializeExternSymbol(state, *sym)) return creek.emit_state.EmittedValue.init;
@@ -260,7 +339,7 @@ private creek.emit_state.EmittedValue emitIdentifierRef(ref creek.emit_state.Emi
 		immutable ptrDoirType = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
 		immutable refId = doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
 		immutable runtimeAddr = creek.emit_state.emitUnaryCall(state, ptrDoirType, "std.comptime_to_runtime", refId);
-		return creek.emit_state.EmittedValue(runtimeAddr, sym.typeId, true, false, runtimeAddr != doir.core.strings.refused);
+		return creek.emit_state.EmittedValue(runtimeAddr, sym.typeId, true, false, runtimeAddr != doir.core.strings.refused, sym.isVolatile, sym.isAtomic);
 	}
 	if (!creek.emit_state.materializeExternSymbol(state, *sym)) return creek.emit_state.EmittedValue.init;
 	immutable fnId = doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
@@ -288,9 +367,21 @@ private creek.emit_state.EmittedValue emitCommaExpression(ref creek.emit_state.E
 // bounded: `creek.emit_state.maxEmitDepth`, postfix chain (calls, indexing, member access, ++/--)
 private creek.emit_state.EmittedValue emitPostfix(ref creek.emit_state.EmitState state, const(ecrs.registry.EntityId)[] children, size_t depth) @trusted {
 	if (children.length == 0) return creek.emit_state.EmittedValue.init;
-	auto current = emitExpression(state, children[0], depth);
-	if (!current.valid) return current;
-	foreach (suffix; children[1 .. $]) {
+	size_t suffixStart = 1;
+	creek.emit_state.EmittedValue current;
+	if (children.length >= 2 && creek.emit_types.cstTrimmedText(state, children[1]).length > 0 && creek.emit_types.cstTrimmedText(state, children[1])[0] == '(') {
+		const builtinName = creek.emit_types.cstTrimmedText(state, children[0]);
+		if (isBuiltinCallName(builtinName)) {
+			current = emitBuiltinCall(state, builtinName, children[1], depth + 1);
+			if (!current.valid) return current;
+			suffixStart = 2;
+		}
+	}
+	if (suffixStart == 1) {
+		current = emitExpression(state, children[0], depth);
+		if (!current.valid) return current;
+	}
+	foreach (suffix; children[suffixStart .. $]) {
 		const text = creek.emit_types.cstTrimmedText(state, suffix);
 		if (text.length == 0) continue;
 		if (text[0] == '(') current = emitCall(state, current, suffix, depth + 1);
@@ -373,12 +464,16 @@ private creek.emit_state.EmittedValue emitSubscript(ref creek.emit_state.EmitSta
 	immutable ptrDoirType = creek.types.ensureDoirType(*state.types, basePtr.typeId, state.typesBlock, *state.strings);
 	immutable elemAddr = creek.emit_state.emitBinaryCall(state, ptrDoirType, "std.pointers.element_pointer", basePtr.doirName, scaledIndex);
 	immutable elemType = creek.types.typeOf(*state.types, basePtr.typeId).inner;
-	return creek.emit_state.EmittedValue(elemAddr, elemType, true, false, elemAddr != doir.core.strings.refused);
+	immutable quals = creek.types.typeOf(*state.types, basePtr.typeId).pointerQuals;
+	immutable isVol = (cast(ubyte) quals & cast(ubyte) creek.types.PointerQualifiers.volatile_) != 0;
+	immutable isAtom = (cast(ubyte) quals & cast(ubyte) creek.types.PointerQualifiers.atomic_) != 0;
+	return creek.emit_state.EmittedValue(elemAddr, elemType, true, false, elemAddr != doir.core.strings.refused, isVol, isAtom);
 }
 
 private creek.emit_state.EmittedValue emitMemberAccess(ref creek.emit_state.EmitState state, const creek.emit_state.EmittedValue receiver, ecrs.registry.EntityId suffixNode, bool isArrow) @trusted {
 	creek.emit_state.EmittedValue base = receiver;
 	creek.types.TypeId recordId = receiver.typeId;
+	bool inheritedVolatile = receiver.isVolatile;
 	if (isArrow) {
 		base = toRvalue(state, receiver);
 		if (!base.valid || creek.types.typeOf(*state.types, base.typeId).kind != creek.types.TypeKind.pointer) {
@@ -386,6 +481,7 @@ private creek.emit_state.EmittedValue emitMemberAccess(ref creek.emit_state.Emit
 			return creek.emit_state.EmittedValue.init;
 		}
 		recordId = creek.types.typeOf(*state.types, base.typeId).inner;
+		inheritedVolatile = (cast(ubyte) creek.types.typeOf(*state.types, base.typeId).pointerQuals & cast(ubyte) creek.types.PointerQualifiers.volatile_) != 0;
 	} else if (!base.isLvalue) {
 		cast(void) creek.emit_state.failEmit(state, "member access requires an addressable struct or union");
 		return creek.emit_state.EmittedValue.init;
@@ -397,8 +493,18 @@ private creek.emit_state.EmittedValue emitMemberAccess(ref creek.emit_state.Emit
 		cast(void) creek.emit_state.failEmit(state, "struct or union has no such member field");
 		return creek.emit_state.EmittedValue.init;
 	}
-	immutable fieldType = creek.types.typeOf(*state.types, recordId).fields[fieldIndex].fieldType;
-	immutable isErased = creek.types.typeOf(*state.types, recordId).fields[fieldIndex].erasedPointer;
+	const fieldInfo = creek.types.typeOf(*state.types, recordId).fields[fieldIndex];
+	if (fieldInfo.bitWidth > 0) {
+		immutable backingIndex = fieldInfo.backingFieldIndex;
+		immutable backingType = creek.types.typeOf(*state.types, recordId).fields[backingIndex].fieldType;
+		immutable backingPtrType = creek.types.makePointer(*state.types, backingType);
+		immutable backingPtrDoir = creek.types.ensureDoirType(*state.types, backingPtrType, state.typesBlock, *state.strings);
+		immutable backingEntity = creek.emit_state.ensureFieldEntity(state, recordId, backingIndex);
+		immutable backingAddr = creek.emit_state.emitBinaryCall(state, backingPtrDoir, "std.types.field_pointer", base.doirName, backingEntity);
+		return creek.emit_state.EmittedValue(backingAddr, fieldInfo.fieldType, true, false, backingAddr != doir.core.strings.refused, inheritedVolatile, false, true, fieldInfo.bitOffset, fieldInfo.bitWidth, backingType);
+	}
+	immutable fieldType = fieldInfo.fieldType;
+	immutable isErased = fieldInfo.erasedPointer;
 	immutable fieldPtrType = creek.types.makePointer(*state.types, fieldType);
 	immutable fieldPtrDoir = creek.types.ensureDoirType(*state.types, fieldPtrType, state.typesBlock, *state.strings);
 	immutable fieldEntity = creek.emit_state.ensureFieldEntity(state, recordId, fieldIndex);
@@ -408,10 +514,10 @@ private creek.emit_state.EmittedValue emitMemberAccess(ref creek.emit_state.Emit
 		immutable voidPtrPtrDoir = creek.types.ensureDoirType(*state.types, voidPtrPtr, state.typesBlock, *state.strings);
 		immutable rawFieldAddr = creek.emit_state.emitBinaryCall(state, voidPtrPtrDoir, "std.types.field_pointer", base.doirName, fieldEntity);
 		immutable typedAddr = creek.emit_state.emitUnaryCall(state, fieldPtrDoir, "std.reinterpret_bits", rawFieldAddr);
-		return creek.emit_state.EmittedValue(typedAddr, fieldType, true, false, typedAddr != doir.core.strings.refused);
+		return creek.emit_state.EmittedValue(typedAddr, fieldType, true, false, typedAddr != doir.core.strings.refused, inheritedVolatile);
 	}
 	immutable fieldAddr = creek.emit_state.emitBinaryCall(state, fieldPtrDoir, "std.types.field_pointer", base.doirName, fieldEntity);
-	return creek.emit_state.EmittedValue(fieldAddr, fieldType, true, false, fieldAddr != doir.core.strings.refused);
+	return creek.emit_state.EmittedValue(fieldAddr, fieldType, true, false, fieldAddr != doir.core.strings.refused, inheritedVolatile);
 }
 
 private creek.emit_state.EmittedValue emitIncDec(ref creek.emit_state.EmitState state, const creek.emit_state.EmittedValue target, bool isIncrement, bool isPrefix) {
@@ -419,11 +525,21 @@ private creek.emit_state.EmittedValue emitIncDec(ref creek.emit_state.EmitState 
 		cast(void) creek.emit_state.failEmit(state, "increment/decrement requires a modifiable lvalue");
 		return creek.emit_state.EmittedValue.init;
 	}
+	immutable doirType = creek.types.ensureDoirType(*state.types, target.typeId, state.typesBlock, *state.strings);
+	immutable kind = creek.types.typeOf(*state.types, target.typeId).kind;
+	if (target.isAtomic && creek.types.isIntegerKind(kind)) {
+		immutable one = creek.emit_state.emitRuntimeInteger(state, target.typeId, 1UL, creek.emit_state.SignKind.positive);
+		immutable orderId = doir.core.strings.intern(*state.strings, "std.atomics.sequentially_consistent");
+		const fetchOp = isIncrement ? "std.atomics.fetch_add" : "std.atomics.fetch_subtract";
+		immutable oldAtomic = creek.emit_state.emitTernaryCall(state, doirType, fetchOp, target.doirName, one, orderId);
+		if (!isPrefix) return creek.emit_state.EmittedValue(oldAtomic, target.typeId, false, false, oldAtomic != doir.core.strings.refused);
+		immutable nextAtomic = creek.emit_state.emitBinaryCall(state, doirType, isIncrement ? "std.integer.add" : "std.integer.subtract", oldAtomic, one);
+		return creek.emit_state.EmittedValue(nextAtomic, target.typeId, false, false, nextAtomic != doir.core.strings.refused);
+	}
 	immutable oldVal = toRvalue(state, target);
 	if (!oldVal.valid) return oldVal;
-	immutable doirType = creek.types.ensureDoirType(*state.types, target.typeId, state.typesBlock, *state.strings);
 	doir.core.strings.StringId nextVal = doir.core.strings.refused;
-	if (creek.types.typeOf(*state.types, target.typeId).kind == creek.types.TypeKind.pointer) {
+	if (kind == creek.types.TypeKind.pointer) {
 		immutable u64Id = creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
 		immutable delta = creek.emit_state.emitRuntimeInteger(state, u64Id, 1UL, isIncrement ? creek.emit_state.SignKind.positive : creek.emit_state.SignKind.negative);
 		nextVal = creek.emit_state.emitBinaryCall(state, doirType, "std.pointers.element_pointer", oldVal.doirName, delta);
@@ -432,7 +548,13 @@ private creek.emit_state.EmittedValue emitIncDec(ref creek.emit_state.EmitState 
 		const callee = isIncrement ? "std.integer.add" : "std.integer.subtract";
 		nextVal = creek.emit_state.emitBinaryCall(state, doirType, callee, oldVal.doirName, one);
 	}
-	immutable stored = creek.emit_state.emitBinaryCall(state, doirType, "std.pointers.store", target.doirName, nextVal);
+	if (target.isBitfield) {
+		immutable packed = emitBitfieldStore(state, target, creek.emit_state.EmittedValue(nextVal, target.typeId, false, false, true));
+		if (!packed.valid) return creek.emit_state.EmittedValue.init;
+		return creek.emit_state.EmittedValue(isPrefix ? nextVal : oldVal.doirName, target.typeId, false, false, true);
+	}
+	const storeCallee = target.isVolatile ? "std.pointers.store_volatile" : "std.pointers.store";
+	immutable stored = creek.emit_state.emitBinaryCall(state, doirType, storeCallee, target.doirName, nextVal);
 	if (stored == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
 	return creek.emit_state.EmittedValue(isPrefix ? nextVal : oldVal.doirName, target.typeId, false, false, true);
 }
@@ -460,11 +582,13 @@ private creek.emit_state.EmittedValue emitUnary(ref creek.emit_state.EmitState s
 private creek.emit_state.EmittedValue applyUnaryOperator(ref creek.emit_state.EmitState state, const(char)[] opText, ecrs.registry.EntityId operandNode, size_t depth) {
 	if (opText == "&") {
 		immutable lval = emitExpression(state, operandNode, depth);
+		if (lval.valid && !lval.isLvalue && creek.types.typeOf(*state.types, lval.typeId).kind == creek.types.TypeKind.function_)
+			return creek.emit_state.emitFunctionAddress(state, lval.doirName, lval.typeId);
 		if (!lval.valid || !lval.isLvalue) {
 			cast(void) creek.emit_state.failEmit(state, "address-of requires an addressable lvalue");
 			return creek.emit_state.EmittedValue.init;
 		}
-		return creek.emit_state.EmittedValue(lval.doirName, creek.types.makePointer(*state.types, lval.typeId), false, false, true);
+		return creek.emit_state.EmittedValue(lval.doirName, creek.types.makePointer(*state.types, lval.typeId, lvalueQualifiers(lval)), false, false, true);
 	}
 	if (opText == "*") {
 		immutable ptrVal = emitRvalue(state, operandNode, depth);
@@ -472,7 +596,13 @@ private creek.emit_state.EmittedValue applyUnaryOperator(ref creek.emit_state.Em
 			cast(void) creek.emit_state.failEmit(state, "dereference requires a pointer");
 			return creek.emit_state.EmittedValue.init;
 		}
-		return creek.emit_state.EmittedValue(ptrVal.doirName, creek.types.typeOf(*state.types, ptrVal.typeId).inner, true, false, true);
+		immutable innerType = creek.types.typeOf(*state.types, ptrVal.typeId).inner;
+		if (creek.types.typeOf(*state.types, innerType).kind == creek.types.TypeKind.function_)
+			return ptrVal;
+		immutable quals = creek.types.typeOf(*state.types, ptrVal.typeId).pointerQuals;
+		immutable isVol = (cast(ubyte) quals & cast(ubyte) creek.types.PointerQualifiers.volatile_) != 0;
+		immutable isAtom = (cast(ubyte) quals & cast(ubyte) creek.types.PointerQualifiers.atomic_) != 0;
+		return creek.emit_state.EmittedValue(ptrVal.doirName, innerType, true, false, true, isVol, isAtom);
 	}
 	immutable operand = emitRvalue(state, operandNode, depth);
 	if (!operand.valid) return operand;
@@ -482,6 +612,19 @@ private creek.emit_state.EmittedValue applyUnaryOperator(ref creek.emit_state.Em
 		immutable intId = creek.types.builtinType(*state.types, creek.types.TypeKind.int_);
 		immutable asInt = creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "creek.types.c_int"), "creek.ops.bool_to_int", inverted);
 		return creek.emit_state.EmittedValue(asInt, intId, false, false, asInt != doir.core.strings.refused);
+	}
+	immutable opKind = creek.types.typeOf(*state.types, operand.typeId).kind;
+	if (creek.types.isComplexKind(opKind)) {
+		if (opText == "+") return operand;
+		immutable elemType = creek.types.complexElementType(*state.types, operand.typeId);
+		immutable elemDoir = creek.types.ensureDoirType(*state.types, elemType, state.typesBlock, *state.strings);
+		immutable doirType = creek.types.ensureDoirType(*state.types, operand.typeId, state.typesBlock, *state.strings);
+		immutable re = creek.emit_state.emitUnaryCall(state, elemDoir, creek.emit_state.complexOpName(opKind, "real"), operand.doirName);
+		immutable im = creek.emit_state.emitUnaryCall(state, elemDoir, creek.emit_state.complexOpName(opKind, "imag"), operand.doirName);
+		immutable negRe = creek.emit_state.emitUnaryCall(state, elemDoir, "std.float.negate", re);
+		immutable negIm = creek.emit_state.emitUnaryCall(state, elemDoir, "std.float.negate", im);
+		immutable negated = creek.emit_state.emitBinaryCall(state, doirType, creek.emit_state.complexOpName(opKind, "make"), negRe, negIm);
+		return creek.emit_state.EmittedValue(negated, operand.typeId, false, false, negated != doir.core.strings.refused);
 	}
 	immutable promotedType = creek.types.isIntegerKind(creek.types.typeOf(*state.types, operand.typeId).kind)
 		? creek.types.integerPromote(*state.types, operand.typeId)
@@ -508,7 +651,13 @@ private creek.emit_state.EmittedValue emitSizeofOrAlignof(ref creek.emit_state.E
 	if (targetType == creek.types.invalidType && children.length > 0) {
 		const ident = creek.emit_types.extractIdentifierText(state, children[$ - 1]);
 		const sym = creek.emit_state.lookupSymbol(state, ident);
-		if (sym !is null) targetType = sym.typeId;
+		if (sym !is null) {
+			if (!isAlignof && sym.isVla && sym.vlaSizeName != doir.core.strings.unnamed) {
+				immutable sizeTypeId = creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
+				return creek.emit_state.EmittedValue(sym.vlaSizeName, sizeTypeId, false, false, true);
+			}
+			targetType = sym.typeId;
+		}
 	}
 	if (targetType == creek.types.invalidType) {
 		cast(void) creek.emit_state.failEmit(state, "cannot determine type for sizeof/alignof");
@@ -585,7 +734,18 @@ private creek.emit_state.EmittedValue emitBinaryValues(ref creek.emit_state.Emit
 	immutable leftConverted = creek.emit_state.emitConvert(state, leftVal.doirName, leftVal.typeId, commonType);
 	immutable rightConverted = creek.emit_state.emitConvert(state, rightVal.doirName, rightVal.typeId, commonType);
 	immutable doirType = creek.types.ensureDoirType(*state.types, commonType, state.typesBlock, *state.strings);
-	immutable isFloat = creek.types.isFloatKind(creek.types.typeOf(*state.types, commonType).kind);
+	immutable commonKind = creek.types.typeOf(*state.types, commonType).kind;
+	if (creek.types.isComplexKind(commonKind)) {
+		const(char)[] complexOp;
+		if (rule == rules.opAdd) complexOp = "add";
+		else if (rule == rules.opSub) complexOp = "sub";
+		else if (rule == rules.opMul) complexOp = "mul";
+		else if (rule == rules.opDiv) complexOp = "div";
+		else return creek.emit_state.EmittedValue.init;
+		immutable outcome = creek.emit_state.emitBinaryCall(state, doirType, creek.emit_state.complexOpName(commonKind, complexOp), leftConverted, rightConverted);
+		return creek.emit_state.EmittedValue(outcome, commonType, false, false, outcome != doir.core.strings.refused);
+	}
+	immutable isFloat = creek.types.isFloatKind(commonKind);
 
 	const(char)[] callee;
 	if (rule == rules.opAdd) callee = isFloat ? "std.float.add" : "std.integer.add";
@@ -631,7 +791,10 @@ private creek.emit_state.EmittedValue emitComparison(ref creek.emit_state.EmitSt
 	creek.types.TypeId commonType = leftIsPtr ? leftVal.typeId : (rightIsPtr ? rightVal.typeId : creek.types.usualArithmeticType(*state.types, leftVal.typeId, rightVal.typeId));
 	immutable leftConverted = creek.emit_state.emitConvert(state, leftVal.doirName, leftVal.typeId, commonType);
 	immutable rightConverted = creek.emit_state.emitConvert(state, rightVal.doirName, rightVal.typeId, commonType);
-	immutable isFloat = creek.types.isFloatKind(creek.types.typeOf(*state.types, commonType).kind);
+	immutable commonKind = creek.types.typeOf(*state.types, commonType).kind;
+	if (creek.types.isComplexKind(commonKind))
+		return emitComplexComparison(state, rule == rules.opEq, commonType, leftConverted, rightConverted);
+	immutable isFloat = creek.types.isFloatKind(commonKind);
 
 	const(char)[] callee;
 	if (rule == rules.opEq) callee = isFloat ? "std.float.is_equal" : "std.integer.is_equal";
@@ -734,6 +897,16 @@ private creek.emit_state.EmittedValue emitAssignment(ref creek.emit_state.EmitSt
 	immutable rightSource = emitRvalue(state, rhsNode, depth);
 	if (!rightSource.valid) return rightSource;
 	const opText = creek.emit_types.cstTrimmedText(state, opNode);
+	if (leftTarget.isAtomic && opText != "=" && creek.types.isIntegerKind(creek.types.typeOf(*state.types, leftTarget.typeId).kind)) {
+		const fetchOp = atomicCompoundFetchOp(opText);
+		if (fetchOp.length > 0) {
+			immutable rhsConv = creek.emit_state.emitConvert(state, rightSource.doirName, rightSource.typeId, leftTarget.typeId);
+			immutable destDoir = creek.types.ensureDoirType(*state.types, leftTarget.typeId, state.typesBlock, *state.strings);
+			immutable orderId = doir.core.strings.intern(*state.strings, "std.atomics.sequentially_consistent");
+			immutable oldVal = creek.emit_state.emitTernaryCall(state, destDoir, fetchOp, leftTarget.doirName, rhsConv, orderId);
+			return emitBinaryValues(state, compoundOpRule(state.grammar.rules, opText), creek.emit_state.EmittedValue(oldVal, leftTarget.typeId, false, false, oldVal != doir.core.strings.refused), creek.emit_state.EmittedValue(rhsConv, leftTarget.typeId, false, false, true));
+		}
+	}
 	creek.emit_state.EmittedValue valueToStore = rightSource;
 	if (opText != "=") {
 		immutable currentVal = toRvalue(state, leftTarget);
@@ -741,10 +914,269 @@ private creek.emit_state.EmittedValue emitAssignment(ref creek.emit_state.EmitSt
 		valueToStore = emitBinaryValues(state, binRule, currentVal, rightSource);
 		if (!valueToStore.valid) return valueToStore;
 	}
+	if (leftTarget.isBitfield) return emitBitfieldStore(state, leftTarget, valueToStore);
 	immutable converted = creek.emit_state.emitConvert(state, valueToStore.doirName, valueToStore.typeId, leftTarget.typeId);
 	immutable destDoirType = creek.types.ensureDoirType(*state.types, leftTarget.typeId, state.typesBlock, *state.strings);
-	immutable stored = creek.emit_state.emitBinaryCall(state, destDoirType, "std.pointers.store", leftTarget.doirName, converted);
+	if (leftTarget.isAtomic) {
+		immutable orderId = doir.core.strings.intern(*state.strings, "std.atomics.sequentially_consistent");
+		immutable stored = creek.emit_state.emitTernaryCall(state, destDoirType, "std.atomics.store", leftTarget.doirName, converted, orderId);
+		return creek.emit_state.EmittedValue(stored, leftTarget.typeId, false, false, stored != doir.core.strings.refused);
+	}
+	const storeCallee = leftTarget.isVolatile ? "std.pointers.store_volatile" : "std.pointers.store";
+	immutable stored = creek.emit_state.emitBinaryCall(state, destDoirType, storeCallee, leftTarget.doirName, converted);
 	return creek.emit_state.EmittedValue(stored, leftTarget.typeId, false, false, stored != doir.core.strings.refused);
+}
+
+private creek.types.PointerQualifiers lvalueQualifiers(const creek.emit_state.EmittedValue value) @safe {
+	ubyte bits = 0;
+	if (value.isVolatile) bits |= cast(ubyte) creek.types.PointerQualifiers.volatile_;
+	if (value.isAtomic) bits |= cast(ubyte) creek.types.PointerQualifiers.atomic_;
+	return cast(creek.types.PointerQualifiers) bits;
+}
+
+private creek.emit_state.EmittedValue emitBitfieldLoad(ref creek.emit_state.EmitState state, const creek.emit_state.EmittedValue target) {
+	immutable storageType = target.bitfieldStorageType;
+	immutable storageBits = creek.types.scalarBits(creek.types.typeOf(*state.types, storageType).kind);
+	immutable storageDoir = creek.types.ensureDoirType(*state.types, storageType, state.typesBlock, *state.strings);
+	immutable rawWord = creek.emit_state.emitUnaryCall(state, storageDoir, "std.pointers.load", target.doirName);
+	if (creek.types.isSignedKind(creek.types.typeOf(*state.types, target.typeId).kind)) {
+		immutable signedStorage = creek.types.builtinType(*state.types, storageBits == 64 ? creek.types.TypeKind.long_ : creek.types.TypeKind.int_);
+		immutable signedDoir = creek.types.ensureDoirType(*state.types, signedStorage, state.typesBlock, *state.strings);
+		auto word = creek.emit_state.emitUnaryCall(state, signedDoir, "std.reinterpret_bits", rawWord);
+		immutable leftShift = storageBits - (target.bitOffset + target.bitWidth);
+		if (leftShift > 0) {
+			immutable shiftL = creek.emit_state.emitRuntimeInteger(state, signedStorage, cast(ulong) leftShift, creek.emit_state.SignKind.positive);
+			word = creek.emit_state.emitBinaryCall(state, signedDoir, "std.shift_left", word, shiftL);
+		}
+		immutable rightShift = storageBits - target.bitWidth;
+		if (rightShift > 0) {
+			immutable shiftR = creek.emit_state.emitRuntimeInteger(state, signedStorage, cast(ulong) rightShift, creek.emit_state.SignKind.positive);
+			word = creek.emit_state.emitBinaryCall(state, signedDoir, "std.shift_right", word, shiftR);
+		}
+		immutable converted = creek.emit_state.emitConvert(state, word, signedStorage, target.typeId);
+		return creek.emit_state.EmittedValue(converted, target.typeId, false, false, converted != doir.core.strings.refused);
+	}
+	doir.core.strings.StringId word = rawWord;
+	if (target.bitOffset > 0) {
+		immutable shiftR = creek.emit_state.emitRuntimeInteger(state, storageType, cast(ulong) target.bitOffset, creek.emit_state.SignKind.positive);
+		word = creek.emit_state.emitBinaryCall(state, storageDoir, "std.shift_right", word, shiftR);
+	}
+	if (target.bitWidth < storageBits) {
+		immutable ulong mask = (1UL << target.bitWidth) - 1UL;
+		immutable maskConst = creek.emit_state.emitRuntimeInteger(state, storageType, mask, creek.emit_state.SignKind.positive);
+		word = creek.emit_state.emitBinaryCall(state, storageDoir, "std.bitwise_and", word, maskConst);
+	}
+	immutable converted = creek.emit_state.emitConvert(state, word, storageType, target.typeId);
+	return creek.emit_state.EmittedValue(converted, target.typeId, false, false, converted != doir.core.strings.refused);
+}
+
+private creek.emit_state.EmittedValue emitComplexComparison(ref creek.emit_state.EmitState state, bool isEqual, creek.types.TypeId complexType, doir.core.strings.StringId leftName, doir.core.strings.StringId rightName) {
+	immutable kind = creek.types.typeOf(*state.types, complexType).kind;
+	immutable elemType = creek.types.complexElementType(*state.types, complexType);
+	immutable elemDoir = creek.types.ensureDoirType(*state.types, elemType, state.typesBlock, *state.strings);
+	immutable u1Doir = doir.core.strings.intern(*state.strings, "std.numbers.u1");
+	immutable leftRe = creek.emit_state.emitUnaryCall(state, elemDoir, creek.emit_state.complexOpName(kind, "real"), leftName);
+	immutable leftIm = creek.emit_state.emitUnaryCall(state, elemDoir, creek.emit_state.complexOpName(kind, "imag"), leftName);
+	immutable rightRe = creek.emit_state.emitUnaryCall(state, elemDoir, creek.emit_state.complexOpName(kind, "real"), rightName);
+	immutable rightIm = creek.emit_state.emitUnaryCall(state, elemDoir, creek.emit_state.complexOpName(kind, "imag"), rightName);
+	const cmpCallee = isEqual ? "std.float.is_equal" : "std.float.is_not_equal";
+	const combCallee = isEqual ? "std.logical_and" : "std.logical_or";
+	immutable reCmp = creek.emit_state.emitBinaryCall(state, u1Doir, cmpCallee, leftRe, rightRe);
+	immutable imCmp = creek.emit_state.emitBinaryCall(state, u1Doir, cmpCallee, leftIm, rightIm);
+	immutable flag = creek.emit_state.emitBinaryCall(state, u1Doir, combCallee, reCmp, imCmp);
+	immutable intId = creek.types.builtinType(*state.types, creek.types.TypeKind.int_);
+	immutable asInt = creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "creek.types.c_int"), "creek.ops.bool_to_int", flag);
+	return creek.emit_state.EmittedValue(asInt, intId, false, false, asInt != doir.core.strings.refused);
+}
+
+private const(char)[] atomicCompoundFetchOp(const(char)[] opText) @safe {
+	if (opText == "+=") return "std.atomics.fetch_add";
+	if (opText == "-=") return "std.atomics.fetch_subtract";
+	if (opText == "&=") return "std.atomics.fetch_and";
+	if (opText == "|=") return "std.atomics.fetch_or";
+	if (opText == "^=") return "std.atomics.fetch_xor";
+	return null;
+}
+
+private bool isBuiltinCallName(const(char)[] name) @safe {
+	return name == "__builtin_va_start" || name == "__builtin_va_end" || name == "__builtin_va_copy"
+		|| name == "__builtin_va_arg" || name == "__builtin_complex"
+		|| name == "creal" || name == "cimag" || name == "crealf" || name == "cimagf"
+		|| name == "creall" || name == "cimagl"
+		|| fp.string.startsWith(name, "__creek_atomic_");
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, compiler builtin calls (`va_*`, `_Complex`, `<stdatomic.h>`)
+private creek.emit_state.EmittedValue emitBuiltinCall(ref creek.emit_state.EmitState state, const(char)[] name, ecrs.registry.EntityId suffixNode, size_t depth) @trusted {
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) argNodes;
+	scope(exit) fp.dynarray.free(argNodes);
+	collectCallArguments(state, suffixNode, argNodes);
+	const arguments = fp.dynarray.slice(argNodes);
+	if (fp.string.startsWith(name, "__builtin_va_"))
+		return emitVariadicBuiltin(state, name, arguments, depth);
+	if (name == "__builtin_complex" || fp.string.startsWith(name, "creal") || fp.string.startsWith(name, "cimag"))
+		return emitComplexBuiltin(state, name, arguments, depth);
+	return emitAtomicBuiltin(state, name, arguments, depth);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, `va_start`, `va_end`, `va_copy`, `va_arg`
+private creek.emit_state.EmittedValue emitVariadicBuiltin(ref creek.emit_state.EmitState state, const(char)[] name, const(ecrs.registry.EntityId)[] arguments, size_t depth) @trusted {
+	immutable voidType = creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	if (name == "__builtin_va_start" || name == "__builtin_va_end") {
+		if (arguments.length < 1) return creek.emit_state.EmittedValue.init;
+		immutable apVal = emitRvalue(state, arguments[0], depth);
+		if (!apVal.valid) return creek.emit_state.EmittedValue.init;
+		immutable callee = doir.core.strings.intern(*state.strings, name == "__builtin_va_start" ? "std.variadic.start" : "std.variadic.end");
+		immutable doir.core.strings.StringId[1] callArgs = [apVal.doirName];
+		if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, callee, callArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.EmittedValue.init;
+		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, voidType, false, true, true);
+	}
+	if (name == "__builtin_va_copy") {
+		if (arguments.length < 2) return creek.emit_state.EmittedValue.init;
+		immutable dstVal = emitRvalue(state, arguments[0], depth);
+		immutable srcVal = emitRvalue(state, arguments[1], depth);
+		if (!dstVal.valid || !srcVal.valid) return creek.emit_state.EmittedValue.init;
+		immutable callee = doir.core.strings.intern(*state.strings, "std.variadic.copy");
+		immutable doir.core.strings.StringId[2] callArgs = [dstVal.doirName, srcVal.doirName];
+		if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, callee, callArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.EmittedValue.init;
+		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, voidType, false, true, true);
+	}
+	if (arguments.length < 2) return creek.emit_state.EmittedValue.init;
+	immutable apVal = emitRvalue(state, arguments[0], depth);
+	if (!apVal.valid) return creek.emit_state.EmittedValue.init;
+	const typeText = creek.emit_types.cstTrimmedText(state, arguments[1]);
+	immutable savedRoot = state.cstRoot;
+	auto reparsed = creek.syntax.grammar.parseInto(*state.grammar, *state.store, typeText, creek.syntax.grammar.GrammarEntry.standaloneTypeName);
+	if (!reparsed.ok) {
+		cast(void) creek.emit_state.failEmit(state, "invalid type name in `va_arg`");
+		return creek.emit_state.EmittedValue.init;
+	}
+	state.cstRoot = reparsed.root;
+	scope(exit) state.cstRoot = savedRoot;
+	immutable typeNameNode = creek.emit_types.findDirectChild(state, reparsed.root, state.grammar.rules.typeName);
+	immutable targetType = creek.emit_types.resolveTypeName(state, typeNameNode, depth + 1);
+	if (targetType == creek.types.invalidType) {
+		cast(void) creek.emit_state.failEmit(state, "unresolved type in `va_arg`");
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable targetDoir = creek.types.ensureDoirType(*state.types, targetType, state.typesBlock, *state.strings);
+	immutable extracted = creek.emit_state.emitBinaryCall(state, targetDoir, "std.variadic.arg", apVal.doirName, targetDoir);
+	return creek.emit_state.EmittedValue(extracted, targetType, false, false, extracted != doir.core.strings.refused);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, `__builtin_complex`, `creal*`, `cimag*`
+private creek.emit_state.EmittedValue emitComplexBuiltin(ref creek.emit_state.EmitState state, const(char)[] name, const(ecrs.registry.EntityId)[] arguments, size_t depth) {
+	if (name == "__builtin_complex") {
+		if (arguments.length < 2) return creek.emit_state.EmittedValue.init;
+		immutable reVal = emitRvalue(state, arguments[0], depth);
+		immutable imVal = emitRvalue(state, arguments[1], depth);
+		if (!reVal.valid || !imVal.valid) return creek.emit_state.EmittedValue.init;
+		immutable elemKind = creek.types.typeOf(*state.types, reVal.typeId).kind;
+		immutable complexKind = elemKind == creek.types.TypeKind.float_
+			? creek.types.TypeKind.complexFloat
+			: (elemKind == creek.types.TypeKind.ldouble ? creek.types.TypeKind.complexLdouble : creek.types.TypeKind.complexDouble);
+		immutable complexType = creek.types.builtinType(*state.types, complexKind);
+		immutable elemType = creek.types.complexElementType(*state.types, complexType);
+		immutable reConv = creek.emit_state.emitConvert(state, reVal.doirName, reVal.typeId, elemType);
+		immutable imConv = creek.emit_state.emitConvert(state, imVal.doirName, imVal.typeId, elemType);
+		immutable complexDoir = creek.types.ensureDoirType(*state.types, complexType, state.typesBlock, *state.strings);
+		immutable made = creek.emit_state.emitBinaryCall(state, complexDoir, creek.emit_state.complexOpName(complexKind, "make"), reConv, imConv);
+		return creek.emit_state.EmittedValue(made, complexType, false, false, made != doir.core.strings.refused);
+	}
+	if (arguments.length < 1) return creek.emit_state.EmittedValue.init;
+	immutable argVal = emitRvalue(state, arguments[0], depth);
+	if (!argVal.valid) return creek.emit_state.EmittedValue.init;
+	immutable isReal = fp.string.startsWith(name, "creal");
+	immutable isFloat32 = name == "crealf" || name == "cimagf";
+	immutable isLongDouble = name == "creall" || name == "cimagl";
+	immutable complexKind = isFloat32
+		? creek.types.TypeKind.complexFloat
+		: (isLongDouble ? creek.types.TypeKind.complexLdouble : creek.types.TypeKind.complexDouble);
+	immutable complexType = creek.types.builtinType(*state.types, complexKind);
+	immutable elemType = creek.types.complexElementType(*state.types, complexType);
+	immutable elemDoir = creek.types.ensureDoirType(*state.types, elemType, state.typesBlock, *state.strings);
+	immutable convComplex = creek.emit_state.emitConvert(state, argVal.doirName, argVal.typeId, complexType);
+	immutable part = creek.emit_state.emitUnaryCall(state, elemDoir, creek.emit_state.complexOpName(complexKind, isReal ? "real" : "imag"), convComplex);
+	return creek.emit_state.EmittedValue(part, elemType, false, false, part != doir.core.strings.refused);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, `<stdatomic.h>` builtin lowering
+private creek.emit_state.EmittedValue emitAtomicBuiltin(ref creek.emit_state.EmitState state, const(char)[] name, const(ecrs.registry.EntityId)[] arguments, size_t depth) {
+	immutable voidType = creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	if (name == "__creek_atomic_fence" && arguments.length >= 1) {
+		immutable orderId = atomicOrderName(state, arguments[0], depth);
+		immutable callee = doir.core.strings.intern(*state.strings, "std.atomics.fence");
+		immutable doir.core.strings.StringId[1] callArgs = [orderId];
+		if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, callee, callArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.EmittedValue.init;
+		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, voidType, false, true, true);
+	}
+	if (arguments.length < 2) return creek.emit_state.EmittedValue.init;
+	immutable ptrVal = emitRvalue(state, arguments[0], depth);
+	if (!ptrVal.valid || creek.types.typeOf(*state.types, ptrVal.typeId).kind != creek.types.TypeKind.pointer)
+		return creek.emit_state.EmittedValue.init;
+	immutable elemType = creek.types.typeOf(*state.types, ptrVal.typeId).inner;
+	immutable elemDoir = creek.types.ensureDoirType(*state.types, elemType, state.typesBlock, *state.strings);
+	if (name == "__creek_atomic_load") {
+		immutable orderId = atomicOrderName(state, arguments[1], depth);
+		immutable loaded = creek.emit_state.emitBinaryCall(state, elemDoir, "std.atomics.load", ptrVal.doirName, orderId);
+		return creek.emit_state.EmittedValue(loaded, elemType, false, false, loaded != doir.core.strings.refused);
+	}
+	if (name == "__creek_atomic_cas_strong" || name == "__creek_atomic_cas_weak") {
+		if (arguments.length < 5) return creek.emit_state.EmittedValue.init;
+		immutable expVal = emitRvalue(state, arguments[1], depth);
+		immutable desVal = emitRvalue(state, arguments[2], depth);
+		if (!expVal.valid || !desVal.valid) return creek.emit_state.EmittedValue.init;
+		immutable desConv = creek.emit_state.emitConvert(state, desVal.doirName, desVal.typeId, elemType);
+		immutable succOrd = atomicOrderName(state, arguments[3], depth);
+		immutable failOrd = atomicOrderName(state, arguments[4], depth);
+		immutable flagName = creek.emit_state.freshName(state, "_cas_");
+		immutable u1Doir = doir.core.strings.intern(*state.strings, "std.numbers.u1");
+		immutable casCallee = doir.core.strings.intern(*state.strings, name == "__creek_atomic_cas_strong" ? "std.atomics.compare_exchange_strong" : "std.atomics.compare_exchange_weak");
+		immutable doir.core.strings.StringId[5] casArgs = [ptrVal.doirName, expVal.doirName, desConv, succOrd, failOrd];
+		if (doir.core.builders.pushCall(state.activeBlock, flagName, u1Doir, casCallee, casArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.EmittedValue.init;
+		immutable boolId = creek.types.builtinType(*state.types, creek.types.TypeKind.bool_);
+		immutable boolDoir = creek.types.ensureDoirType(*state.types, boolId, state.typesBlock, *state.strings);
+		immutable widened = creek.emit_state.emitUnaryCall(state, boolDoir, "std.numbers.widen", flagName);
+		return creek.emit_state.EmittedValue(widened, boolId, false, false, widened != doir.core.strings.refused);
+	}
+	if (arguments.length < 3) return creek.emit_state.EmittedValue.init;
+	immutable argVal = emitRvalue(state, arguments[1], depth);
+	if (!argVal.valid) return creek.emit_state.EmittedValue.init;
+	immutable argConv = creek.emit_state.emitConvert(state, argVal.doirName, argVal.typeId, elemType);
+	immutable orderId = atomicOrderName(state, arguments[2], depth);
+	const doirOp = atomicBuiltinDoirOp(name);
+	immutable outcome = creek.emit_state.emitTernaryCall(state, elemDoir, doirOp, ptrVal.doirName, argConv, orderId);
+	if (name == "__creek_atomic_store")
+		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, voidType, false, true, outcome != doir.core.strings.refused);
+	return creek.emit_state.EmittedValue(outcome, elemType, false, false, outcome != doir.core.strings.refused);
+}
+
+private const(char)[] atomicBuiltinDoirOp(const(char)[] name) @safe {
+	if (name == "__creek_atomic_store") return "std.atomics.store";
+	if (name == "__creek_atomic_exchange") return "std.atomics.exchange";
+	if (name == "__creek_atomic_fetch_add") return "std.atomics.fetch_add";
+	if (name == "__creek_atomic_fetch_sub") return "std.atomics.fetch_subtract";
+	if (name == "__creek_atomic_fetch_and") return "std.atomics.fetch_and";
+	if (name == "__creek_atomic_fetch_or") return "std.atomics.fetch_or";
+	return "std.atomics.fetch_xor";
+}
+
+private doir.core.strings.StringId atomicOrderName(ref creek.emit_state.EmitState state, ecrs.registry.EntityId orderNode, size_t depth) {
+	auto folded = creek.emit_types.evaluateConstantExpr(state, orderNode, depth + 1);
+	scope(exit) creek.emit_types.freeConstantValue(folded);
+	if (folded.kind == creek.emit_types.ConstantKind.integer) {
+		if (folded.signedValue == 0) return doir.core.strings.intern(*state.strings, "std.atomics.relaxed");
+		if (folded.signedValue == 1 || folded.signedValue == 2) return doir.core.strings.intern(*state.strings, "std.atomics.acquire");
+		if (folded.signedValue == 3) return doir.core.strings.intern(*state.strings, "std.atomics.release");
+		if (folded.signedValue == 4) return doir.core.strings.intern(*state.strings, "std.atomics.acquire_release");
+	}
+	return doir.core.strings.intern(*state.strings, "std.atomics.sequentially_consistent");
 }
 
 private parse.grammar.RuleId compoundOpRule(ref const creek.syntax.grammar.RuleIds rules, const(char)[] opText) @safe {

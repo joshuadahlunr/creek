@@ -214,7 +214,8 @@ CompileResult compileSource(const(char)[] source, ref const CompileOptions optio
 		return failDriver(outcome, "out of memory initializing type table");
 
 	auto rootBlock = doir.core.builders.createRoot(store);
-	if (rootBlock.block == ecrs.registry.invalidEntity)
+	auto typesBlock = doir.core.builders.createRoot(store);
+	if (rootBlock.block == ecrs.registry.invalidEntity || typesBlock.block == ecrs.registry.invalidEntity)
 		return failDriver(outcome, "out of memory creating DOIR root block");
 
 	immutable emitMode = options.action == ActionKind.compileObject
@@ -224,13 +225,14 @@ CompileResult compileSource(const(char)[] source, ref const CompileOptions optio
 	scope(exit) creek.emit_state.free(state);
 	if (!creek.emit_state.initializeEmitState(state, store, strings, grammar, types, rootBlock, emitMode))
 		return failDriver(outcome, "out of memory initializing emitter state");
+	state.typesBlock = typesBlock;
 
 	if (!prepareRootPrelude(state, engine, options, outcome))
 		return outcome;
 
 	creek.headers.HeaderModuleCache headerCache;
 	scope(exit) creek.headers.free(headerCache);
-	creek.preprocess.PreprocessOptions preOptions = buildPreprocessOptions(options, headerCache, store, strings, grammar, types, rootBlock);
+	creek.preprocess.PreprocessOptions preOptions = buildPreprocessOptions(options, headerCache, store, strings, grammar, types, rootBlock, typesBlock);
 
 	const sourcePath = options.sourcePath.length > 0 ? options.sourcePath : "<stdin>";
 	auto preprocessed = creek.preprocess.preprocessSource(store, sourcePath, source, preOptions);
@@ -303,7 +305,7 @@ private bool prepareRootPrelude(ref creek.emit_state.EmitState state, ref doir.q
 	return true;
 }
 
-private creek.preprocess.PreprocessOptions buildPreprocessOptions(ref const CompileOptions options, ref creek.headers.HeaderModuleCache cache, ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref const creek.syntax.grammar.CreekGrammar grammar, ref creek.types.TypeTable types, doir.core.builders.BlockBuilder rootBlock) {
+private creek.preprocess.PreprocessOptions buildPreprocessOptions(ref const CompileOptions options, ref creek.headers.HeaderModuleCache cache, ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref const creek.syntax.grammar.CreekGrammar grammar, ref creek.types.TypeTable types, doir.core.builders.BlockBuilder rootBlock, doir.core.builders.BlockBuilder typesBlock) {
 	creek.preprocess.PreprocessOptions preOptions;
 	preOptions.includeDirs = options.includeDirs;
 	preOptions.defines = options.defines;
@@ -312,6 +314,7 @@ private creek.preprocess.PreprocessOptions buildPreprocessOptions(ref const Comp
 	immutable needsDoir = options.action != ActionKind.preprocessOnly && options.action != ActionKind.checkSyntax;
 	if (needsDoir && options.headerModules == HeaderModulePolicy.enabled) {
 		creek.headers.initializeCache(cache, store, strings, grammar, types, rootBlock);
+		cache.typesBlock = typesBlock;
 		preOptions.promoteHook = creek.headers.makePromoteHook(cache);
 	}
 	return preOptions;
@@ -329,6 +332,8 @@ private CompileResult lowerAndBuild(ref CompileResult outcome, ref creek.emit_st
 		if (!creek.emit_stmt.emitProgramEntry(state))
 			return failDriver(outcome, fp.string.slice(state.errorMessage));
 	}
+	if (!creek.emit_state.spliceTypesIntoRoot(*engine.store, rootBlock.block, state.typesBlock.block))
+		return failDriver(outcome, "out of memory ordering DOIR type declarations");
 	if (!creek.emit_state.assignTreePositions(*engine.store, engine.positions, rootBlock.block, source.length))
 		return failDriver(outcome, "out of memory assigning DOIR lexical positions");
 

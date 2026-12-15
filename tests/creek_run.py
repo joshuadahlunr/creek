@@ -253,6 +253,220 @@ def test_relocatable_object_abi(work_dir, cache_dir):
 		raise RuntimeError(f"linked_host output mismatch: {output!r}")
 
 
+def test_control_flow_and_fnptrs(work_dir, cache_dir):
+	"""Exercises `switch` fallthrough, nested `switch`, `continue` in `switch`, `goto`, function pointers, and `const` vtables."""
+	source_path = work_dir / "cf_fp.c"
+	binary_path = work_dir / "cf_fp"
+	source_path.write_text(
+		"#include <stdio.h>\n"
+		"int op_add(int a, int b) { return a + b; }\n"
+		"int op_mul(int a, int b) { return a * b; }\n"
+		"struct OpEntry { const char *name; int (*fn)(int, int); };\n"
+		"static const struct OpEntry vtable[] = {\n"
+		"\t{ .name = \"add\", .fn = op_add },\n"
+		"\t{ .name = \"mul\", .fn = &op_mul },\n"
+		"};\n"
+		"int classify(int n) {\n"
+		"\tint acc = 0;\n"
+		"\tfor (int i = 0; i < n; ++i) {\n"
+		"\t\tswitch (i) {\n"
+		"\t\tcase 0:\n"
+		"\t\tcase 1:\n"
+		"\t\t\tacc += 10;\n"
+		"\t\t\tbreak;\n"
+		"\t\tcase 2:\n"
+		"\t\t\tacc += 5;\n"
+		"\t\t\tcontinue;\n"
+		"\t\tdefault:\n"
+		"\t\t\tswitch (i & 1) {\n"
+		"\t\t\tcase 0: acc += 1; break;\n"
+		"\t\t\tdefault: acc += 2; break;\n"
+		"\t\t\t}\n"
+		"\t\t\tbreak;\n"
+		"\t\t}\n"
+		"\t\tacc += 100;\n"
+		"\t}\n"
+		"\tif (acc > 0) goto finish;\n"
+		"\tacc = -1;\n"
+		"finish:\n"
+		"\treturn acc;\n"
+		"}\n"
+		"int main(void) {\n"
+		"\tint (*f0)(int, int) = vtable[0].fn;\n"
+		"\tint (*f1)(int, int) = vtable[1].fn;\n"
+		"\tint r = f0(3, 4) + (*f1)(5, 6);\n"
+		"\tprintf(\"cf=%d r=%d names=%s,%s\\n\", classify(5), r, vtable[0].name, vtable[1].name);\n"
+		"\tfflush(stdout);\n"
+		"\treturn 0;\n"
+		"}\n",
+		encoding="utf-8",
+	)
+	run_checked([str(CREEK), "--module-root", str(cache_dir), str(source_path), "-o", str(binary_path)], work_dir, "compile cf_fp.c")
+	expected = "cf=428 r=37 names=add,mul\n"
+	output = run_checked([str(binary_path)], work_dir, "run cf_fp").stdout
+	if output != expected:
+		raise RuntimeError(f"cf_fp.c output mismatch: expected {expected!r}, got {output!r}")
+
+
+def test_initializers_and_statics(work_dir, cache_dir):
+	"""Exercises designated, nested, empty `{}`, `char[]`, 2D array, compound literal, `static` local, and relocated global initializers."""
+	source_path = work_dir / "inits.c"
+	binary_path = work_dir / "inits"
+	source_path.write_text(
+		"#include <stdio.h>\n"
+		"struct Pair { int x; int y; };\n"
+		"static int g_nums[4] = { 10, 20, 30, 40 };\n"
+		"static int *const g_ptr2 = &g_nums[2];\n"
+		"static const struct Pair g_pair = { .y = 9, .x = 4 };\n"
+		"static const char g_tag[] = \"ok\";\n"
+		"int next_id(void) {\n"
+		"\tstatic int counter = 100;\n"
+		"\tcounter += 1;\n"
+		"\treturn counter;\n"
+		"}\n"
+		"int main(void) {\n"
+		"\tint arr[] = { [2] = 5, 6 };\n"
+		"\tint mat[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } };\n"
+		"\tint zeroed[3] = {};\n"
+		"\tchar msg[] = \"hi\";\n"
+		"\tstruct Pair p = (struct Pair){ .x = arr[2] + mat[1][2], .y = g_pair.x + g_pair.y };\n"
+		"\tint c1 = next_id();\n"
+		"\tint c2 = next_id();\n"
+		"\tprintf(\"p=%d,%d a=%d,%d z=%d s=%s,%s g=%d c=%d,%d\\n\",\n"
+		"\t\tp.x, p.y, arr[0], arr[3], zeroed[1], msg, g_tag, *g_ptr2, c1, c2);\n"
+		"\tfflush(stdout);\n"
+		"\treturn 0;\n"
+		"}\n",
+		encoding="utf-8",
+	)
+	run_checked([str(CREEK), "--module-root", str(cache_dir), str(source_path), "-o", str(binary_path)], work_dir, "compile inits.c")
+	expected = "p=11,13 a=0,6 z=0 s=hi,ok g=30 c=101,102\n"
+	output = run_checked([str(binary_path)], work_dir, "run inits").stdout
+	if output != expected:
+		raise RuntimeError(f"inits.c output mismatch: expected {expected!r}, got {output!r}")
+
+
+def test_c23_types_qualifiers_and_bitfields(work_dir, cache_dir):
+	"""Exercises `alignas`, `thread_local`, `volatile`, `<stdatomic.h>`, signed/unsigned bitfields, and runtime VLAs."""
+	source_path = work_dir / "c23_types.c"
+	binary_path = work_dir / "c23_types"
+	source_path.write_text(
+		"#include <stdio.h>\n"
+		"#include <stdalign.h>\n"
+		"#include <stdatomic.h>\n"
+		"alignas(64) int g_aligned64 = 7;\n"
+		"thread_local int g_tls = 41;\n"
+		"struct Bits { unsigned int a : 3; int b : 5; unsigned int : 0; unsigned int c : 4; };\n"
+		"struct SAlign { alignas(64) int v; };\n"
+		"int sum_vla(int n) {\n"
+		"\tint buf[n];\n"
+		"\tfor (int i = 0; i < n; ++i) buf[i] = i + 1;\n"
+		"\tint total = 0;\n"
+		"\tfor (int i = 0; i < n; ++i) total += buf[i];\n"
+		"\treturn total + (int) sizeof(buf);\n"
+		"}\n"
+		"int main(void) {\n"
+		"\talignas(64) int loc64 = 9;\n"
+		"\tint al_ok = (((unsigned long) &g_aligned64 % 64) == 0) && (((unsigned long) &loc64 % 64) == 0);\n"
+		"\tg_tls += 1;\n"
+		"\tvolatile int vol = 12;\n"
+		"\tvolatile int *vp = &vol;\n"
+		"\t*vp = *vp + 3;\n"
+		"\tatomic_int atom = 10;\n"
+		"\tint prev = atomic_fetch_add(&atom, 5);\n"
+		"\tatom += 2;\n"
+		"\t++atom;\n"
+		"\tint expected = 18;\n"
+		"\tint cas_ok = atomic_compare_exchange_strong(&atom, &expected, 25);\n"
+		"\tstruct Bits bf = { .a = 5, .b = -3, .c = 11 };\n"
+		"\tbf.a++;\n"
+		"\tprintf(\"al=%d sz=%lu tls=%d vol=%d atom=%d,%d,%d bf=%u,%d,%u vla=%d\\n\",\n"
+		"\t\tal_ok, (unsigned long) alignof(struct SAlign), g_tls, vol,\n"
+		"\t\tprev, cas_ok, atomic_load(&atom), bf.a, bf.b, bf.c, sum_vla(5));\n"
+		"\tfflush(stdout);\n"
+		"\treturn 0;\n"
+		"}\n",
+		encoding="utf-8",
+	)
+	run_checked([str(CREEK), "--module-root", str(cache_dir), str(source_path), "-o", str(binary_path)], work_dir, "compile c23_types.c")
+	expected = "al=1 sz=64 tls=42 vol=15 atom=10,1,25 bf=6,-3,11 vla=35\n"
+	output = run_checked([str(binary_path)], work_dir, "run c23_types").stdout
+	if output != expected:
+		raise RuntimeError(f"c23_types.c output mismatch: expected {expected!r}, got {output!r}")
+
+
+def test_wide_complex_and_variadics(work_dir, cache_dir):
+	"""Exercises `__int128`, `long double` (`f80`), `<complex.h>` arithmetic, and C variadic functions with `va_copy` and `vsnprintf`."""
+	source_path = work_dir / "wide_va.c"
+	binary_path = work_dir / "wide_va"
+	source_path.write_text(
+		"#include <stdio.h>\n"
+		"#include <stdarg.h>\n"
+		"#include <stdint.h>\n"
+		"#include <complex.h>\n"
+		"long sum_va(int count, ...) {\n"
+		"\tva_list ap;\n"
+		"\tva_list ap2;\n"
+		"\tva_start(ap, count);\n"
+		"\tva_copy(ap2, ap);\n"
+		"\tlong total = 0;\n"
+		"\tfor (int i = 0; i < count; ++i) {\n"
+		"\t\ttotal += va_arg(ap, int64_t);\n"
+		"\t\ttotal += va_arg(ap2, int64_t);\n"
+		"\t}\n"
+		"\tva_end(ap2);\n"
+		"\tva_end(ap);\n"
+		"\treturn total;\n"
+		"}\n"
+		"int fmt_into(char *buf, size_t cap, const char *fmt, ...) {\n"
+		"\tva_list ap;\n"
+		"\tva_start(ap, fmt);\n"
+		"\tint n = vsnprintf(buf, cap, fmt, ap);\n"
+		"\tva_end(ap);\n"
+		"\treturn n;\n"
+		"}\n"
+		"int main(void) {\n"
+		"\tunsigned __int128 big = ((unsigned __int128) 1 << 70) + 99;\n"
+		"\tunsigned long hi = (unsigned long) (big >> 64);\n"
+		"\tunsigned long lo = (unsigned long) big;\n"
+		"\tlong double ld_one = 1.0L;\n"
+		"\tlong double ld_eps = 1e-18L;\n"
+		"\tint f80_ok = (ld_one + ld_eps) > ld_one;\n"
+		"\tdouble _Complex z1 = CMPLX(3.0, 4.0);\n"
+		"\tdouble _Complex z2 = 1.0 + 2.0 * I;\n"
+		"\tdouble _Complex zp = z1 * z2;\n"
+		"\tlong va_total = sum_va(4, (int64_t) 10, (int64_t) 20, (int64_t) 30, (int64_t) 40);\n"
+		"\tchar line[64];\n"
+		"\tfmt_into(line, sizeof(line), \"v=%d:%s\", 7, \"ok\");\n"
+		"\tprintf(\"u128=%lu:%lu f80=%d cx=%.0f,%.0f va=%ld fmt=%s\\n\",\n"
+		"\t\thi, lo, f80_ok, creal(zp), cimag(zp), va_total, line);\n"
+		"\tfflush(stdout);\n"
+		"\treturn 0;\n"
+		"}\n",
+		encoding="utf-8",
+	)
+	run_checked([str(CREEK), "--module-root", str(cache_dir), str(source_path), "-o", str(binary_path)], work_dir, "compile wide_va.c")
+	expected = "u128=64:99 f80=1 cx=-5,10 va=200 fmt=v=7:ok\n"
+	output = run_checked([str(binary_path)], work_dir, "run wide_va").stdout
+	if output != expected:
+		raise RuntimeError(f"wide_va.c output mismatch: expected {expected!r}, got {output!r}")
+
+
+def test_bitint_rejected(work_dir):
+	"""Verifies `_BitInt(N)` types and `wb`/`WB` literal suffixes produce explicit compiler errors."""
+	type_case = work_dir / "bitint_type.c"
+	type_case.write_text("_BitInt(128) x = 0;\nint main(void) { return 0; }\n", encoding="utf-8")
+	res_type = subprocess.run([str(CREEK), "--emit-doir", str(type_case)], cwd=work_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+	if res_type.returncode == 0 or "_BitInt" not in res_type.stderr:
+		raise RuntimeError(f"expected _BitInt type error, got rc={res_type.returncode}, stderr={res_type.stderr!r}")
+
+	lit_case = work_dir / "bitint_lit.c"
+	lit_case.write_text("int main(void) { return 123wb; }\n", encoding="utf-8")
+	res_lit = subprocess.run([str(CREEK), "--emit-doir", str(lit_case)], cwd=work_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+	if res_lit.returncode == 0 or "_BitInt" not in res_lit.stderr:
+		raise RuntimeError(f"expected _BitInt literal suffix error, got rc={res_lit.returncode}, stderr={res_lit.stderr!r}")
+
+
 def test_cli_modes(work_dir):
 	"""Exercises `-E`, `-D`, `--syntax`, `--std=c23`, and non-zero failure exit codes."""
 	source_path = work_dir / "cli_case.c"
@@ -285,6 +499,11 @@ def main():
 		("header_promotion_and_fallback", True),
 		("recursive_struct", True),
 		("relocatable_object_abi", True),
+		("control_flow_and_fnptrs", True),
+		("initializers_and_statics", True),
+		("c23_types_qualifiers_and_bitfields", True),
+		("wide_complex_and_variadics", True),
+		("bitint_rejected", False),
 		("cli_modes", False),
 	]
 	handlers = {
@@ -292,6 +511,11 @@ def main():
 		"header_promotion_and_fallback": test_header_promotion_and_fallback,
 		"recursive_struct": test_recursive_struct,
 		"relocatable_object_abi": test_relocatable_object_abi,
+		"control_flow_and_fnptrs": test_control_flow_and_fnptrs,
+		"initializers_and_statics": test_initializers_and_statics,
+		"c23_types_qualifiers_and_bitfields": test_c23_types_qualifiers_and_bitfields,
+		"wide_complex_and_variadics": test_wide_complex_and_variadics,
+		"bitint_rejected": test_bitint_rejected,
 		"cli_modes": test_cli_modes,
 	}
 

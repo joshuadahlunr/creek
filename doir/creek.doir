@@ -19,11 +19,32 @@ creek : namespace = {
 		export c_ullong : alias = std.numbers.u64
 		export c_float : alias = std.numbers.f32
 		export c_double : alias = std.numbers.f64
+		export c_ldouble : alias = std.numbers.f80
+		export c_i128 : alias = std.numbers.i128
+		export c_u128 : alias = std.numbers.u128
 		export c_size : alias = std.pointer_sized
 		export c_ptrdiff : alias = std.pointer_difference
 		export c_void_ptr : alias = std.byte_pointer
 		export c_char_ptr : alias = std.byte_pointer
 		export c_va_list : alias = std.variadic.list
+
+		export c_complex_float : type = {
+			re : std.numbers.f32
+			im : std.numbers.f32
+		}
+		_ : type = std.types.complex(c_complex_float)
+
+		export c_complex_double : type = {
+			re : std.numbers.f64
+			im : std.numbers.f64
+		}
+		_ : type = std.types.complex(c_complex_double)
+
+		export c_complex_ldouble : type = {
+			re : std.numbers.f80
+			im : std.numbers.f80
+		}
+		_ : type = std.types.complex(c_complex_ldouble)
 	}
 
 	export ops : namespace = {
@@ -82,6 +103,271 @@ creek : namespace = {
 		_ : type = std.functions.always_inline(ptr_add_t)
 		export ptr_add : ptr_add_t = {
 			out : Tptr = std.pointers.element_pointer(ptr, delta)
+			_ : _ = std.return(out)
+		}
+
+		cf_ptr : type = std.types.pointer(creek.types.c_complex_float)
+		cd_ptr : type = std.types.pointer(creek.types.c_complex_double)
+		cl_ptr : type = std.types.pointer(creek.types.c_complex_ldouble)
+		f_cf_re : std.meta.entity = std.meta.entity_of(creek.types.c_complex_float.re)
+		f_cf_im : std.meta.entity = std.meta.entity_of(creek.types.c_complex_float.im)
+		f_cd_re : std.meta.entity = std.meta.entity_of(creek.types.c_complex_double.re)
+		f_cd_im : std.meta.entity = std.meta.entity_of(creek.types.c_complex_double.im)
+		f_cl_re : std.meta.entity = std.meta.entity_of(creek.types.c_complex_ldouble.re)
+		f_cl_im : std.meta.entity = std.meta.entity_of(creek.types.c_complex_ldouble.im)
+
+		complex_make_f_t : type = (r: std.numbers.f32, i: std.numbers.f32) -> creek.types.c_complex_float
+		_ : type = std.functions.always_inline(complex_make_f_t)
+		export complex_make_f : complex_make_f_t = {
+			slot : cf_ptr = std.stack.allocate(creek.types.c_complex_float)
+			_ : std.numbers.f32 = std.pointers.store_field(slot, f_cf_re, r)
+			_ : std.numbers.f32 = std.pointers.store_field(slot, f_cf_im, i)
+			out : creek.types.c_complex_float = std.pointers.load(slot)
+			_ : _ = std.return(out)
+		}
+
+		complex_real_f_t : type = (z: creek.types.c_complex_float) -> std.numbers.f32
+		_ : type = std.functions.always_inline(complex_real_f_t)
+		export complex_real_f : complex_real_f_t = {
+			slot : cf_ptr = std.stack.allocate(creek.types.c_complex_float)
+			_ : creek.types.c_complex_float = std.pointers.store(slot, z)
+			out : std.numbers.f32 = std.pointers.load_field(slot, f_cf_re)
+			_ : _ = std.return(out)
+		}
+
+		export complex_imag_f : complex_real_f_t = {
+			slot : cf_ptr = std.stack.allocate(creek.types.c_complex_float)
+			_ : creek.types.c_complex_float = std.pointers.store(slot, z)
+			out : std.numbers.f32 = std.pointers.load_field(slot, f_cf_im)
+			_ : _ = std.return(out)
+		}
+
+		complex_bin_f_t : type = (a: creek.types.c_complex_float, b: creek.types.c_complex_float) -> creek.types.c_complex_float
+		_ : type = std.functions.always_inline(complex_bin_f_t)
+		export complex_add_f : complex_bin_f_t = {
+			ar : std.numbers.f32 = complex_real_f(a)
+			ai : std.numbers.f32 = complex_imag_f(a)
+			br : std.numbers.f32 = complex_real_f(b)
+			bi : std.numbers.f32 = complex_imag_f(b)
+			rr : std.numbers.f32 = std.float.add(ar, br)
+			ri : std.numbers.f32 = std.float.add(ai, bi)
+			out : creek.types.c_complex_float = complex_make_f(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		export complex_sub_f : complex_bin_f_t = {
+			ar : std.numbers.f32 = complex_real_f(a)
+			ai : std.numbers.f32 = complex_imag_f(a)
+			br : std.numbers.f32 = complex_real_f(b)
+			bi : std.numbers.f32 = complex_imag_f(b)
+			rr : std.numbers.f32 = std.float.subtract(ar, br)
+			ri : std.numbers.f32 = std.float.subtract(ai, bi)
+			out : creek.types.c_complex_float = complex_make_f(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		export complex_mul_f : complex_bin_f_t = {
+			ar : std.numbers.f32 = complex_real_f(a)
+			ai : std.numbers.f32 = complex_imag_f(a)
+			br : std.numbers.f32 = complex_real_f(b)
+			bi : std.numbers.f32 = complex_imag_f(b)
+			t1 : std.numbers.f32 = std.float.multiply(ar, br)
+			t2 : std.numbers.f32 = std.float.multiply(ai, bi)
+			t3 : std.numbers.f32 = std.float.multiply(ar, bi)
+			t4 : std.numbers.f32 = std.float.multiply(ai, br)
+			rr : std.numbers.f32 = std.float.subtract(t1, t2)
+			ri : std.numbers.f32 = std.float.add(t3, t4)
+			out : creek.types.c_complex_float = complex_make_f(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		export complex_div_f : complex_bin_f_t = {
+			ar : std.numbers.f32 = complex_real_f(a)
+			ai : std.numbers.f32 = complex_imag_f(a)
+			br : std.numbers.f32 = complex_real_f(b)
+			bi : std.numbers.f32 = complex_imag_f(b)
+			d1 : std.numbers.f32 = std.float.multiply(br, br)
+			d2 : std.numbers.f32 = std.float.multiply(bi, bi)
+			den : std.numbers.f32 = std.float.add(d1, d2)
+			n1 : std.numbers.f32 = std.float.multiply(ar, br)
+			n2 : std.numbers.f32 = std.float.multiply(ai, bi)
+			n3 : std.numbers.f32 = std.float.multiply(ai, br)
+			n4 : std.numbers.f32 = std.float.multiply(ar, bi)
+			nr : std.numbers.f32 = std.float.add(n1, n2)
+			ni : std.numbers.f32 = std.float.subtract(n3, n4)
+			rr : std.numbers.f32 = std.float.divide(nr, den)
+			ri : std.numbers.f32 = std.float.divide(ni, den)
+			out : creek.types.c_complex_float = complex_make_f(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		complex_make_d_t : type = (r: std.numbers.f64, i: std.numbers.f64) -> creek.types.c_complex_double
+		_ : type = std.functions.always_inline(complex_make_d_t)
+		export complex_make_d : complex_make_d_t = {
+			slot : cd_ptr = std.stack.allocate(creek.types.c_complex_double)
+			_ : std.numbers.f64 = std.pointers.store_field(slot, f_cd_re, r)
+			_ : std.numbers.f64 = std.pointers.store_field(slot, f_cd_im, i)
+			out : creek.types.c_complex_double = std.pointers.load(slot)
+			_ : _ = std.return(out)
+		}
+
+		complex_real_d_t : type = (z: creek.types.c_complex_double) -> std.numbers.f64
+		_ : type = std.functions.always_inline(complex_real_d_t)
+		export complex_real_d : complex_real_d_t = {
+			slot : cd_ptr = std.stack.allocate(creek.types.c_complex_double)
+			_ : creek.types.c_complex_double = std.pointers.store(slot, z)
+			out : std.numbers.f64 = std.pointers.load_field(slot, f_cd_re)
+			_ : _ = std.return(out)
+		}
+
+		export complex_imag_d : complex_real_d_t = {
+			slot : cd_ptr = std.stack.allocate(creek.types.c_complex_double)
+			_ : creek.types.c_complex_double = std.pointers.store(slot, z)
+			out : std.numbers.f64 = std.pointers.load_field(slot, f_cd_im)
+			_ : _ = std.return(out)
+		}
+
+		complex_bin_d_t : type = (a: creek.types.c_complex_double, b: creek.types.c_complex_double) -> creek.types.c_complex_double
+		_ : type = std.functions.always_inline(complex_bin_d_t)
+		export complex_add_d : complex_bin_d_t = {
+			ar : std.numbers.f64 = complex_real_d(a)
+			ai : std.numbers.f64 = complex_imag_d(a)
+			br : std.numbers.f64 = complex_real_d(b)
+			bi : std.numbers.f64 = complex_imag_d(b)
+			rr : std.numbers.f64 = std.float.add(ar, br)
+			ri : std.numbers.f64 = std.float.add(ai, bi)
+			out : creek.types.c_complex_double = complex_make_d(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		export complex_sub_d : complex_bin_d_t = {
+			ar : std.numbers.f64 = complex_real_d(a)
+			ai : std.numbers.f64 = complex_imag_d(a)
+			br : std.numbers.f64 = complex_real_d(b)
+			bi : std.numbers.f64 = complex_imag_d(b)
+			rr : std.numbers.f64 = std.float.subtract(ar, br)
+			ri : std.numbers.f64 = std.float.subtract(ai, bi)
+			out : creek.types.c_complex_double = complex_make_d(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		export complex_mul_d : complex_bin_d_t = {
+			ar : std.numbers.f64 = complex_real_d(a)
+			ai : std.numbers.f64 = complex_imag_d(a)
+			br : std.numbers.f64 = complex_real_d(b)
+			bi : std.numbers.f64 = complex_imag_d(b)
+			t1 : std.numbers.f64 = std.float.multiply(ar, br)
+			t2 : std.numbers.f64 = std.float.multiply(ai, bi)
+			t3 : std.numbers.f64 = std.float.multiply(ar, bi)
+			t4 : std.numbers.f64 = std.float.multiply(ai, br)
+			rr : std.numbers.f64 = std.float.subtract(t1, t2)
+			ri : std.numbers.f64 = std.float.add(t3, t4)
+			out : creek.types.c_complex_double = complex_make_d(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		export complex_div_d : complex_bin_d_t = {
+			ar : std.numbers.f64 = complex_real_d(a)
+			ai : std.numbers.f64 = complex_imag_d(a)
+			br : std.numbers.f64 = complex_real_d(b)
+			bi : std.numbers.f64 = complex_imag_d(b)
+			d1 : std.numbers.f64 = std.float.multiply(br, br)
+			d2 : std.numbers.f64 = std.float.multiply(bi, bi)
+			den : std.numbers.f64 = std.float.add(d1, d2)
+			n1 : std.numbers.f64 = std.float.multiply(ar, br)
+			n2 : std.numbers.f64 = std.float.multiply(ai, bi)
+			n3 : std.numbers.f64 = std.float.multiply(ai, br)
+			n4 : std.numbers.f64 = std.float.multiply(ar, bi)
+			nr : std.numbers.f64 = std.float.add(n1, n2)
+			ni : std.numbers.f64 = std.float.subtract(n3, n4)
+			rr : std.numbers.f64 = std.float.divide(nr, den)
+			ri : std.numbers.f64 = std.float.divide(ni, den)
+			out : creek.types.c_complex_double = complex_make_d(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		complex_make_ld_t : type = (r: std.numbers.f80, i: std.numbers.f80) -> creek.types.c_complex_ldouble
+		_ : type = std.functions.always_inline(complex_make_ld_t)
+		export complex_make_ld : complex_make_ld_t = {
+			slot : cl_ptr = std.stack.allocate(creek.types.c_complex_ldouble)
+			_ : std.numbers.f80 = std.pointers.store_field(slot, f_cl_re, r)
+			_ : std.numbers.f80 = std.pointers.store_field(slot, f_cl_im, i)
+			out : creek.types.c_complex_ldouble = std.pointers.load(slot)
+			_ : _ = std.return(out)
+		}
+
+		complex_real_ld_t : type = (z: creek.types.c_complex_ldouble) -> std.numbers.f80
+		_ : type = std.functions.always_inline(complex_real_ld_t)
+		export complex_real_ld : complex_real_ld_t = {
+			slot : cl_ptr = std.stack.allocate(creek.types.c_complex_ldouble)
+			_ : creek.types.c_complex_ldouble = std.pointers.store(slot, z)
+			out : std.numbers.f80 = std.pointers.load_field(slot, f_cl_re)
+			_ : _ = std.return(out)
+		}
+
+		export complex_imag_ld : complex_real_ld_t = {
+			slot : cl_ptr = std.stack.allocate(creek.types.c_complex_ldouble)
+			_ : creek.types.c_complex_ldouble = std.pointers.store(slot, z)
+			out : std.numbers.f80 = std.pointers.load_field(slot, f_cl_im)
+			_ : _ = std.return(out)
+		}
+
+		complex_bin_ld_t : type = (a: creek.types.c_complex_ldouble, b: creek.types.c_complex_ldouble) -> creek.types.c_complex_ldouble
+		_ : type = std.functions.always_inline(complex_bin_ld_t)
+		export complex_add_ld : complex_bin_ld_t = {
+			ar : std.numbers.f80 = complex_real_ld(a)
+			ai : std.numbers.f80 = complex_imag_ld(a)
+			br : std.numbers.f80 = complex_real_ld(b)
+			bi : std.numbers.f80 = complex_imag_ld(b)
+			rr : std.numbers.f80 = std.float.add(ar, br)
+			ri : std.numbers.f80 = std.float.add(ai, bi)
+			out : creek.types.c_complex_ldouble = complex_make_ld(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		export complex_sub_ld : complex_bin_ld_t = {
+			ar : std.numbers.f80 = complex_real_ld(a)
+			ai : std.numbers.f80 = complex_imag_ld(a)
+			br : std.numbers.f80 = complex_real_ld(b)
+			bi : std.numbers.f80 = complex_imag_ld(b)
+			rr : std.numbers.f80 = std.float.subtract(ar, br)
+			ri : std.numbers.f80 = std.float.subtract(ai, bi)
+			out : creek.types.c_complex_ldouble = complex_make_ld(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		export complex_mul_ld : complex_bin_ld_t = {
+			ar : std.numbers.f80 = complex_real_ld(a)
+			ai : std.numbers.f80 = complex_imag_ld(a)
+			br : std.numbers.f80 = complex_real_ld(b)
+			bi : std.numbers.f80 = complex_imag_ld(b)
+			t1 : std.numbers.f80 = std.float.multiply(ar, br)
+			t2 : std.numbers.f80 = std.float.multiply(ai, bi)
+			t3 : std.numbers.f80 = std.float.multiply(ar, bi)
+			t4 : std.numbers.f80 = std.float.multiply(ai, br)
+			rr : std.numbers.f80 = std.float.subtract(t1, t2)
+			ri : std.numbers.f80 = std.float.add(t3, t4)
+			out : creek.types.c_complex_ldouble = complex_make_ld(rr, ri)
+			_ : _ = std.return(out)
+		}
+
+		export complex_div_ld : complex_bin_ld_t = {
+			ar : std.numbers.f80 = complex_real_ld(a)
+			ai : std.numbers.f80 = complex_imag_ld(a)
+			br : std.numbers.f80 = complex_real_ld(b)
+			bi : std.numbers.f80 = complex_imag_ld(b)
+			d1 : std.numbers.f80 = std.float.multiply(br, br)
+			d2 : std.numbers.f80 = std.float.multiply(bi, bi)
+			den : std.numbers.f80 = std.float.add(d1, d2)
+			n1 : std.numbers.f80 = std.float.multiply(ar, br)
+			n2 : std.numbers.f80 = std.float.multiply(ai, bi)
+			n3 : std.numbers.f80 = std.float.multiply(ai, br)
+			n4 : std.numbers.f80 = std.float.multiply(ar, bi)
+			nr : std.numbers.f80 = std.float.add(n1, n2)
+			ni : std.numbers.f80 = std.float.subtract(n3, n4)
+			rr : std.numbers.f80 = std.float.divide(nr, den)
+			ri : std.numbers.f80 = std.float.divide(ni, den)
+			out : creek.types.c_complex_ldouble = complex_make_ld(rr, ri)
 			_ : _ = std.return(out)
 		}
 	}

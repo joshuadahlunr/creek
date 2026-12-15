@@ -194,7 +194,7 @@ typedef_or_type_call <-
 		/ kw_const / kw_restrict / kw_volatile / kw_atomic
 		/ kw_auto / kw_comptime / kw_constexpr / kw_extern / kw_register / kw_static / kw_thread_local / kw_typedef
 		/ kw_inline / kw_noreturn / kw_alignas / kw_extension
-		/ ')' / ',' / ';' / ':' / '[' / '{'
+		/ ')' / ',' / ';' / ':' / '[' / '{' / !.
 	)
 
 type_call_argument_list <-
@@ -741,7 +741,7 @@ DecFloatingConstant <-
 	/ DecDigits [eE] [-+]? DecDigits
 
 FloatSuffix <-
-	[dD][fFdDlL] / [fFlL]
+	[dD][fFdDlL] / [iIjJ][fFlL]? / [fFlL][iIjJ]?
 
 integer_constant <-
 	IntegerLiteralRaw _
@@ -831,7 +831,7 @@ Keywords <- (
 	/ '__restrict__' / '__restrict' / '__const__' / '__const'
 	/ '__volatile__' / '__volatile' / '__inline__' / '__inline'
 	/ '__signed__' / '__signed' / '__typeof__' / '__typeof'
-	/ '__alignof__' / '__alignof'
+	/ '__alignof__' / '__alignof' / '__complex__' / '__complex'
 	# Creek strict-C23 underscore aliases (always reserved)
 	/ '_Comptime' / '_Defer' / '_Doir' / '_Import' / '_Namespace' / '_Type' / '_Using'
 	# Creek dialect keywords (overridden to fail in strict C23 mode)
@@ -852,7 +852,7 @@ kw_break <- 'break' !IdentContinue _
 kw_builtin_va_list <- '__builtin_va_list' !IdentContinue _
 kw_case <- 'case' !IdentContinue _
 kw_char <- 'char' !IdentContinue _
-kw_complex <- '_Complex' !IdentContinue _
+kw_complex <- ('_Complex' / '__complex__' / '__complex') !IdentContinue _
 kw_comptime <- ('comptime' / '_Comptime') !IdentContinue _
 kw_const <- ('const' / '__const__' / '__const') !IdentContinue _
 kw_constexpr <- 'constexpr' !IdentContinue _

@@ -37,13 +37,27 @@ enum TypeKind : ubyte {
 	ulong_, /// `unsigned long` (64-bit on LP64)
 	llong, /// `long long` (64-bit)
 	ullong, /// `unsigned long long` (64-bit)
+	int128, /// `__int128` (128-bit signed, DOIR `std.numbers.i128`)
+	uint128, /// `unsigned __int128` (128-bit unsigned, DOIR `std.numbers.u128`)
 	float_, /// `float` (IEEE-754 f32)
 	double_, /// `double` (IEEE-754 f64)
+	ldouble, /// `long double` (x87 80-bit extended float, DOIR `std.numbers.f80`)
+	complexFloat, /// `float _Complex` (`creek.types.c_complex_float`)
+	complexDouble, /// `double _Complex` (`creek.types.c_complex_double`)
+	complexLdouble, /// `long double _Complex` (`creek.types.c_complex_ldouble`)
 	vaList, /// `__builtin_va_list` (`creek.types.c_va_list`)
 	pointer, /// `T *`
 	array, /// `T[N]` (or incomplete `T[]` when `arraySize == 0`)
 	record, /// `struct` or `union`
 	function_, /// `(params...) -> returnType`
+}
+
+/// Whether a pointer's pointee carries `volatile` and/or `_Atomic` qualifiers.
+enum PointerQualifiers : ubyte {
+	none = 0, /// Plain unqualified pointee.
+	volatile_ = 1, /// `volatile T *`
+	atomic_ = 2, /// `_Atomic T *`
+	volatileAtomic = 3, /// `volatile _Atomic T *`
 }
 
 /// Whether a `record` type represents a C `struct` or `union`.
@@ -62,6 +76,10 @@ enum VariadicKind : ubyte {
 struct FieldEntry {
 	fp.string.String name; /// Field identifier (empty for anonymous padding/fields); owned.
 	TypeId fieldType = invalidType; /// Canonical type of this field.
+	size_t backingFieldIndex = fp.pointer.notFound; /// Backing storage-unit field index for bitfields, or `notFound`.
+	uint bitWidth = 0; /// Bit width when this member is a C bitfield (`0` for normal fields).
+	uint bitOffset = 0; /// Bit offset inside `backingFieldIndex` for bitfields.
+	bool isBackingStorage = false; /// True for synthesized bitfield storage units (`_bf_*`).
 	bool erasedPointer = false; /// True when emitted as `std.byte_pointer` in DOIR to break recursive record cycles.
 }
 
@@ -70,11 +88,13 @@ struct CType {
 	TypeKind kind = TypeKind.void_; /// Category of this type.
 	RecordKind recordKind = RecordKind.struct_; /// Struct vs union for `TypeKind.record`.
 	VariadicKind variadic = VariadicKind.fixed; /// Fixed vs variadic for `TypeKind.function_`.
+	PointerQualifiers pointerQuals = PointerQualifiers.none; /// Pointee qualifiers for `TypeKind.pointer`.
 	bool recordComplete = false; /// True once a struct/union definition body has been populated.
 	bool recordEmitting = false; /// True while `emitRecordDoirType` is actively lowering this record's fields.
 	bool doirEmitted = false; /// True once any required DOIR type declaration has been emitted.
 	TypeId inner = invalidType; /// Pointee, element, or function return type.
 	size_t arraySize = 0; /// Element count for `TypeKind.array` (`0` for incomplete).
+	size_t recordAlignBytes = 0; /// Explicit minimum record alignment from `alignas(...)`, or `0` for natural.
 	fp.string.String tagName; /// Optional struct/union tag name; owned.
 	fp.string.String doirName; /// DOIR type identifier (e.g. `"creek.types.c_int"` or `"_ct_ptr_5"`); owned.
 	fp.dynarray.DynamicArray!FieldEntry fields; /// Member fields for `TypeKind.record`; owned.
@@ -109,17 +129,21 @@ struct TypeTable {
 /// ---
 bool initialize(ref TypeTable table) {
 	free(table);
-	static immutable TypeKind[16] kinds = [
+	static immutable TypeKind[22] kinds = [
 		TypeKind.void_, TypeKind.bool_, TypeKind.char_, TypeKind.schar,
 		TypeKind.uchar, TypeKind.short_, TypeKind.ushort_, TypeKind.int_,
 		TypeKind.uint_, TypeKind.long_, TypeKind.ulong_, TypeKind.llong,
-		TypeKind.ullong, TypeKind.float_, TypeKind.double_, TypeKind.vaList,
+		TypeKind.ullong, TypeKind.int128, TypeKind.uint128, TypeKind.float_,
+		TypeKind.double_, TypeKind.ldouble, TypeKind.complexFloat, TypeKind.complexDouble,
+		TypeKind.complexLdouble, TypeKind.vaList,
 	];
-	static immutable string[16] doirNames = [
+	static immutable string[22] doirNames = [
 		"creek.types.c_void", "creek.types.c_bool", "creek.types.c_char", "creek.types.c_schar",
 		"creek.types.c_uchar", "creek.types.c_short", "creek.types.c_ushort", "creek.types.c_int",
 		"creek.types.c_uint", "creek.types.c_long", "creek.types.c_ulong", "creek.types.c_llong",
-		"creek.types.c_ullong", "creek.types.c_float", "creek.types.c_double", "creek.types.c_va_list",
+		"creek.types.c_ullong", "creek.types.c_i128", "creek.types.c_u128", "creek.types.c_float",
+		"creek.types.c_double", "creek.types.c_ldouble", "creek.types.c_complex_float", "creek.types.c_complex_double",
+		"creek.types.c_complex_ldouble", "creek.types.c_va_list",
 	];
 	foreach (index; 0 .. kinds.length) {
 		CType entry;
@@ -187,7 +211,7 @@ void free(ref TypeTable table) {
 /// ---
 TypeId builtinType(ref const TypeTable table, TypeKind kind) {
 	assert(table.initialized, "type table must be initialized");
-	assert(cast(size_t) kind < 16, "builtinType requires a scalar TypeKind");
+	assert(cast(size_t) kind < 22, "builtinType requires a scalar TypeKind");
 	return cast(TypeId) kind;
 }
 
@@ -216,6 +240,7 @@ ref const(CType) typeOf(ref const TypeTable table, TypeId id) {
 /// Params:
 ///   table = Target type table.
 ///   pointee = Target pointee `TypeId`.
+///   qualifiers = Optional `volatile`/`_Atomic` pointee qualifiers.
 ///
 /// Returns: Canonical `TypeId` for `pointee *`, or `invalidType` on refusal.
 ///
@@ -229,17 +254,18 @@ ref const(CType) typeOf(ref const TypeTable table, TypeId id) {
 /// immutable ptrB = makePointer(table, intId);
 /// assert(ptrA == ptrB);
 /// ---
-TypeId makePointer(ref TypeTable table, TypeId pointee) {
+TypeId makePointer(ref TypeTable table, TypeId pointee, PointerQualifiers qualifiers = PointerQualifiers.none) {
 	assert(table.initialized, "type table initialized");
 	assert(pointee < fp.dynarray.size(table.entries), "valid pointee type");
 
 	foreach (index, ref entry; fp.dynarray.slice(table.entries))
-		if (entry.kind == TypeKind.pointer && entry.inner == pointee)
+		if (entry.kind == TypeKind.pointer && entry.inner == pointee && entry.pointerQuals == qualifiers)
 			return cast(TypeId) index;
 
 	CType created;
 	created.kind = TypeKind.pointer;
 	created.inner = pointee;
+	created.pointerQuals = qualifiers;
 	const innerKind = table.entries[pointee].kind;
 	if (innerKind == TypeKind.void_ || innerKind == TypeKind.char_ || innerKind == TypeKind.uchar || innerKind == TypeKind.schar) {
 		const copy = fp.string.clone("std.byte_pointer");
@@ -363,6 +389,104 @@ bool addRecordField(ref TypeTable table, TypeId recordId, const(char)[] fieldNam
 	return true;
 }
 
+/// Appends one bitfield member to `recordId` packed at `(bitOffset, bitWidth)` inside `backingFieldIndex`.
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Target record `TypeId`.
+///   fieldName = Bitfield member identifier (may be empty for anonymous padding).
+///   fieldType = Declared integer `TypeId` of the bitfield.
+///   backingFieldIndex = Storage-unit field index inside `recordId.fields`.
+///   bitOffset = Starting bit offset inside the storage unit.
+///   bitWidth = Width in bits (must be > 0).
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "Bits");
+/// immutable backing = addBitfieldStorage(table, rec, builtinType(table, TypeKind.uint_));
+/// assert(addBitfieldMember(table, rec, "flag", builtinType(table, TypeKind.uint_), backing, 0, 3));
+/// ---
+bool addBitfieldMember(ref TypeTable table, TypeId recordId, const(char)[] fieldName, TypeId fieldType, size_t backingFieldIndex, uint bitOffset, uint bitWidth) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
+	assert(bitWidth > 0, "bitfield width must be positive");
+	FieldEntry field;
+	field.fieldType = fieldType;
+	field.backingFieldIndex = backingFieldIndex;
+	field.bitOffset = bitOffset;
+	field.bitWidth = bitWidth;
+	if (fieldName.length > 0) {
+		const copy = fp.string.clone(fieldName);
+		if (copy.isNull) return false;
+		field.name = cast(fp.string.String) copy.get;
+	}
+	if (!fp.dynarray.pushBack(table.entries[recordId].fields, field)) {
+		fp.string.free(field.name);
+		return false;
+	}
+	return true;
+}
+
+/// Appends a synthesized bitfield backing storage field (`_bf_N`) of `storageType` to `recordId` and returns its field index.
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Target record `TypeId`.
+///   storageType = Backing integer storage `TypeId` (`uint_` or `ulong_`).
+///
+/// Returns: Field index in `recordId.fields`, or `fp.pointer.notFound` on refusal.
+///
+/// Examples:
+/// ---
+/// static import fp.pointer;
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "Bits");
+/// assert(addBitfieldStorage(table, rec, builtinType(table, TypeKind.uint_)) != fp.pointer.notFound);
+/// ---
+size_t addBitfieldStorage(ref TypeTable table, TypeId recordId, TypeId storageType) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
+	auto name = makeSyntheticName(table, "_bf_");
+	if (fp.string.size(name) == 0) return fp.pointer.notFound;
+	FieldEntry field;
+	field.name = name;
+	field.fieldType = storageType;
+	field.isBackingStorage = true;
+	immutable index = fp.dynarray.size(table.entries[recordId].fields);
+	if (!fp.dynarray.pushBack(table.entries[recordId].fields, field)) {
+		fp.string.free(field.name);
+		return fp.pointer.notFound;
+	}
+	return index;
+}
+
+/// Records an explicit minimum byte alignment from `alignas(...)` on `recordId`.
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Target record `TypeId`.
+///   alignBytes = Minimum power-of-two alignment in bytes.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "Aligned");
+/// raiseRecordAlignment(table, rec, 64);
+/// assert(typeOf(table, rec).recordAlignBytes == 64);
+/// ---
+void raiseRecordAlignment(ref TypeTable table, TypeId recordId, size_t alignBytes) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
+	if (alignBytes > table.entries[recordId].recordAlignBytes)
+		table.entries[recordId].recordAlignBytes = alignBytes;
+}
+
 /// Marks `recordId` as having a complete struct/union body.
 ///
 /// Params:
@@ -473,7 +597,7 @@ TypeId makeFunction(ref TypeTable table, TypeId returnType, const(TypeId)[] para
 /// assert(!isIntegerKind(TypeKind.double_));
 /// ---
 bool isIntegerKind(TypeKind kind) @safe {
-	return kind >= TypeKind.bool_ && kind <= TypeKind.ullong;
+	return kind >= TypeKind.bool_ && kind <= TypeKind.uint128;
 }
 
 /// Returns true if `kind` is a signed C23 integer type.
@@ -490,23 +614,63 @@ bool isIntegerKind(TypeKind kind) @safe {
 /// ---
 bool isSignedKind(TypeKind kind) @safe {
 	return kind == TypeKind.char_ || kind == TypeKind.schar || kind == TypeKind.short_
-		|| kind == TypeKind.int_ || kind == TypeKind.long_ || kind == TypeKind.llong;
+		|| kind == TypeKind.int_ || kind == TypeKind.long_ || kind == TypeKind.llong
+		|| kind == TypeKind.int128;
 }
 
-/// Returns true if `kind` is an IEEE-754 floating-point type.
+/// Returns true if `kind` is an IEEE-754 or x87 extended floating-point type.
 ///
 /// Params:
 ///   kind = Type kind to classify.
 ///
-/// Returns: True for `float_` or `double_`.
+/// Returns: True for `float_`, `double_`, or `ldouble`.
 ///
 /// Examples:
 /// ---
 /// assert(isFloatKind(TypeKind.float_));
+/// assert(isFloatKind(TypeKind.ldouble));
 /// assert(!isFloatKind(TypeKind.int_));
 /// ---
 bool isFloatKind(TypeKind kind) @safe {
-	return kind == TypeKind.float_ || kind == TypeKind.double_;
+	return kind == TypeKind.float_ || kind == TypeKind.double_ || kind == TypeKind.ldouble;
+}
+
+/// Returns true if `kind` is a C23 `_Complex` floating-point type.
+///
+/// Params:
+///   kind = Type kind to classify.
+///
+/// Returns: True for `complexFloat`, `complexDouble`, or `complexLdouble`.
+///
+/// Examples:
+/// ---
+/// assert(isComplexKind(TypeKind.complexDouble));
+/// assert(!isComplexKind(TypeKind.double_));
+/// ---
+bool isComplexKind(TypeKind kind) @safe {
+	return kind == TypeKind.complexFloat || kind == TypeKind.complexDouble || kind == TypeKind.complexLdouble;
+}
+
+/// Returns the underlying real floating-point `TypeId` of a `_Complex` type.
+///
+/// Params:
+///   table = Initialized type table.
+///   complexId = Complex `TypeId`.
+///
+/// Returns: Real element `TypeId` (`float_`, `double_`, or `ldouble`).
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// assert(complexElementType(table, builtinType(table, TypeKind.complexDouble)) == builtinType(table, TypeKind.double_));
+/// ---
+TypeId complexElementType(ref const TypeTable table, TypeId complexId) {
+	immutable kind = typeOf(table, complexId).kind;
+	if (kind == TypeKind.complexFloat) return builtinType(table, TypeKind.float_);
+	if (kind == TypeKind.complexLdouble) return builtinType(table, TypeKind.ldouble);
+	return builtinType(table, TypeKind.double_);
 }
 
 /// Returns the LP64 bit width of scalar `kind` (or `64` for pointers, `0` for `void` or aggregates).
@@ -531,8 +695,12 @@ uint scalarBits(TypeKind kind) @safe {
 			return 16;
 		case TypeKind.int_, TypeKind.uint_, TypeKind.float_:
 			return 32;
-		case TypeKind.long_, TypeKind.ulong_, TypeKind.llong, TypeKind.ullong, TypeKind.double_, TypeKind.pointer:
+		case TypeKind.long_, TypeKind.ulong_, TypeKind.llong, TypeKind.ullong, TypeKind.double_, TypeKind.pointer, TypeKind.complexFloat:
 			return 64;
+		case TypeKind.int128, TypeKind.uint128, TypeKind.ldouble, TypeKind.complexDouble:
+			return 128;
+		case TypeKind.complexLdouble:
+			return 256;
 	}
 }
 
@@ -579,6 +747,15 @@ TypeId integerPromote(ref const TypeTable table, TypeId id) {
 TypeId usualArithmeticType(ref const TypeTable table, TypeId left, TypeId right) {
 	immutable leftKind = typeOf(table, left).kind;
 	immutable rightKind = typeOf(table, right).kind;
+	if (isComplexKind(leftKind) || isComplexKind(rightKind)) {
+		if (leftKind == TypeKind.complexLdouble || rightKind == TypeKind.complexLdouble || leftKind == TypeKind.ldouble || rightKind == TypeKind.ldouble)
+			return builtinType(table, TypeKind.complexLdouble);
+		if (leftKind == TypeKind.complexDouble || rightKind == TypeKind.complexDouble || leftKind == TypeKind.double_ || rightKind == TypeKind.double_)
+			return builtinType(table, TypeKind.complexDouble);
+		return builtinType(table, TypeKind.complexFloat);
+	}
+	if (leftKind == TypeKind.ldouble || rightKind == TypeKind.ldouble)
+		return builtinType(table, TypeKind.ldouble);
 	if (leftKind == TypeKind.double_ || rightKind == TypeKind.double_)
 		return builtinType(table, TypeKind.double_);
 	if (leftKind == TypeKind.float_ || rightKind == TypeKind.float_)
@@ -720,10 +897,14 @@ size_t typeAlignBytes(ref const TypeTable table, TypeId id, size_t depth = 0) {
 	if (depth >= 64 || id >= fp.dynarray.size(table.entries)) return 1;
 	const entry = &table.entries[id];
 	if (entry.kind == TypeKind.pointer || entry.kind == TypeKind.vaList) return 8;
+	if (entry.kind == TypeKind.complexFloat) return 4;
+	if (entry.kind == TypeKind.complexDouble) return 8;
+	if (entry.kind == TypeKind.complexLdouble || entry.kind == TypeKind.ldouble || entry.kind == TypeKind.int128 || entry.kind == TypeKind.uint128) return 16;
 	if (entry.kind == TypeKind.array) return typeAlignBytes(table, entry.inner, depth + 1);
 	if (entry.kind == TypeKind.record) {
-		size_t maxAlign = 1;
+		size_t maxAlign = entry.recordAlignBytes > 0 ? entry.recordAlignBytes : 1;
 		foreach (ref field; fp.dynarray.slice(entry.fields)) {
+			if (field.bitWidth > 0) continue;
 			immutable fieldAlign = typeAlignBytes(table, field.fieldType, depth + 1);
 			if (fieldAlign > maxAlign) maxAlign = fieldAlign;
 		}
@@ -738,7 +919,7 @@ size_t typeAlignBytes(ref const TypeTable table, TypeId id, size_t depth = 0) {
 /// Params:
 ///   table = Type table to check.
 ///
-/// Returns: True when `table` is either empty or holds all 16 builtin scalar slots.
+/// Returns: True when `table` is either empty or holds all 22 builtin scalar slots.
 ///
 /// Examples:
 /// ---
@@ -747,7 +928,7 @@ size_t typeAlignBytes(ref const TypeTable table, TypeId id, size_t depth = 0) {
 /// ---
 bool validateInvariants(ref const TypeTable table) {
 	if (!table.initialized) return fp.dynarray.size(table.entries) == 0;
-	return fp.dynarray.size(table.entries) >= 16;
+	return fp.dynarray.size(table.entries) >= 22;
 }
 
 
@@ -767,6 +948,8 @@ private uint integerRank(TypeKind kind) @safe {
 			return 5;
 		case TypeKind.llong, TypeKind.ullong:
 			return 6;
+		case TypeKind.int128, TypeKind.uint128:
+			return 7;
 		default:
 			return 0;
 	}
@@ -780,6 +963,8 @@ private TypeId unsignedVersionOf(ref const TypeTable table, TypeKind kind) {
 			return builtinType(table, TypeKind.ulong_);
 		case TypeKind.llong:
 			return builtinType(table, TypeKind.ullong);
+		case TypeKind.int128:
+			return builtinType(table, TypeKind.uint128);
 		default:
 			return builtinType(table, TypeKind.uint_);
 	}
@@ -887,6 +1072,11 @@ private doir.core.strings.StringId emitRecordDoirType(ref TypeTable table, TypeI
 	fp.dynarray.DynamicArray!(doir.core.strings.StringId) fieldTypeIds;
 	scope(exit) fp.dynarray.free(fieldTypeIds);
 	foreach (index; 0 .. fieldCount) {
+		if (table.entries[id].fields[index].bitWidth > 0) {
+			if (!fp.dynarray.pushBack(fieldTypeIds, doir.core.strings.unnamed))
+				return doir.core.strings.refused;
+			continue;
+		}
 		immutable fieldType = table.entries[id].fields[index].fieldType;
 		doir.core.strings.StringId resolved = doir.core.strings.refused;
 		if (table.entries[fieldType].kind == TypeKind.pointer && reachesEmittingRecord(table, fieldType)) {
@@ -902,34 +1092,56 @@ private doir.core.strings.StringId emitRecordDoirType(ref TypeTable table, TypeI
 	immutable typeId = doir.core.strings.intern(strings, "type");
 	auto aggBlock = doir.core.builders.pushAggregate(rootBlock, nameId, typeId);
 	if (aggBlock.block == ecrs.registry.invalidEntity) return doir.core.strings.refused;
-	if (fieldCount == 0) {
+	size_t emittedFields = 0;
+	foreach (index; 0 .. fieldCount) {
+		if (table.entries[id].fields[index].bitWidth > 0) continue;
+		const rawName = fp.string.slice(table.entries[id].fields[index].name);
+		fp.string.String synth;
+		scope(exit) fp.string.free(synth);
+		doir.core.strings.StringId memberNameId;
+		if (rawName.length > 0) {
+			memberNameId = doir.core.strings.intern(strings, rawName);
+		} else {
+			synth = makeSyntheticName(table, "_anon_");
+			memberNameId = doir.core.strings.intern(strings, fp.string.slice(synth));
+		}
+		if (doir.core.builders.pushValueless(aggBlock, memberNameId, fieldTypeIds[index]) == ecrs.registry.invalidEntity)
+			return doir.core.strings.refused;
+		++emittedFields;
+	}
+	if (emittedFields == 0) {
 		immutable padName = doir.core.strings.intern(strings, "_pad");
 		immutable u8Type = doir.core.strings.intern(strings, "std.numbers.u8");
 		if (doir.core.builders.pushValueless(aggBlock, padName, u8Type) == ecrs.registry.invalidEntity)
 			return doir.core.strings.refused;
-	} else {
-		foreach (index; 0 .. fieldCount) {
-			const rawName = fp.string.slice(table.entries[id].fields[index].name);
-			fp.string.String synth;
-			scope(exit) fp.string.free(synth);
-			doir.core.strings.StringId memberNameId;
-			if (rawName.length > 0) {
-				memberNameId = doir.core.strings.intern(strings, rawName);
-			} else {
-				synth = makeSyntheticName(table, "_anon_");
-				memberNameId = doir.core.strings.intern(strings, fp.string.slice(synth));
-			}
-			if (doir.core.builders.pushValueless(aggBlock, memberNameId, fieldTypeIds[index]) == ecrs.registry.invalidEntity)
-				return doir.core.strings.refused;
-		}
 	}
+	if (!emitRecordModifiers(table, id, nameId, typeId, rootBlock, strings))
+		return doir.core.strings.refused;
+	return nameId;
+}
+
+private bool emitRecordModifiers(ref const TypeTable table, TypeId id, doir.core.strings.StringId nameId, doir.core.strings.StringId typeId, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings) {
 	if (table.entries[id].recordKind == RecordKind.union_) {
 		immutable unionMod = doir.core.strings.intern(strings, "std.types.union");
 		immutable doir.core.strings.StringId[1] arguments = [nameId];
 		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, unionMod, arguments[]) == ecrs.registry.invalidEntity)
-			return doir.core.strings.refused;
+			return false;
 	}
-	return nameId;
+	if (table.entries[id].recordAlignBytes > 0) {
+		fp.string.String alignName;
+		scope(exit) fp.string.free(alignName);
+		if (!fp.string.concatenate(alignName, "_c_al_") || !fp.string.numbers.appendUnsigned(alignName, cast(ulong) id))
+			return false;
+		immutable alignConstId = doir.core.strings.intern(strings, fp.string.slice(alignName));
+		immutable ptrSizeId = doir.core.strings.intern(strings, "std.pointer_sized");
+		if (doir.core.builders.pushConstant(rootBlock, alignConstId, ptrSizeId, doir.core.components.ast.integerConstant(cast(ulong) table.entries[id].recordAlignBytes * 8UL)) == ecrs.registry.invalidEntity)
+			return false;
+		immutable setAlign = doir.core.strings.intern(strings, "std.types.set_alignment_bits");
+		immutable doir.core.strings.StringId[2] alignArgs = [nameId, alignConstId];
+		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, setAlign, alignArgs[]) == ecrs.registry.invalidEntity)
+			return false;
+	}
+	return true;
 }
 
 // bounded: `64`, cycle detection across pointer/function/array type graphs
@@ -951,9 +1163,10 @@ private bool reachesEmittingRecord(ref const TypeTable table, TypeId id, size_t 
 private size_t recordSizeBytes(ref const TypeTable table, TypeId id, size_t depth) {
 	const entry = &table.entries[id];
 	if (!entry.recordComplete || fp.dynarray.size(entry.fields) == 0) return 0;
-	size_t maxAlign = 1;
+	size_t maxAlign = entry.recordAlignBytes > 0 ? entry.recordAlignBytes : 1;
 	size_t offset = 0;
 	foreach (ref field; fp.dynarray.slice(entry.fields)) {
+		if (field.bitWidth > 0) continue;
 		immutable fieldAlign = typeAlignBytes(table, field.fieldType, depth);
 		immutable fieldSize = typeSizeBytes(table, field.fieldType, depth);
 		if (fieldAlign > maxAlign) maxAlign = fieldAlign;

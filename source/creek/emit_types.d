@@ -21,10 +21,17 @@ static import parse.grammar;
 /// Result of resolving a `declaration_specifiers` or `specifier_qualifier_list` CST node.
 struct DeclSpecResult {
 	creek.types.TypeId baseType = creek.types.invalidType; /// Resolved base C23 type.
+	size_t alignBytes = 0; /// Explicit minimum byte alignment from `alignas(...)`, or `0` for natural alignment.
 	bool isTypedef = false; /// True if `typedef` appeared in the specifiers.
 	bool isExtern = false; /// True if `extern` appeared in the specifiers.
 	bool isStatic = false; /// True if `static` appeared in the specifiers.
 	bool isInline = false; /// True if `inline` appeared in the specifiers.
+	bool isConst = false; /// True if `const` appeared in the specifiers.
+	bool isVolatile = false; /// True if `volatile` appeared in the specifiers.
+	bool isAtomic = false; /// True if `_Atomic` appeared in the specifiers.
+	bool isThreadLocal = false; /// True if `thread_local` / `_Thread_local` appeared in the specifiers.
+	bool isConstexpr = false; /// True if `constexpr` appeared in the specifiers.
+	bool isAuto = false; /// True if C23 `auto` appeared in the specifiers.
 	bool ok = false; /// True when specifiers resolved cleanly.
 }
 
@@ -34,7 +41,30 @@ struct DeclaratorResult {
 	fp.string.String name; /// Declared identifier (empty for abstract declarators); owned.
 	creek.types.TypeId fullType = creek.types.invalidType; /// Complete C23 type including pointers, arrays, and function signatures.
 	fp.dynarray.DynamicArray!(fp.string.String) parameterNames; /// Parameter identifiers for function declarators; owned.
+	ecrs.registry.EntityId vlaLengthExpr = ecrs.registry.invalidEntity; /// Runtime array-length expression CST entity for C23 VLAs.
+	creek.types.PointerQualifiers topQuals = creek.types.PointerQualifiers.none; /// Top-level `volatile`/`_Atomic` qualifiers on the declared object.
 	bool ok = false; /// True when declarator resolved cleanly.
+}
+
+/// Converts `volatile` and `_Atomic` flags on `spec` into a `PointerQualifiers` bitmask.
+///
+/// Params:
+///   spec = Resolved declaration specifiers.
+///
+/// Returns: Combined `PointerQualifiers` flags.
+///
+/// Examples:
+/// ---
+/// static import creek.types;
+/// DeclSpecResult spec;
+/// spec.isVolatile = true;
+/// assert(specQualifiers(spec) == creek.types.PointerQualifiers.volatile_);
+/// ---
+creek.types.PointerQualifiers specQualifiers(ref const DeclSpecResult spec) @safe {
+	ubyte bits = 0;
+	if (spec.isVolatile) bits |= cast(ubyte) creek.types.PointerQualifiers.volatile_;
+	if (spec.isAtomic) bits |= cast(ubyte) creek.types.PointerQualifiers.atomic_;
+	return cast(creek.types.PointerQualifiers) bits;
 }
 
 /// Kind of constant value produced by `evaluateConstantExpr`.
@@ -51,10 +81,12 @@ enum ConstantKind : ubyte {
 struct ConstantValue {
 	long signedValue = 0; /// Integer bit pattern (unsigned when `isUnsigned` is true).
 	double floatValue = 0.0; /// Floating value when `kind == ConstantKind.floating`.
+	const(char)[] rawFloatText; /// Stripped floating literal digits slice (borrowed for `f80` precision).
 	fp.string.String textValue; /// Decoded string bytes when `kind == ConstantKind.stringBytes`; owned.
 	creek.types.TypeId typeId = creek.types.invalidType; /// Canonical C23 type of this constant.
 	ConstantKind kind = ConstantKind.invalid; /// Constant category.
 	bool isUnsigned = false; /// True for unsigned integer constants.
+	bool isImaginary = false; /// True for imaginary floating-point literals such as `1.0iF`.
 }
 
 
@@ -293,6 +325,7 @@ DeclSpecResult resolveDeclSpecifiers(ref creek.emit_state.EmitState state, ecrs.
 ///   declNode = `declarator` or `abstract_declarator` CST entity.
 ///   baseType = Underlying type from `resolveDeclSpecifiers`.
 ///   depth = Recursion depth counter.
+///   baseQuals = Pointee or object `volatile`/`_Atomic` qualifiers from `declaration_specifiers`.
 ///
 /// Returns: Owned `DeclaratorResult`; release with `freeDeclarator`.
 ///
@@ -325,16 +358,17 @@ DeclSpecResult resolveDeclSpecifiers(ref creek.emit_state.EmitState state, ecrs.
 /// immutable ptr = resolveTypeName(state, tn);
 /// assert(creek.types.typeOf(types, ptr).kind == creek.types.TypeKind.pointer);
 /// ---
-DeclaratorResult resolveDeclarator(ref creek.emit_state.EmitState state, ecrs.registry.EntityId declNode, creek.types.TypeId baseType, size_t depth = 0) @trusted {
+DeclaratorResult resolveDeclarator(ref creek.emit_state.EmitState state, ecrs.registry.EntityId declNode, creek.types.TypeId baseType, size_t depth = 0, creek.types.PointerQualifiers baseQuals = creek.types.PointerQualifiers.none) @trusted {
 	DeclaratorResult result;
 	if (depth >= creek.emit_state.maxEmitDepth || baseType == creek.types.invalidType) return result;
 
 	creek.types.TypeId current = baseType;
+	auto pendingQuals = baseQuals;
 	ecrs.registry.EntityId directNode = ecrs.registry.invalidEntity;
 	foreach (child; parse.cst.childrenOf(*state.store, declNode)) {
 		immutable rule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
 		if (rule == state.grammar.rules.pointer) {
-			current = applyPointerStars(state, child, current);
+			current = applyPointerStars(state, child, current, pendingQuals);
 			if (current == creek.types.invalidType) return result;
 		} else if (rule == state.grammar.rules.directDeclarator || rule == state.grammar.rules.directAbstractDeclarator) {
 			directNode = child;
@@ -342,10 +376,11 @@ DeclaratorResult resolveDeclarator(ref creek.emit_state.EmitState state, ecrs.re
 	}
 	if (directNode == ecrs.registry.invalidEntity) {
 		result.fullType = current;
+		result.topQuals = pendingQuals;
 		result.ok = true;
 		return result;
 	}
-	return resolveDirectDeclarator(state, directNode, current, depth + 1);
+	return resolveDirectDeclarator(state, directNode, current, depth + 1, pendingQuals);
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, nested type names
@@ -395,7 +430,7 @@ creek.types.TypeId resolveTypeName(ref creek.emit_state.EmitState state, ecrs.re
 	if (!spec.ok) return creek.types.invalidType;
 	immutable absNode = findDirectChild(state, typeNameNode, state.grammar.rules.abstractDeclarator);
 	if (absNode == ecrs.registry.invalidEntity) return spec.baseType;
-	auto declaration = resolveDeclarator(state, absNode, spec.baseType, depth + 1);
+	auto declaration = resolveDeclarator(state, absNode, spec.baseType, depth + 1, specQualifiers(spec));
 	scope(exit) freeDeclarator(declaration);
 	return declaration.ok ? declaration.fullType : creek.types.invalidType;
 }
@@ -690,23 +725,37 @@ ConstantValue parseFloatLiteral(ref const creek.emit_state.EmitState state, cons
 	ConstantValue result;
 	if (text.length == 0) return result;
 	bool isFloat32 = false;
+	bool isLongDouble = false;
+	bool isImaginary = false;
 	size_t end = text.length;
 	while (end > 0) {
 		immutable tail = text[end - 1];
 		if (tail == 'f' || tail == 'F') {
 			isFloat32 = true;
 			--end;
-		} else if (tail == 'l' || tail == 'L' || tail == 'd' || tail == 'D') {
+		} else if (tail == 'l' || tail == 'L') {
+			isLongDouble = true;
+			--end;
+		} else if (tail == 'i' || tail == 'I' || tail == 'j' || tail == 'J') {
+			isImaginary = true;
+			--end;
+		} else if (tail == 'd' || tail == 'D') {
 			--end;
 		} else {
 			break;
 		}
 	}
-	const parsed = fp.string.numbers.parseFloat(text[0 .. end]);
+	const digits = text[0 .. end];
+	const parsed = fp.string.numbers.parseFloat(digits);
 	if (parsed.isNull) return result;
 	result.kind = ConstantKind.floating;
 	result.floatValue = parsed.get.value;
-	result.typeId = creek.types.builtinType(*state.types, isFloat32 ? creek.types.TypeKind.float_ : creek.types.TypeKind.double_);
+	result.rawFloatText = digits;
+	result.isImaginary = isImaginary;
+	immutable kind = isLongDouble
+		? creek.types.TypeKind.ldouble
+		: (isFloat32 ? creek.types.TypeKind.float_ : creek.types.TypeKind.double_);
+	result.typeId = creek.types.builtinType(*state.types, kind);
 	return result;
 }
 
@@ -815,6 +864,7 @@ private struct ScalarSpecAccumulator {
 	bool hasUnsigned = false;
 	bool hasFloat = false;
 	bool hasDouble = false;
+	bool hasComplex = false;
 	bool hasVaList = false;
 	bool hasInt128 = false;
 	uint longCount = 0;
@@ -830,10 +880,25 @@ private bool collectSpecifiers(ref creek.emit_state.EmitState state, ecrs.regist
 		if (word == "typedef") result.isTypedef = true;
 		else if (word == "extern") result.isExtern = true;
 		else if (word == "static") result.isStatic = true;
+		else if (word == "thread_local" || word == "_Thread_local") result.isThreadLocal = true;
+		else if (word == "constexpr") { result.isConstexpr = true; result.isConst = true; }
+		else if (word == "auto") result.isAuto = true;
+		return true;
+	}
+	if (rule == rules.typeQualifier) {
+		const word = extractIdentifierText(state, node);
+		if (word == "const" || word == "__const" || word == "__const__") result.isConst = true;
+		else if (word == "volatile" || word == "__volatile" || word == "__volatile__") result.isVolatile = true;
+		else if (word == "_Atomic") result.isAtomic = true;
+		return true;
+	}
+	if (rule == rules.alignmentSpecifier) {
+		immutable alignVal = resolveAlignmentSpecifier(state, node, depth + 1);
+		if (alignVal > result.alignBytes) result.alignBytes = alignVal;
 		return true;
 	}
 	if (rule == rules.concreteTypeSpecifier)
-		return collectConcreteTypeSpec(state, node, accum, depth + 1);
+		return collectConcreteTypeSpec(state, node, result, accum, depth + 1);
 	if (rule == rules.typedefOrTypeCall) {
 		const name = extractIdentifierText(state, node);
 		immutable found = creek.emit_state.lookupTypedef(state, name);
@@ -841,22 +906,50 @@ private bool collectSpecifiers(ref creek.emit_state.EmitState state, ecrs.regist
 			if (state.mode == creek.emit_state.EmitMode.headerModule) state.unresolvedType = true;
 			return false;
 		}
+		immutable quals = creek.emit_state.lookupTypedefQualifiers(state, name);
+		if ((cast(ubyte) quals & cast(ubyte) creek.types.PointerQualifiers.volatile_) != 0) result.isVolatile = true;
+		if ((cast(ubyte) quals & cast(ubyte) creek.types.PointerQualifiers.atomic_) != 0) result.isAtomic = true;
 		accum.explicitType = found;
 		return true;
 	}
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
-		immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
-		if (childRule == rules.typeQualifier) continue;
 		if (!collectSpecifiers(state, child, result, accum, depth + 1)) return false;
 	}
 	return true;
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, nested struct/union/enum specifiers
-private bool collectConcreteTypeSpec(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, ref ScalarSpecAccumulator accum, size_t depth) @trusted {
+// bounded: `creek.emit_state.maxEmitDepth`, resolving `alignas(T)` or `alignas(N)`
+private size_t resolveAlignmentSpecifier(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
 	const rules = &state.grammar.rules;
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
 		immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (childRule == rules.typeName) {
+			immutable targetType = resolveTypeName(state, child, depth + 1);
+			if (targetType != creek.types.invalidType)
+				return creek.types.typeAlignBytes(*state.types, targetType);
+		} else if (childRule == rules.constantExpression) {
+			auto folded = evaluateConstantExpr(state, child, depth + 1);
+			scope(exit) freeConstantValue(folded);
+			if (folded.kind == ConstantKind.integer && folded.signedValue > 0)
+				return cast(size_t) folded.signedValue;
+		}
+	}
+	return 0;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, nested struct/union/enum/_Atomic specifiers
+private bool collectConcreteTypeSpec(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, ref DeclSpecResult result, ref ScalarSpecAccumulator accum, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, node)) {
+		immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (childRule == rules.bitintSpecifier)
+			return creek.emit_state.failEmit(state, "arbitrary-precision _BitInt(N) integers are not yet supported");
+		if (childRule == rules.atomicTypeSpecifier) {
+			immutable innerTypeNode = findDirectChild(state, child, rules.typeName);
+			accum.explicitType = resolveTypeName(state, innerTypeNode, depth + 1);
+			result.isAtomic = true;
+			return accum.explicitType != creek.types.invalidType;
+		}
 		if (childRule == rules.structOrUnionSpecifier) {
 			accum.explicitType = resolveRecordSpecifier(state, child, depth + 1);
 			return accum.explicitType != creek.types.invalidType;
@@ -877,6 +970,7 @@ private bool collectConcreteTypeSpec(ref creek.emit_state.EmitState state, ecrs.
 	else if (word == "unsigned") accum.hasUnsigned = true;
 	else if (word == "float") accum.hasFloat = true;
 	else if (word == "double" || fp.string.startsWith(word, "_Float")) accum.hasDouble = true;
+	else if (word == "_Complex" || word == "__complex__" || word == "__complex") accum.hasComplex = true;
 	else if (word == "__builtin_va_list") accum.hasVaList = true;
 	else if (word == "__int128") accum.hasInt128 = true;
 	return true;
@@ -886,8 +980,16 @@ private creek.types.TypeId finalizeScalarSpec(ref creek.emit_state.EmitState sta
 	if (accum.hasVoid) return creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
 	if (accum.hasBool) return creek.types.builtinType(*state.types, creek.types.TypeKind.bool_);
 	if (accum.hasVaList) return creek.types.builtinType(*state.types, creek.types.TypeKind.vaList);
+	if (accum.hasComplex) {
+		if (accum.hasFloat) return creek.types.builtinType(*state.types, creek.types.TypeKind.complexFloat);
+		if (accum.hasDouble && accum.longCount >= 1) return creek.types.builtinType(*state.types, creek.types.TypeKind.complexLdouble);
+		return creek.types.builtinType(*state.types, creek.types.TypeKind.complexDouble);
+	}
 	if (accum.hasFloat) return creek.types.builtinType(*state.types, creek.types.TypeKind.float_);
-	if (accum.hasDouble) return creek.types.builtinType(*state.types, creek.types.TypeKind.double_);
+	if (accum.hasDouble)
+		return creek.types.builtinType(*state.types, accum.longCount >= 1 ? creek.types.TypeKind.ldouble : creek.types.TypeKind.double_);
+	if (accum.hasInt128)
+		return creek.types.builtinType(*state.types, accum.hasUnsigned ? creek.types.TypeKind.uint128 : creek.types.TypeKind.int128);
 	if (accum.hasChar) {
 		if (accum.hasUnsigned) return creek.types.builtinType(*state.types, creek.types.TypeKind.uchar);
 		if (accum.hasSigned) return creek.types.builtinType(*state.types, creek.types.TypeKind.schar);
@@ -895,13 +997,19 @@ private creek.types.TypeId finalizeScalarSpec(ref creek.emit_state.EmitState sta
 	}
 	if (accum.hasShort)
 		return creek.types.builtinType(*state.types, accum.hasUnsigned ? creek.types.TypeKind.ushort_ : creek.types.TypeKind.short_);
-	if (accum.longCount >= 2 || accum.hasInt128)
+	if (accum.longCount >= 2)
 		return creek.types.builtinType(*state.types, accum.hasUnsigned ? creek.types.TypeKind.ullong : creek.types.TypeKind.llong);
 	if (accum.longCount == 1)
 		return creek.types.builtinType(*state.types, accum.hasUnsigned ? creek.types.TypeKind.ulong_ : creek.types.TypeKind.long_);
 	if (accum.hasUnsigned) return creek.types.builtinType(*state.types, creek.types.TypeKind.uint_);
 	if (accum.hasInt || accum.hasSigned) return creek.types.builtinType(*state.types, creek.types.TypeKind.int_);
 	return creek.types.builtinType(*state.types, creek.types.TypeKind.int_);
+}
+
+private struct BitfieldPackState {
+	size_t backingIndex = fp.pointer.notFound;
+	uint storageBits = 0;
+	uint usedBits = 0;
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, nested struct/union definitions
@@ -929,52 +1037,97 @@ private creek.types.TypeId resolveRecordSpecifier(ref creek.emit_state.EmitState
 	if (!hasBody || creek.types.typeOf(*state.types, recordId).recordComplete)
 		return recordId;
 
+	BitfieldPackState packState;
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
 		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId != rules.memberDeclaration) continue;
-		if (!populateRecordMember(state, recordId, child, depth + 1)) return creek.types.invalidType;
+		if (!populateRecordMember(state, recordId, kind == creek.types.RecordKind.union_, child, packState, depth + 1))
+			return creek.types.invalidType;
 	}
 	creek.types.markRecordComplete(*state.types, recordId);
 	return recordId;
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, nested record members
-private bool populateRecordMember(ref creek.emit_state.EmitState state, creek.types.TypeId recordId, ecrs.registry.EntityId memberNode, size_t depth) @trusted {
+// bounded: `creek.emit_state.maxEmitDepth`, nested record members and bitfield packing
+private bool populateRecordMember(ref creek.emit_state.EmitState state, creek.types.TypeId recordId, bool isUnion, ecrs.registry.EntityId memberNode, ref BitfieldPackState packState, size_t depth) @trusted {
 	const rules = &state.grammar.rules;
 	immutable specNode = findDirectChild(state, memberNode, rules.specifierQualifierList);
 	if (specNode == ecrs.registry.invalidEntity) return true;
 	immutable spec = resolveDeclSpecifiers(state, specNode, depth + 1);
 	if (!spec.ok) return false;
+	if (spec.alignBytes > 0)
+		creek.types.raiseRecordAlignment(*state.types, recordId, spec.alignBytes);
 
 	bool sawDeclarator = false;
 	foreach (child; parse.cst.childrenOf(*state.store, memberNode)) {
 		immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
 		if (childRule == rules.memberDeclarator) {
 			sawDeclarator = true;
-			immutable declNode = findDirectChild(state, child, rules.declarator);
-			if (declNode == ecrs.registry.invalidEntity) continue;
-			auto resolved = resolveDeclarator(state, declNode, spec.baseType, depth + 1);
-			scope(exit) freeDeclarator(resolved);
-			if (!resolved.ok) return false;
-			if (!creek.types.addRecordField(*state.types, recordId, fp.string.slice(resolved.name), resolved.fullType))
-				return false;
+			if (!addOneRecordMember(state, recordId, isUnion, spec, child, packState, depth + 1)) return false;
 		} else if (childRule != rules.specifierQualifierList) {
-			// Handle `member_declarator_list` container.
 			foreach (inner; parse.cst.childrenOf(*state.store, child)) {
 				if (parse.cst.syntaxNodeOf(*state.store, inner).ruleId != rules.memberDeclarator) continue;
 				sawDeclarator = true;
-				immutable declNode = findDirectChild(state, inner, rules.declarator);
-				if (declNode == ecrs.registry.invalidEntity) continue;
-				auto resolved = resolveDeclarator(state, declNode, spec.baseType, depth + 1);
-				scope(exit) freeDeclarator(resolved);
-				if (!resolved.ok) return false;
-				if (!creek.types.addRecordField(*state.types, recordId, fp.string.slice(resolved.name), resolved.fullType))
-					return false;
+				if (!addOneRecordMember(state, recordId, isUnion, spec, inner, packState, depth + 1)) return false;
 			}
 		}
 	}
-	if (!sawDeclarator)
+	if (!sawDeclarator) {
+		packState = BitfieldPackState.init;
 		return creek.types.addRecordField(*state.types, recordId, "", spec.baseType);
+	}
 	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, adding one regular or bitfield struct/union member
+private bool addOneRecordMember(ref creek.emit_state.EmitState state, creek.types.TypeId recordId, bool isUnion, ref const DeclSpecResult spec, ecrs.registry.EntityId memberDeclNode, ref BitfieldPackState packState, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	immutable declNode = findDirectChild(state, memberDeclNode, rules.declarator);
+	immutable widthNode = findDirectChild(state, memberDeclNode, rules.constantExpression);
+	if (widthNode != ecrs.registry.invalidEntity) {
+		auto widthVal = evaluateConstantExpr(state, widthNode, depth + 1);
+		scope(exit) freeConstantValue(widthVal);
+		if (widthVal.kind != ConstantKind.integer || widthVal.signedValue < 0 || widthVal.signedValue > 64)
+			return creek.emit_state.failEmit(state, "invalid bitfield width");
+		immutable width = cast(uint) widthVal.signedValue;
+		if (width == 0) {
+			packState = BitfieldPackState.init;
+			return true;
+		}
+		creek.types.TypeId fieldType = spec.baseType;
+		fp.string.String fieldName;
+		scope(exit) fp.string.free(fieldName);
+		if (declNode != ecrs.registry.invalidEntity) {
+			auto resolved = resolveDeclarator(state, declNode, spec.baseType, depth + 1, specQualifiers(spec));
+			if (!resolved.ok) {
+				freeDeclarator(resolved);
+				return false;
+			}
+			fieldType = resolved.fullType;
+			fieldName = resolved.name;
+			resolved.name = fp.string.String.init;
+			freeDeclarator(resolved);
+		}
+		immutable elemBits = creek.types.scalarBits(creek.types.typeOf(*state.types, fieldType).kind);
+		immutable unitBits = (elemBits > 32 || width > 32) ? 64u : 32u;
+		immutable unitType = creek.types.builtinType(*state.types, unitBits == 64 ? creek.types.TypeKind.ulong_ : creek.types.TypeKind.uint_);
+		if (isUnion || packState.backingIndex == fp.pointer.notFound || packState.storageBits != unitBits || packState.usedBits + width > unitBits) {
+			packState.backingIndex = creek.types.addBitfieldStorage(*state.types, recordId, unitType);
+			if (packState.backingIndex == fp.pointer.notFound) return false;
+			packState.storageBits = unitBits;
+			packState.usedBits = 0;
+		}
+		immutable bitOffset = isUnion ? 0u : packState.usedBits;
+		if (!creek.types.addBitfieldMember(*state.types, recordId, fp.string.slice(fieldName), fieldType, packState.backingIndex, bitOffset, width))
+			return false;
+		if (!isUnion) packState.usedBits += width;
+		return true;
+	}
+	if (declNode == ecrs.registry.invalidEntity) return true;
+	if (!isUnion) packState = BitfieldPackState.init;
+	auto resolved = resolveDeclarator(state, declNode, spec.baseType, depth + 1, specQualifiers(spec));
+	scope(exit) freeDeclarator(resolved);
+	if (!resolved.ok) return false;
+	return creek.types.addRecordField(*state.types, recordId, fp.string.slice(resolved.name), resolved.fullType);
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, enum definitions
@@ -1030,20 +1183,41 @@ private void collectEnumerators(ref creek.emit_state.EmitState state, ecrs.regis
 		collectEnumerators(state, child, enumType, nextValue, depth + 1);
 }
 
-private creek.types.TypeId applyPointerStars(ref creek.emit_state.EmitState state, ecrs.registry.EntityId pointerNode, creek.types.TypeId baseType) @trusted {
+private creek.types.TypeId applyPointerStars(ref creek.emit_state.EmitState state, ecrs.registry.EntityId pointerNode, creek.types.TypeId baseType, ref creek.types.PointerQualifiers pendingQuals) @trusted {
 	const text = cstTrimmedText(state, pointerNode);
 	creek.types.TypeId current = baseType;
-	foreach (byteChar; text) {
-		if (byteChar == '*') {
-			current = creek.types.makePointer(*state.types, current);
+	size_t cursor = 0;
+	while (cursor < text.length) {
+		if (text[cursor] == '*') {
+			current = creek.types.makePointer(*state.types, current, pendingQuals);
 			if (current == creek.types.invalidType) return creek.types.invalidType;
+			pendingQuals = creek.types.PointerQualifiers.none;
+			++cursor;
+		} else if (isWordStart(text[cursor])) {
+			immutable start = cursor;
+			while (cursor < text.length && isWordCont(text[cursor])) ++cursor;
+			const word = text[start .. cursor];
+			if (word == "volatile" || word == "__volatile" || word == "__volatile__")
+				pendingQuals = cast(creek.types.PointerQualifiers) (cast(ubyte) pendingQuals | cast(ubyte) creek.types.PointerQualifiers.volatile_);
+			else if (word == "_Atomic")
+				pendingQuals = cast(creek.types.PointerQualifiers) (cast(ubyte) pendingQuals | cast(ubyte) creek.types.PointerQualifiers.atomic_);
+		} else {
+			++cursor;
 		}
 	}
 	return current;
 }
 
+private bool isWordStart(char byteChar) @safe {
+	return (byteChar >= 'a' && byteChar <= 'z') || (byteChar >= 'A' && byteChar <= 'Z') || byteChar == '_';
+}
+
+private bool isWordCont(char byteChar) @safe {
+	return isWordStart(byteChar) || (byteChar >= '0' && byteChar <= '9');
+}
+
 // bounded: `creek.emit_state.maxEmitDepth`, direct declarator & suffix application
-private DeclaratorResult resolveDirectDeclarator(ref creek.emit_state.EmitState state, ecrs.registry.EntityId directNode, creek.types.TypeId outerType, size_t depth) @trusted {
+private DeclaratorResult resolveDirectDeclarator(ref creek.emit_state.EmitState state, ecrs.registry.EntityId directNode, creek.types.TypeId outerType, size_t depth, creek.types.PointerQualifiers topQuals) @trusted {
 	DeclaratorResult result;
 	const rules = &state.grammar.rules;
 	ecrs.registry.EntityId groupedInner = ecrs.registry.invalidEntity;
@@ -1065,14 +1239,14 @@ private DeclaratorResult resolveDirectDeclarator(ref creek.emit_state.EmitState 
 	creek.types.TypeId wrapped = outerType;
 	// Apply suffixes from right to left (`int a[2][3]` -> array of 2 arrays of 3 ints).
 	for (size_t index = fp.dynarray.size(suffixes); index > 0; --index) {
-		wrapped = applyDeclaratorSuffix(state, suffixes[index - 1], wrapped, index == 1 ? &result.parameterNames : null, depth + 1);
+		wrapped = applyDeclaratorSuffix(state, suffixes[index - 1], wrapped, index == 1 ? &result.parameterNames : null, index == 1 ? &result.vlaLengthExpr : null, depth + 1);
 		if (wrapped == creek.types.invalidType) {
 			freeDeclarator(result);
 			return result;
 		}
 	}
 	if (groupedInner != ecrs.registry.invalidEntity) {
-		auto inner = resolveDeclarator(state, groupedInner, wrapped, depth + 1);
+		auto inner = resolveDeclarator(state, groupedInner, wrapped, depth + 1, topQuals);
 		freeDeclarator(result);
 		return inner;
 	}
@@ -1085,19 +1259,20 @@ private DeclaratorResult resolveDirectDeclarator(ref creek.emit_state.EmitState 
 		result.name = cast(fp.string.String) copy.get;
 	}
 	result.fullType = wrapped;
+	result.topQuals = topQuals;
 	result.ok = true;
 	return result;
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, array and function declarator suffixes
-private creek.types.TypeId applyDeclaratorSuffix(ref creek.emit_state.EmitState state, ecrs.registry.EntityId suffixNode, creek.types.TypeId innerType, fp.dynarray.DynamicArray!(fp.string.String)* parameterNames, size_t depth) @trusted {
+private creek.types.TypeId applyDeclaratorSuffix(ref creek.emit_state.EmitState state, ecrs.registry.EntityId suffixNode, creek.types.TypeId innerType, fp.dynarray.DynamicArray!(fp.string.String)* parameterNames, ecrs.registry.EntityId* vlaLengthOut, size_t depth) @trusted {
 	const rules = &state.grammar.rules;
 	immutable rule = parse.cst.syntaxNodeOf(*state.store, suffixNode).ruleId;
 	if (rule == rules.declaratorSuffix) {
 		foreach (child; parse.cst.childrenOf(*state.store, suffixNode)) {
 			immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
 			if (childRule == rules.arrayDeclaratorSuffix || childRule == rules.functionDeclaratorSuffix)
-				return applyDeclaratorSuffix(state, child, innerType, parameterNames, depth + 1);
+				return applyDeclaratorSuffix(state, child, innerType, parameterNames, vlaLengthOut, depth + 1);
 		}
 		return innerType;
 	}
@@ -1109,6 +1284,8 @@ private creek.types.TypeId applyDeclaratorSuffix(ref creek.emit_state.EmitState 
 				scope(exit) freeConstantValue(evaluated);
 				if (evaluated.kind == ConstantKind.integer && evaluated.signedValue > 0)
 					count = cast(size_t) evaluated.signedValue;
+				else if (vlaLengthOut !is null)
+					*vlaLengthOut = child;
 			}
 		}
 		return creek.types.makeArray(*state.types, innerType, count);
@@ -1158,7 +1335,7 @@ private bool collectFunctionParams(ref creek.emit_state.EmitState state, ecrs.re
 		creek.types.TypeId paramType = spec.baseType;
 		fp.string.String paramName;
 		if (declNode != ecrs.registry.invalidEntity) {
-			auto resolved = resolveDeclarator(state, declNode, spec.baseType, depth + 1);
+			auto resolved = resolveDeclarator(state, declNode, spec.baseType, depth + 1, specQualifiers(spec));
 			if (!resolved.ok) {
 				freeDeclarator(resolved);
 				return false;
@@ -1168,9 +1345,12 @@ private bool collectFunctionParams(ref creek.emit_state.EmitState state, ecrs.re
 			resolved.name = fp.string.String.init;
 			freeDeclarator(resolved);
 		}
-		// Array parameters decay to pointers in C (`char[20]` -> `char *`).
-		if (creek.types.typeOf(*state.types, paramType).kind == creek.types.TypeKind.array)
+		// Array and `va_list` parameters decay to pointers, and function parameters decay to function pointers in C.
+		immutable paramKind = creek.types.typeOf(*state.types, paramType).kind;
+		if (paramKind == creek.types.TypeKind.array)
 			paramType = creek.types.makePointer(*state.types, creek.types.typeOf(*state.types, paramType).inner);
+		else if (paramKind == creek.types.TypeKind.function_ || paramKind == creek.types.TypeKind.vaList)
+			paramType = creek.types.makePointer(*state.types, paramType);
 		if (!fp.dynarray.pushBack(paramTypes, paramType)) {
 			fp.string.free(paramName);
 			return false;

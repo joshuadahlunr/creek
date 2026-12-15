@@ -39,6 +39,7 @@ struct HeaderModuleCache {
 	const(creek.syntax.grammar.CreekGrammar)* grammar = null; /// Compiled `libparse` grammar; borrowed.
 	creek.types.TypeTable* types = null; /// Session-wide canonical C23 type table; borrowed.
 	doir.core.builders.BlockBuilder rootBlock; /// TU DOIR root block where promoted `creek_mod_*` namespaces mount.
+	doir.core.builders.BlockBuilder typesBlock; /// Block receiving canonical `_c_*` type declarations prior to user functions.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) promotedEntities; /// Cached promoted header entities in `store`; owned.
 	size_t activeDepth = 0; /// Current recursive header promotion nesting depth.
 	uint nextModuleId = 1; /// Monotonic suffix counter ensuring unique DOIR module namespace names.
@@ -91,6 +92,7 @@ void initializeCache(ref HeaderModuleCache cache, ref ecrs.context.Context store
 	cache.grammar = &grammar;
 	cache.types = &types;
 	cache.rootBlock = rootBlock;
+	cache.typesBlock = rootBlock;
 
 	assert(validateInvariants(cache), "initialized header cache satisfies invariants");
 }
@@ -272,7 +274,7 @@ private creek.preprocess.HeaderPromoteResult buildPromotedHeaderModule(ref Heade
 		discardNamespaceBlock(*cache.store, cache.rootBlock.block, modBlock.block);
 		return fallback;
 	}
-	childState.typesBlock = cache.rootBlock;
+	childState.typesBlock = cache.typesBlock;
 	const prefixCopy = fp.string.clone(fp.string.slice(modName));
 	if (prefixCopy.isNull) {
 		discardNamespaceBlock(*cache.store, cache.rootBlock.block, modBlock.block);
