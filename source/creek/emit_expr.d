@@ -324,6 +324,8 @@ private creek.emit_state.EmittedValue emitNullPointer(ref creek.emit_state.EmitS
 	immutable doir.core.strings.StringId[0] emptyArgs;
 	if (doir.core.builders.pushCall(state.activeBlock, compNull, doirPtr, nullCallee, emptyArgs[]) == ecrs.registry.invalidEntity)
 		return creek.emit_state.EmittedValue.init;
+	if (state.emitPureComptime)
+		return creek.emit_state.EmittedValue(compNull, ptrType, false, false, true);
 	immutable runNull = creek.emit_state.emitUnaryCall(state, doirPtr, "std.comptime_to_runtime", compNull);
 	return creek.emit_state.EmittedValue(runNull, ptrType, false, false, runNull != doir.core.strings.refused);
 }
@@ -340,7 +342,7 @@ private creek.emit_state.EmittedValue emitStringNode(ref creek.emit_state.EmitSt
 private creek.emit_state.EmittedValue emitComptimeSymbolValue(ref creek.emit_state.EmitState state, ref const creek.emit_state.SymbolEntry sym, const(char)[] resolvedDoirName) {
 	if (resolvedDoirName.length > 0) {
 		immutable refId = doir.core.strings.intern(*state.strings, resolvedDoirName);
-		if (state.emitPureComptime)
+		if (state.emitPureComptime || creek.types.typeOf(*state.types, sym.typeId).kind == creek.types.TypeKind.doirType)
 			return creek.emit_state.EmittedValue(refId, sym.typeId, false, false, true);
 		immutable doirType = creek.emit_state.emitTypeName(state, sym.typeId);
 		immutable runtimeVal = creek.emit_state.emitUnaryCall(state, doirType, "std.comptime_to_runtime", refId);
@@ -631,6 +633,8 @@ private creek.emit_state.EmittedValue emitMemberAccess(ref creek.emit_state.Emit
 			cast(void) creek.emit_state.failEmit(state, "member access requires a struct or union");
 			return creek.emit_state.EmittedValue.init;
 		}
+		if (base.isComptimeValue || state.emitPureComptime || state.inComptimeExpr || !state.inFunction)
+			return emitComptimeMemberAccess(state, base, recordId, suffixNode);
 		immutable recDoir = creek.types.ensureDoirType(*state.types, recordId, state.typesBlock, *state.strings);
 		immutable ptrType = creek.types.makePointer(*state.types, recordId);
 		immutable ptrDoir = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
@@ -671,6 +675,30 @@ private creek.emit_state.EmittedValue emitMemberAccess(ref creek.emit_state.Emit
 	}
 	immutable fieldAddr = creek.emit_state.emitBinaryCall(state, fieldPtrDoir, "std.types.field_pointer", base.doirName, fieldEntity);
 	return creek.emit_state.EmittedValue(fieldAddr, fieldType, true, false, fieldAddr != doir.core.strings.refused, inheritedVolatile);
+}
+
+private creek.emit_state.EmittedValue emitComptimeMemberAccess(ref creek.emit_state.EmitState state, const creek.emit_state.EmittedValue base, creek.types.TypeId recordId, ecrs.registry.EntityId suffixNode) @trusted {
+	immutable identNode = creek.emit_types.findDirectChild(state, suffixNode, state.grammar.rules.identifier);
+	const fieldName = creek.emit_types.extractIdentifierText(state, identNode);
+	immutable fieldIndex = creek.types.findField(*state.types, recordId, fieldName);
+	if (fieldIndex == fp.pointer.notFound) {
+		cast(void) creek.emit_state.failEmit(state, "struct or union has no such member field");
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable fieldType = creek.types.typeOf(*state.types, recordId).fields[fieldIndex].fieldType;
+	immutable fieldKind = creek.types.typeOf(*state.types, fieldType).kind;
+	immutable fieldDoir = creek.types.ensureDoirType(*state.types, fieldType, state.typesBlock, *state.strings);
+	immutable fieldEntity = creek.emit_state.ensureFieldEntity(state, recordId, fieldIndex);
+	immutable extracted = creek.emit_state.emitBinaryCall(state, fieldDoir, "std.meta.field_of", base.doirName, fieldEntity);
+	if (extracted == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
+	if (base.isComptimeValue && state.inFunction && !state.emitPureComptime && !state.inComptimeExpr
+		&& (creek.types.isIntegerKind(fieldKind) || creek.types.isFloatKind(fieldKind) || fieldKind == creek.types.TypeKind.pointer)) {
+		immutable crossed = creek.emit_state.emitUnaryCall(state, fieldDoir, "std.comptime_to_runtime", extracted);
+		return creek.emit_state.EmittedValue(crossed, fieldType, false, false, crossed != doir.core.strings.refused);
+	}
+	auto result = creek.emit_state.EmittedValue(extracted, fieldType, false, false, true);
+	result.isComptimeValue = base.isComptimeValue || fieldKind == creek.types.TypeKind.record;
+	return result;
 }
 
 private creek.emit_state.EmittedValue emitIncDec(ref creek.emit_state.EmitState state, const creek.emit_state.EmittedValue target, bool isIncrement, bool isPrefix) {
@@ -1011,7 +1039,8 @@ private creek.emit_state.EmittedValue emitComparison(ref creek.emit_state.EmitSt
 
 	immutable flag = creek.emit_state.emitBinaryCall(state, doir.core.strings.intern(*state.strings, "std.numbers.u1"), callee, leftConverted, rightConverted);
 	immutable intId = creek.types.builtinType(*state.types, creek.types.TypeKind.int_);
-	immutable asInt = creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "creek.types.c_int"), "creek.ops.bool_to_int", flag);
+	const widenOp = state.emitPureComptime ? "std.numbers.widen" : "creek.ops.bool_to_int";
+	immutable asInt = creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "creek.types.c_int"), widenOp, flag);
 	return creek.emit_state.EmittedValue(asInt, intId, false, false, asInt != doir.core.strings.refused);
 }
 

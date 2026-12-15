@@ -481,6 +481,46 @@ def test_creek_test_runner(work_dir, cache_dir):
 		raise RuntimeError(f"expected comptime unittest failure to exit non-zero: out={fail_ct.stdout!r}")
 
 
+def test_attr_header_cache(work_dir):
+	"""Verifies `[[creek::attribute]]` definitions in `.hk` headers persist across cold and warm `.creekhdr` cache runs, and exercises attributed `unittest` blocks."""
+	hdr_dir = TESTS_DIR / "creek" / "attr_header"
+	attr_src = hdr_dir / "attr_user.ck"
+	disk_root = work_dir / "attr_hdr_cache"
+	disk_root.mkdir(parents=True, exist_ok=True)
+
+	bin_cold = work_dir / "attr_hdr_cold"
+	cold = run_checked(
+		[str(CREEK), "--module-root", str(disk_root), "--header-stats", "-I", str(hdr_dir), str(attr_src), "-o", str(bin_cold)],
+		hdr_dir,
+		"compile attr_user.ck (cold .creekhdr)",
+	)
+	cold_stats = parse_header_stats(cold.stderr)
+	if cold_stats["promoted"] < 1:
+		raise RuntimeError(f"expected attr_defs.hk promotion on cold compile, got {cold_stats}")
+	if run_checked([str(bin_cold)], work_dir, "run attr_hdr_cold").stdout != "hdr_attr=1,10,25\n":
+		raise RuntimeError("unexpected attr_hdr_cold output")
+
+	bin_warm = work_dir / "attr_hdr_warm"
+	warm = run_checked(
+		[str(CREEK), "--module-root", str(disk_root), "--header-stats", "-I", str(hdr_dir), str(attr_src), "-o", str(bin_warm)],
+		hdr_dir,
+		"compile attr_user.ck (warm .creekhdr)",
+	)
+	warm_stats = parse_header_stats(warm.stderr)
+	if warm_stats["promoted"] != 0 or warm_stats["disk_hits"] < 1:
+		raise RuntimeError(f"expected warm .creekhdr disk hit for attr_defs.hk, got {warm_stats}")
+	if run_checked([str(bin_warm)], work_dir, "run attr_hdr_warm").stdout != "hdr_attr=1,10,25\n":
+		raise RuntimeError("unexpected attr_hdr_warm output")
+
+	ut_out = run_checked(
+		[str(CREEK), "test", "--module-root", str(disk_root), str(TESTS_DIR / "creek" / "custom_attrs.ck")],
+		work_dir,
+		"creek test custom_attrs.ck",
+	).stdout
+	if "PASS custom attr unittest" not in ut_out:
+		raise RuntimeError(f"expected attributed unittest to pass in custom_attrs.ck:\n{ut_out}")
+
+
 def test_cli_modes(work_dir):
 	"""Exercises `-E`, `-D`, `--syntax`, `--std=c23`, `--std=creek`, `__CREEK__` macros, and syntax failure exit codes."""
 	cli_dir = TESTS_DIR / "c23" / "cli"
@@ -521,6 +561,7 @@ def collect_cases():
 	cases.append(("creek/import_and_emit_doir_module", lambda work_dir, cache_dir: test_import_and_emit_doir_module(work_dir, cache_dir)))
 	cases.append(("creek/foreign_language_block", lambda work_dir, _cache_dir: test_foreign_language_block(work_dir)))
 	cases.append(("creek/creek_test_runner", lambda work_dir, cache_dir: test_creek_test_runner(work_dir, cache_dir)))
+	cases.append(("creek/attr_header_cache", lambda work_dir, _cache_dir: test_attr_header_cache(work_dir)))
 	neg_dir = TESTS_DIR / "negative"
 	if neg_dir.is_dir():
 		for path in sorted(list(neg_dir.glob("*.c")) + list(neg_dir.glob("*.ck"))):

@@ -4,6 +4,7 @@ module creek.emit_comptime;
 static import creek.comptime_eval;
 static import creek.driver;
 static import creek.emit_expr;
+static import creek.emit_ns;
 static import creek.emit_state;
 static import creek.emit_stmt;
 static import creek.emit_types;
@@ -197,10 +198,83 @@ creek.types.TypeId instantiateTypeConstructor(ref creek.emit_state.EmitState sta
 	if (!bindTypeCtorScope(state, fp.dynarray.slice(ctorParams), fp.dynarray.slice(evalTypes), fp.dynarray.slice(evalVals)))
 		return creek.types.invalidType;
 
+	immutable savedNs = state.currentNamespace;
+	state.currentNamespace = sym.ownerNamespace;
+	scope(exit) state.currentNamespace = savedNs;
 	immutable produced = evalTypeBlock(state, bodyNode, depth + 1);
 	if (produced == creek.types.invalidType) return creek.types.invalidType;
 	cast(void) cacheTypeCtorInstance(state, ctorName, fp.dynarray.slice(evalTypes), fp.dynarray.slice(evalVals), produced);
 	return produced;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, invoking a `[[creek::attribute(creek::target::type_use)]] comptime type` transformer (`CK-Attr`)
+/// Invokes a `comptime type` transformer symbol `ctorSym` with target `baseType` as its first parameter and optional `extraArgNodes` (parsed under `argCstRoot`).
+///
+/// Params:
+///   state = Emitter state.
+///   ctorSym = `SymbolKind.typeConstructor` entry declared with `[[creek::attribute(creek::target::type_use)]]`.
+///   baseType = Declarator type `T` being transformed.
+///   extraArgNodes = Additional argument CST nodes after `T` (may be empty).
+///   argCstRoot = CST root owning `extraArgNodes` (or `state.cstRoot` when empty).
+///   depth = Recursion depth counter.
+///
+/// Returns: Transformed canonical `TypeId`, or `creek.types.invalidType` on error.
+///
+/// Examples:
+/// ---
+/// static import creek.emit_state;
+/// static import creek.types;
+/// static import ecrs.registry;
+/// creek.emit_state.EmitState state;
+/// creek.emit_state.SymbolEntry emptySym;
+/// assert(invokeTypeTransformer(state, emptySym, creek.types.invalidType, null, ecrs.registry.invalidEntity) == creek.types.invalidType);
+/// ---
+creek.types.TypeId invokeTypeTransformer(ref creek.emit_state.EmitState state, ref const creek.emit_state.SymbolEntry ctorSym, creek.types.TypeId baseType, const(ecrs.registry.EntityId)[] extraArgNodes, ecrs.registry.EntityId argCstRoot, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth || baseType == creek.types.invalidType || ctorSym.templateNode == ecrs.registry.invalidEntity)
+		return creek.types.invalidType;
+	const rules = &state.grammar.rules;
+	immutable declNode = creek.emit_types.findDirectChild(state, ctorSym.templateNode, rules.declarator);
+	immutable bodyNode = creek.emit_types.findDirectChild(state, ctorSym.templateNode, rules.blockExpression);
+	if (declNode == ecrs.registry.invalidEntity || bodyNode == ecrs.registry.invalidEntity)
+		return creek.types.invalidType;
+
+	fp.dynarray.DynamicArray!TypeCtorParam ctorParams;
+	scope(exit) fp.dynarray.free(ctorParams);
+	immutable paramList = findParamListInDeclarator(state, declNode, 0);
+	if (paramList != ecrs.registry.invalidEntity)
+		collectTypeCtorParams(state, paramList, ctorParams, depth + 1);
+	if (fp.dynarray.size(ctorParams) == 0 || !ctorParams[0].isTypeParam) {
+		cast(void) creek.emit_state.failEmit(state, "type-use attribute transformer must take `comptime type` as its first parameter");
+		return creek.types.invalidType;
+	}
+	if (extraArgNodes.length + 1 != fp.dynarray.size(ctorParams)) {
+		cast(void) creek.emit_state.failEmit(state, "argument count mismatch applying type-use attribute transformer");
+		return creek.types.invalidType;
+	}
+
+	fp.dynarray.DynamicArray!(creek.types.TypeId) evalTypes;
+	scope(exit) fp.dynarray.free(evalTypes);
+	fp.dynarray.DynamicArray!long evalVals;
+	scope(exit) fp.dynarray.free(evalVals);
+	if (!fp.dynarray.pushBack(evalTypes, baseType) || !fp.dynarray.pushBack(evalVals, 0L))
+		return creek.types.invalidType;
+	if (extraArgNodes.length > 0) {
+		immutable savedRoot = state.cstRoot;
+		if (argCstRoot != ecrs.registry.invalidEntity) state.cstRoot = argCstRoot;
+		immutable argsOk = evalTypeCtorArgs(state, fp.dynarray.slice(ctorParams)[1 .. $], extraArgNodes, evalTypes, evalVals, depth + 1);
+		state.cstRoot = savedRoot;
+		if (!argsOk) return creek.types.invalidType;
+	}
+
+	if (!creek.emit_state.pushScope(state)) return creek.types.invalidType;
+	scope(exit) creek.emit_state.popScope(state);
+	if (!bindTypeCtorScope(state, fp.dynarray.slice(ctorParams), fp.dynarray.slice(evalTypes), fp.dynarray.slice(evalVals)))
+		return creek.types.invalidType;
+
+	immutable savedNs = state.currentNamespace;
+	state.currentNamespace = ctorSym.ownerNamespace;
+	scope(exit) state.currentNamespace = savedNs;
+	return evalTypeBlock(state, bodyNode, depth + 1);
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, `comptime if` inside a `struct`/`union` body (`CK-Splice`)
@@ -647,6 +721,18 @@ private creek.types.TypeId resolvePostfixTypeExpr(ref creek.emit_state.EmitState
 		fp.dynarray.DynamicArray!(ecrs.registry.EntityId) argNodes;
 		scope(exit) fp.dynarray.free(argNodes);
 		collectCallArgNodes(state, kids[1], argNodes, depth + 1);
+		fp.string.String doirDotPath;
+		scope(exit) fp.string.free(doirDotPath);
+		if (creek.emit_ns.resolveDoirPassthroughPath(state, ctorName, doirDotPath)
+			&& fp.string.slice(doirDotPath) == "std.types.distinct_copy"
+			&& fp.dynarray.size(argNodes) == 1) {
+			immutable baseType = resolveTypeExpression(state, argNodes[0], depth + 1);
+			if (baseType == creek.types.invalidType) return creek.types.invalidType;
+			immutable copied = creek.types.makeDistinctCopy(*state.types, baseType);
+			if (copied != creek.types.invalidType)
+				cast(void) creek.types.ensureDoirType(*state.types, copied, state.typesBlock, *state.strings);
+			return copied;
+		}
 		return instantiateTypeConstructor(state, ctorName, fp.dynarray.slice(argNodes), depth + 1);
 	}
 	return creek.types.invalidType;
@@ -713,6 +799,24 @@ private creek.types.TypeId evalTypeBlockItem(ref creek.emit_state.EmitState stat
 			return evalTypeIfExpr(state, unwrapped, depth + 1);
 		if (uRule == rules.blockExpression)
 			return evalTypeBlock(state, unwrapped, depth + 1);
+		immutable exprNode = uRule == rules.expressionStatement
+			? creek.emit_types.findDirectChild(state, unwrapped, rules.expression)
+			: unwrapped;
+		if (exprNode != ecrs.registry.invalidEntity) {
+			immutable savedBlock = state.activeBlock.block;
+			immutable savedPure = state.emitPureComptime;
+			immutable savedInFn = state.inFunction;
+			state.activeBlock = state.typesBlock;
+			state.emitPureComptime = true;
+			state.inFunction = false;
+			scope(exit) {
+				state.activeBlock.block = savedBlock;
+				state.emitPureComptime = savedPure;
+				state.inFunction = savedInFn;
+			}
+			cast(void) creek.emit_expr.emitExpression(state, exprNode, depth + 1);
+		}
+		return creek.types.invalidType;
 	}
 	return creek.types.invalidType;
 }

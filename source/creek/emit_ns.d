@@ -2,6 +2,7 @@
 module creek.emit_ns;
 
 static import creek.driver;
+static import creek.emit_attr;
 static import creek.emit_comptime;
 static import creek.emit_expr;
 static import creek.emit_state;
@@ -108,6 +109,9 @@ bool emitNamespaceDeclaration(ref creek.emit_state.EmitState state, ecrs.registr
 
 	immutable targetNs = openNamespaceChain(state, pathText);
 	if (targetNs == fp.pointer.notFound) return false;
+	fp.dynarray.DynamicArray!(creek.emit_attr.RawAttribute) nsAttrs;
+	scope(exit) creek.emit_attr.freeRawAttributes(nsAttrs);
+	creek.emit_attr.collectAttributes(state, node, nsAttrs, creek.emit_attr.AttrScanMode.directOnly, 0);
 	immutable savedNs = state.currentNamespace;
 	state.currentNamespace = targetNs;
 	scope(exit) state.currentNamespace = savedNs;
@@ -116,6 +120,45 @@ bool emitNamespaceDeclaration(ref creek.emit_state.EmitState state, ecrs.registr
 		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId == rules.externalDeclaration) {
 			if (!creek.emit_stmt.emitExternalDeclarationNode(state, child)) return false;
 		}
+	}
+	if (fp.dynarray.size(nsAttrs) > 0) {
+		const nsDotPath = fp.string.slice(state.namespaces[targetNs].doirPath);
+		immutable nsDoirId = nsDotPath.length > 0 ? doir.core.strings.intern(*state.strings, nsDotPath) : doir.core.strings.unnamed;
+		if (!creek.emit_attr.applyEntityAttributes(state, fp.dynarray.slice(nsAttrs), creek.types.AttrTarget.ns, nsDoirId))
+			return false;
+	}
+	return true;
+}
+
+/// Resolves a namespace prefix path (including aliases and `doir::` / imported `.doir` passthroughs) for qualified attribute lookup (`CK-Attr`).
+///
+/// Params:
+///   state = Emitter state.
+///   prefix = `::`-separated namespace prefix (without trailing leaf name).
+///   nsIndexOut = Receives the resolved namespace index in `state.namespaces`.
+///   doirDotOut = Receives the dot-joined DOIR prefix when the resolved namespace is a passthrough.
+///
+/// Returns: True if `prefix` resolves to a known namespace in scope, or false for unknown vendor prefixes.
+///
+/// Examples:
+/// ---
+/// static import creek.emit_state;
+/// static import fp.string;
+/// creek.emit_state.EmitState state;
+/// size_t nsIdx = 0;
+/// fp.string.String dotPath;
+/// scope(exit) fp.string.free(dotPath);
+/// assert(!resolveKnownNamespacePrefix(state, "clang", nsIdx, dotPath));
+/// ---
+bool resolveKnownNamespacePrefix(ref creek.emit_state.EmitState state, const(char)[] prefix, ref size_t nsIndexOut, ref fp.string.String doirDotOut) {
+	nsIndexOut = 0;
+	if (prefix.length == 0 || fp.dynarray.size(state.namespaces) == 0) return false;
+	immutable resolved = resolveNamespacePathOrPassthrough(state, prefix);
+	if (resolved == fp.pointer.notFound) return false;
+	nsIndexOut = resolved;
+	if (resolved < fp.dynarray.size(state.namespaces) && state.namespaces[resolved].isDoirPassthrough) {
+		const baseDot = fp.string.slice(state.namespaces[resolved].doirPath);
+		if (baseDot.length > 0 && !fp.string.concatenate(doirDotOut, baseDot)) return false;
 	}
 	return true;
 }
@@ -149,7 +192,20 @@ bool emitUsingDeclaration(ref creek.emit_state.EmitState state, ecrs.registry.En
 		immutable resolvedType = creek.emit_types.resolveTypeName(state, typeNode, depth + 1);
 		if (aliasName.length == 0 || resolvedType == creek.types.invalidType)
 			return creek.emit_state.failEmit(state, "invalid `using Alias = Type` declaration");
-		return creek.emit_state.registerTypedef(state, aliasName, resolvedType);
+		if (!creek.emit_state.registerTypedef(state, aliasName, resolvedType)) return false;
+		fp.dynarray.DynamicArray!(creek.emit_attr.RawAttribute) aliasAttrs;
+		scope(exit) creek.emit_attr.freeRawAttributes(aliasAttrs);
+		creek.emit_attr.collectAttributes(state, node, aliasAttrs, creek.emit_attr.AttrScanMode.directOnly, 0);
+		if (fp.dynarray.size(aliasAttrs) > 0) {
+			immutable targetDoir = creek.types.ensureDoirType(*state.types, resolvedType, state.typesBlock, *state.strings);
+			immutable aliasId = creek.emit_state.freshName(state, "_c_ta_");
+			immutable typeKeyword = doir.core.strings.intern(*state.strings, "type");
+			immutable doir.core.strings.StringId[1] copyArgs = [targetDoir];
+			if (doir.core.builders.pushCall(state.rootBlock, aliasId, typeKeyword, doir.core.strings.intern(*state.strings, "std.types.distinct_copy"), copyArgs[]) == ecrs.registry.invalidEntity)
+				return creek.emit_state.failEmit(state, "out of memory emitting attributed type alias");
+			return creek.emit_attr.applyEntityAttributes(state, fp.dynarray.slice(aliasAttrs), creek.types.AttrTarget.typeAlias, aliasId);
+		}
+		return true;
 	}
 
 	immutable qualNode = creek.emit_types.findDirectChild(state, node, rules.qualifiedIdentifier);

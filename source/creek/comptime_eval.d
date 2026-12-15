@@ -263,7 +263,7 @@ private creek.emit_types.ConstantValue runDoirProbe(ref creek.emit_state.EmitSta
 	build.semantics.evaluation.requireEntryTerminator = false;
 	immutable outcome = doir.build.evaluate(build);
 	if (outcome != doir.build.Outcome.built) {
-		reportDoirProbeError(state, build);
+		reportDoirProbeError(state, build, outcome);
 		return result;
 	}
 	if (isVoidResult) {
@@ -275,7 +275,7 @@ private creek.emit_types.ConstantValue runDoirProbe(ref creek.emit_state.EmitSta
 	return extractProbeResult(state, build, resultType);
 }
 
-private void reportDoirProbeError(ref creek.emit_state.EmitState state, ref const doir.build.Build build) @trusted {
+private void reportDoirProbeError(ref creek.emit_state.EmitState state, ref const doir.build.Build build, doir.build.Outcome outcome) @trusted {
 	const reports = fp.dynarray.slice(build.semantics.evaluation.diagnostics);
 	if (reports.length > 0) {
 		fp.string.String message;
@@ -284,6 +284,10 @@ private void reportDoirProbeError(ref creek.emit_state.EmitState state, ref cons
 			cast(void) creek.emit_state.failEmit(state, fp.string.slice(message));
 			return;
 		}
+	}
+	if (outcome == doir.build.Outcome.pending) {
+		cast(void) creek.emit_state.failEmit(state, "comptime evaluation remained pending in DOIR");
+		return;
 	}
 	cast(void) creek.emit_state.failEmit(state, "comptime evaluation failed in DOIR");
 }

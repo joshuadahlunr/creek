@@ -197,6 +197,22 @@ Creek supports both DOIR value-collecting loops and single-value exit loops, dis
 - **[CK-Unittest] Integrated DOIR Unit Tests (`unittest` / `creek test`):**
   `unittest { ... }`, `unittest "name" { ... }`, and `comptime unittest "name" { ... }` (or `_Unittest` in strict C23) lower to anonymous DOIR functions marked with DOIR Wave-F-compatible ECRS `unit_test` attributes, omitted with zero overhead in production builds and discovered/executed via `creek test <files>` alongside dual-stage `creek::expect` / `creek::expect_equal` assertions.
 
+### 5.7 Extensible Custom Attributes (`CK-Attr`)
+
+- **[CK-Attr] Opt-in User-Defined Attributes over DOIR ECRS (`AT-Core`, `AT-Set`, `M-Distinct`):**
+  Creek extends C23 `[[...]]` attribute syntax so user declarations opted in with `[[creek::attribute(targets, policy)]]` attach typed metadata or run compile-time metaprograms directly inside the shared DOIR ECRS store without inventing a separate syntax or mutating unrelated types:
+  - **Built-in constants:** `creek::target::{function, type, field, enumerator, variable, param, type_alias, statement, block, ns, test, type_use, any}` (bitmask) and `creek::attr_policy::{unique, last_wins, repeatable}`.
+  - **Form A — Data & Marker Structs:** `[[creek::attribute(targets, policy)]] struct Name { ... }` declares a marker (zero-field) or data attribute lowered directly onto `std.meta.attributes.mark` / `std.meta.attributes.set` (supporting positional and `.field = expr` designated arguments, with `unique` or `last_wins` policy; `type_use` and `repeatable` are diagnosed as errors on structs).
+  - **Form B — Active Comptime Hooks:** `[[creek::attribute(targets, policy)]] comptime void hook(doir::std::meta::entity e, ...)` invokes the compile-time hook on each matching target entity before `M-Freeze`, supporting `unique`, `last_wins`, and `repeatable` policies.
+  - **Form C — Type-Use Transformers:** `[[creek::attribute(creek::target::type_use)]] comptime type xform(comptime type T, ...)` transforms declarator types in `type_use` positions (`int * [[my::nonnull]] p;`), typically returning a `doir::std::types::distinct_copy(T)` stamped with ECRS metadata (`M-Distinct`).
+  - **Pure-DOIR Bridge:** `[[creek::ecrs(DoirAttrType, ...)]]` attaches any DOIR ECRS attribute type directly onto the decorated Creek entity.
+  - **Resolution & C23/GNU Compatibility:**
+    - `creek::*` resolves built-in Creek attributes (unknown `creek::*` is an error); `gnu::*` and legacy `__attribute__((...))` normalize to the same handler (`packed` -> `std.types.packed`, `aligned` -> `alignas` / `set_alignment_bits`, `weak`, `visibility`, `section`, `alias`, `used`, `always_inline`, `noinline`, `constructor`, `destructor`, with unimplemented GNU attributes ignored for glibc header compatibility).
+    - Standard C23 attributes (`nodiscard`, `deprecated`, `fallthrough`, `maybe_unused`, `noreturn`, `unsequenced`, `reproducible`) stamp `creek.attr.*` ECRS components (and `[[fallthrough]]` validates placement on null statements `;`).
+    - Multi-segment qualified user attributes (`ns::sub::attr`, `::ns::attr`) resolve against known namespaces/aliases (unknown attribute in a known namespace or unmarked declaration is an error; unknown foreign vendor prefixes such as `clang::*` are silently ignored per C23 §6.7.12.1).
+    - Unprefixed user attributes are recognized in Creek mode when declared or imported via `using` into scope (without shadowing standard C23 attributes); `__has_c_attribute(...)` and `__has_attribute(...)` reflect C23 (`202311L`), built-in `creek::*` (`1`), and supported `gnu::*` (`1`) attributes.
+    - Attribute metadata (`AttrSpecInfo`) persists across `.creekhdr` header caches (`creek.header_cache`).
+
 ---
 
 ## 6. Single Shared `libECRS` Store and `creek.doir` Lowering Tower

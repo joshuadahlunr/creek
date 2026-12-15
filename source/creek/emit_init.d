@@ -225,6 +225,13 @@ creek.emit_state.EmittedValue emitCompoundLiteral(ref creek.emit_state.EmitState
 		return creek.emit_state.EmittedValue.init;
 	}
 	targetType = inferArrayTypeFromInitializer(state, targetType, bracedNode, depth + 1);
+	if (state.emitPureComptime && creek.types.typeOf(*state.types, targetType).kind == creek.types.TypeKind.record) {
+		immutable pureRecord = emitPureComptimeLocalValue(state, targetType, bracedNode, depth + 1);
+		if (pureRecord == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
+		auto value = creek.emit_state.EmittedValue(pureRecord, targetType, false, false, true);
+		value.isComptimeValue = true;
+		return value;
+	}
 	immutable valDoir = creek.types.ensureDoirType(*state.types, targetType, state.typesBlock, *state.strings);
 	immutable ptrType = creek.types.makePointer(*state.types, targetType);
 	immutable ptrDoir = creek.types.ensureDoirType(*state.types, ptrType, state.typesBlock, *state.strings);
@@ -330,6 +337,77 @@ bool emitGlobalInitializer(ref creek.emit_state.EmitState state, doir.core.strin
 	if (doir.core.builders.pushCall(bodyBlock, doir.core.strings.unnamed, doir.core.strings.intern(*state.strings, "_"), retCallee, retArgs[]) == ecrs.registry.invalidEntity)
 		return creek.emit_state.failEmit(state, "out of memory emitting global initializer return");
 	return doir.core.builders.pushCall(state.rootBlock, doir.core.strings.unnamed, intDoir, fnName, fp.dynarray.slice(context.rootArgs)) != ecrs.registry.invalidEntity;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, pure-SSA comptime local/record construction without stack allocation
+/// Emits a pure-SSA comptime DOIR value for `targetType` from `initNode` without allocating stack slots.
+/// For struct records, emits a DOIR aggregate constructor so DOIR's comptime folder preserves `ComptimeAggregate` values for `std.meta.attributes.set` and `std.meta.field_of`.
+///
+/// Params:
+///   state = Emitter state in pure-comptime mode.
+///   targetType = Canonical C23/Creek type of the value to construct.
+///   initNode = Initializer CST entity (`initializer`, `braced_initializer`, or expression), or `invalidEntity` for zero default.
+///   depth = Recursion depth counter.
+///
+/// Returns: Interned DOIR SSA binding name, or `doir.core.strings.refused` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.emit_state;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// static import ecrs.registry;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.creek));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// creek.emit_state.EmitState state;
+/// scope(exit) creek.emit_state.free(state);
+/// assert(creek.emit_state.initializeEmitState(state, store, strings, grammar, types, root, creek.emit_state.EmitMode.executable));
+/// state.emitPureComptime = true;
+/// assert(emitPureComptimeLocalValue(state, creek.types.builtinType(types, creek.types.TypeKind.int_), ecrs.registry.invalidEntity) != doir.core.strings.refused);
+/// ---
+doir.core.strings.StringId emitPureComptimeLocalValue(ref creek.emit_state.EmitState state, creek.types.TypeId targetType, ecrs.registry.EntityId initNode, size_t depth = 0) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth) {
+		cast(void) creek.emit_state.failEmit(state, "comptime initializer nesting limit exceeded");
+		return doir.core.strings.refused;
+	}
+	if (initNode == ecrs.registry.invalidEntity)
+		return emitPureComptimeZero(state, targetType, depth + 1);
+
+	immutable targetKind = creek.types.typeOf(*state.types, targetType).kind;
+	immutable braced = findBracedInitializer(state, initNode);
+	if (targetKind == creek.types.TypeKind.record && braced != ecrs.registry.invalidEntity)
+		return emitPureComptimeRecordBraced(state, targetType, braced, depth + 1);
+
+	ecrs.registry.EntityId effectiveNode = initNode;
+	if (braced != ecrs.registry.invalidEntity) {
+		fp.dynarray.DynamicArray!InitItem items;
+		scope(exit) fp.dynarray.free(items);
+		collectInitializerItems(state, braced, items);
+		if (fp.dynarray.size(items) == 0)
+			return emitPureComptimeZero(state, targetType, depth + 1);
+		effectiveNode = items[0].initializer;
+	}
+
+	immutable emitted = creek.emit_expr.emitRvalue(state, effectiveNode, depth + 1);
+	if (!emitted.valid) return doir.core.strings.refused;
+	if (emitted.isVoid || emitted.doirName == doir.core.strings.unnamed) {
+		cast(void) creek.emit_state.failEmit(state, "cannot initialize comptime local from a `void` expression");
+		return doir.core.strings.refused;
+	}
+	return creek.emit_state.emitConvert(state, emitted.doirName, emitted.typeId, targetType);
 }
 
 
@@ -1028,6 +1106,115 @@ private doir.core.strings.StringId comptimeFieldPointer(ref creek.emit_state.Emi
 	if (doir.core.builders.pushCall(context.bodyBlock, outName, fieldPtrDoir, fpCallee, arguments[]) == ecrs.registry.invalidEntity)
 		return doir.core.strings.refused;
 	return outName;
+}
+
+
+// --- pure-SSA comptime value & record helpers --------------------------------
+
+// bounded: `creek.emit_state.maxEmitDepth`, constructing a pure-SSA zero value or zero-filled record aggregate
+private doir.core.strings.StringId emitPureComptimeZero(ref creek.emit_state.EmitState state, creek.types.TypeId targetType, size_t depth) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth) return doir.core.strings.refused;
+	immutable targetKind = creek.types.typeOf(*state.types, targetType).kind;
+	if (targetKind == creek.types.TypeKind.record) {
+		immutable recDoir = creek.types.ensureDoirType(*state.types, targetType, state.typesBlock, *state.strings);
+		if (recDoir == doir.core.strings.refused) return doir.core.strings.refused;
+		fp.dynarray.DynamicArray!(doir.core.strings.StringId) fieldIds;
+		scope(exit) fp.dynarray.free(fieldIds);
+		foreach (ref fieldInfo; fp.dynarray.slice(creek.types.typeOf(*state.types, targetType).fields)) {
+			if (fieldInfo.bitWidth > 0) continue;
+			immutable zeroField = emitPureComptimeZero(state, fieldInfo.fieldType, depth + 1);
+			if (zeroField == doir.core.strings.refused || !fp.dynarray.pushBack(fieldIds, zeroField))
+				return doir.core.strings.refused;
+		}
+		immutable aggName = creek.emit_state.freshName(state, "_c_agg_");
+		if (doir.core.builders.pushCall(state.activeBlock, aggName, recDoir, recDoir, fp.dynarray.slice(fieldIds)) == ecrs.registry.invalidEntity)
+			return doir.core.strings.refused;
+		return aggName;
+	}
+	if (targetKind == creek.types.TypeKind.pointer) {
+		immutable ptrDoir = creek.types.ensureDoirType(*state.types, targetType, state.typesBlock, *state.strings);
+		immutable nullName = creek.emit_state.freshName(state, "_c_znp_");
+		immutable doir.core.strings.StringId[0] emptyArgs;
+		if (doir.core.builders.pushCall(state.activeBlock, nullName, ptrDoir, doir.core.strings.intern(*state.strings, "std.pointers.null"), emptyArgs[]) == ecrs.registry.invalidEntity)
+			return doir.core.strings.refused;
+		return nullName;
+	}
+	if (creek.types.isFloatKind(targetKind))
+		return creek.emit_state.emitRuntimeFloat(state, targetType, 0.0);
+	return creek.emit_state.emitRuntimeInteger(state, targetType, 0UL, creek.emit_state.SignKind.positive);
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, constructing a pure-SSA DOIR aggregate (`Rec(f0, f1, ...)`) from a braced initializer
+private doir.core.strings.StringId emitPureComptimeRecordBraced(ref creek.emit_state.EmitState state, creek.types.TypeId recordId, ecrs.registry.EntityId bracedNode, size_t depth) @trusted {
+	immutable recDoir = creek.types.ensureDoirType(*state.types, recordId, state.typesBlock, *state.strings);
+	if (recDoir == doir.core.strings.refused) return doir.core.strings.refused;
+
+	fp.dynarray.DynamicArray!size_t doirFieldIndices;
+	scope(exit) fp.dynarray.free(doirFieldIndices);
+	fp.dynarray.DynamicArray!(doir.core.strings.StringId) fieldValues;
+	scope(exit) fp.dynarray.free(fieldValues);
+	const recordFields = fp.dynarray.slice(creek.types.typeOf(*state.types, recordId).fields);
+	foreach (fieldIndex, ref fieldInfo; recordFields) {
+		if (fieldInfo.bitWidth > 0) continue;
+		if (!fp.dynarray.pushBack(doirFieldIndices, fieldIndex) || !fp.dynarray.pushBack(fieldValues, doir.core.strings.refused))
+			return doir.core.strings.refused;
+	}
+
+	fp.dynarray.DynamicArray!InitItem items;
+	scope(exit) fp.dynarray.free(items);
+	collectInitializerItems(state, bracedNode, items);
+
+	size_t cursor = 0;
+	foreach (ref item; fp.dynarray.slice(items)) {
+		size_t chosenSlot = fp.pointer.notFound;
+		if (item.designation != ecrs.registry.invalidEntity) {
+			const fieldName = extractSingleFieldDesignator(state, item.designation);
+			immutable foundIndex = fieldName.length > 0 ? creek.types.findField(*state.types, recordId, fieldName) : fp.pointer.notFound;
+			if (foundIndex == fp.pointer.notFound) {
+				cast(void) creek.emit_state.failEmit(state, "unknown field in comptime designated record initializer");
+				return doir.core.strings.refused;
+			}
+			chosenSlot = mapFieldToDoirSlot(fp.dynarray.slice(doirFieldIndices), foundIndex);
+			cursor = chosenSlot == fp.pointer.notFound ? fp.dynarray.size(doirFieldIndices) : chosenSlot + 1;
+		} else if (cursor < fp.dynarray.size(doirFieldIndices)) {
+			chosenSlot = cursor++;
+		}
+		if (chosenSlot == fp.pointer.notFound) continue;
+		immutable memberType = recordFields[doirFieldIndices[chosenSlot]].fieldType;
+		immutable lowered = emitPureComptimeLocalValue(state, memberType, item.initializer, depth + 1);
+		if (lowered == doir.core.strings.refused) return doir.core.strings.refused;
+		fieldValues[chosenSlot] = lowered;
+	}
+
+	foreach (slotIndex; 0 .. fp.dynarray.size(doirFieldIndices)) {
+		if (fieldValues[slotIndex] != doir.core.strings.refused) continue;
+		immutable memberType = recordFields[doirFieldIndices[slotIndex]].fieldType;
+		immutable zeroMember = emitPureComptimeZero(state, memberType, depth + 1);
+		if (zeroMember == doir.core.strings.refused) return doir.core.strings.refused;
+		fieldValues[slotIndex] = zeroMember;
+	}
+
+	immutable aggName = creek.emit_state.freshName(state, "_c_agg_");
+	if (doir.core.builders.pushCall(state.activeBlock, aggName, recDoir, recDoir, fp.dynarray.slice(fieldValues)) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	return aggName;
+}
+
+private const(char)[] extractSingleFieldDesignator(ref const creek.emit_state.EmitState state, ecrs.registry.EntityId designationNode) @trusted {
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, designationNode)) {
+		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId != rules.designator) continue;
+		immutable identNode = creek.emit_types.findDirectChild(state, child, rules.identifier);
+		if (identNode != ecrs.registry.invalidEntity)
+			return creek.emit_types.extractIdentifierText(state, identNode);
+	}
+	return null;
+}
+
+private size_t mapFieldToDoirSlot(const(size_t)[] doirFieldIndices, size_t fieldIndex) @safe {
+	foreach (slotIndex, mapped; doirFieldIndices)
+		if (mapped == fieldIndex) return slotIndex;
+	return fp.pointer.notFound;
 }
 
 

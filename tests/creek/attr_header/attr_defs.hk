@@ -1,0 +1,15 @@
+#ifndef ATTR_DEFS_HK
+#define ATTR_DEFS_HK
+
+namespace attrlib {
+	[[creek::attribute(creek::target::type)]]
+	struct tagged {}
+
+	[[creek::attribute(creek::target::field)]]
+	struct bounds {
+		int lo;
+		int hi;
+	}
+}
+
+#endif

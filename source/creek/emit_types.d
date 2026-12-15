@@ -2,12 +2,18 @@
 module creek.emit_types;
 
 static import creek.comptime_eval;
+static import creek.driver;
+static import creek.emit_attr;
 static import creek.emit_comptime;
+static import creek.emit_expr;
 static import creek.emit_interop;
 static import creek.emit_ns;
 static import creek.emit_state;
 static import creek.syntax.grammar;
 static import creek.types;
+static import doir.core.builders;
+static import doir.core.components.ast;
+static import doir.core.strings;
 static import ecrs.registry;
 static import fp.dynarray;
 static import fp.pointer;
@@ -21,6 +27,12 @@ static import parse.grammar;
 
 
 // --- public types and constants ----------------------------------------------
+
+/// Hint indicating whether an outer declaration carries attributes targeting an `enum` definition.
+enum EnumAttrHint : ubyte {
+	plain, /// No outer declaration attributes targeting this `enum`.
+	attributed, /// Outer declaration attributes target this `enum`; give it a distinct DOIR type copy.
+}
 
 /// Result of resolving a `declaration_specifiers` or `specifier_qualifier_list` CST node.
 struct DeclSpecResult {
@@ -278,6 +290,7 @@ const(char)[] extractIdentifierText(ref const creek.emit_state.EmitState state, 
 ///   state = Emitter state.
 ///   specNode = CST node for `declaration_specifiers` or `specifier_qualifier_list`.
 ///   depth = Recursion depth counter.
+///   enumAttrHint = Whether an enclosing attribute-bearing tag-only declaration targets an `enum`.
 ///
 /// Returns: `DeclSpecResult` with `ok == true` on success.
 ///
@@ -309,21 +322,23 @@ const(char)[] extractIdentifierText(ref const creek.emit_state.EmitState state, 
 /// immutable tn = findDirectChild(state, parsed.root, grammar.rules.typeName);
 /// assert(resolveTypeName(state, tn) == creek.types.builtinType(types, creek.types.TypeKind.ulong_));
 /// ---
-DeclSpecResult resolveDeclSpecifiers(ref creek.emit_state.EmitState state, ecrs.registry.EntityId specNode, size_t depth = 0) @trusted {
+DeclSpecResult resolveDeclSpecifiers(ref creek.emit_state.EmitState state, ecrs.registry.EntityId specNode, size_t depth = 0, EnumAttrHint enumAttrHint = EnumAttrHint.plain) @trusted {
 	DeclSpecResult result;
 	if (depth >= creek.emit_state.maxEmitDepth) return result;
 
 	ScalarSpecAccumulator accum;
-	if (!collectSpecifiers(state, specNode, result, accum, depth + 1)) return result;
+	if (!collectSpecifiers(state, specNode, result, accum, depth + 1, enumAttrHint)) return result;
 
 	if (accum.explicitType != creek.types.invalidType) {
-		result.baseType = accum.explicitType;
+		result.baseType = creek.emit_attr.applyTypeUseAttributes(state, specNode, accum.explicitType, depth + 1, creek.emit_attr.TypeUseAttrMode.specOnly);
 		result.hasTypeSpec = true;
-		result.ok = true;
+		result.ok = result.baseType != creek.types.invalidType;
 		return result;
 	}
 	result.hasTypeSpec = hasAnyScalarSpec(accum);
 	result.baseType = finalizeScalarSpec(state, accum);
+	if (result.baseType != creek.types.invalidType)
+		result.baseType = creek.emit_attr.applyTypeUseAttributes(state, specNode, result.baseType, depth + 1, creek.emit_attr.TypeUseAttrMode.specOnly);
 	result.ok = result.baseType != creek.types.invalidType;
 	return result;
 }
@@ -451,17 +466,42 @@ creek.types.TypeId resolveStandaloneTypeDef(ref creek.emit_state.EmitState state
 	creek.emit_ns.DeclAttrInfo attrs;
 	scope(exit) creek.emit_ns.freeDeclAttrInfo(attrs);
 	creek.emit_ns.extractDeclAttrs(state, node, attrs);
+	fp.dynarray.DynamicArray!(creek.emit_attr.RawAttribute) rawAttrs;
+	scope(exit) creek.emit_attr.freeRawAttributes(rawAttrs);
+	creek.emit_attr.collectAttributes(state, node, rawAttrs, creek.emit_attr.AttrScanMode.directOnly, 0);
+	immutable layoutHints = creek.emit_attr.extractLayoutHints(state, fp.dynarray.slice(rawAttrs));
+
 	const rules = &state.grammar.rules;
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
 		immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
 		if (childRule == rules.structOrUnionDefinition || childRule == rules.structOrUnionSpecifier) {
 			immutable recId = resolveRecordSpecifier(state, child, depth + 1);
-			if (recId != creek.types.invalidType && attrs.isCxxClass)
-				creek.types.markCxxClass(*state.types, recId);
+			if (recId == creek.types.invalidType) return creek.types.invalidType;
+			if (attrs.isCxxClass) creek.types.markCxxClass(*state.types, recId);
+			if (layoutHints.isPacked || layoutHints.alignBytes > 0) {
+				immutable packMode = layoutHints.isPacked ? creek.types.RecordPackMode.packed : creek.types.RecordPackMode.natural;
+				if (!creek.types.applyRecordLayoutModifiers(*state.types, recId, state.typesBlock, *state.strings, packMode, layoutHints.alignBytes))
+					return creek.types.invalidType;
+			}
+			if (fp.dynarray.size(rawAttrs) > 0) {
+				if (!creek.emit_attr.registerRecordAttrSpec(state, fp.dynarray.slice(rawAttrs), recId))
+					return creek.types.invalidType;
+				immutable recDoir = creek.types.ensureDoirType(*state.types, recId, state.typesBlock, *state.strings);
+				if (!creek.emit_attr.applyEntityAttributes(state, fp.dynarray.slice(rawAttrs), creek.types.AttrTarget.type_, recDoir))
+					return creek.types.invalidType;
+			}
 			return recId;
 		}
-		if (childRule == rules.enumDefinition || childRule == rules.enumSpecifier)
-			return resolveEnumSpecifier(state, child, depth + 1);
+		if (childRule == rules.enumDefinition || childRule == rules.enumSpecifier) {
+			immutable enumHint = fp.dynarray.size(rawAttrs) > 0 ? EnumAttrHint.attributed : EnumAttrHint.plain;
+			immutable enumId = resolveEnumSpecifier(state, child, depth + 1, enumHint);
+			if (enumId != creek.types.invalidType && fp.dynarray.size(rawAttrs) > 0) {
+				immutable enumDoir = creek.types.ensureDoirType(*state.types, enumId, state.typesBlock, *state.strings);
+				if (!creek.emit_attr.applyEntityAttributes(state, fp.dynarray.slice(rawAttrs), creek.types.AttrTarget.type_, enumDoir))
+					return creek.types.invalidType;
+			}
+			return enumId;
+		}
 	}
 	return creek.types.invalidType;
 }
@@ -1318,10 +1358,15 @@ bool evaluateStaticAssert(ref creek.emit_state.EmitState state, ecrs.registry.En
 	immutable condNode = findDirectChild(state, assertNode, state.grammar.rules.constantExpression);
 	if (condNode == ecrs.registry.invalidEntity)
 		return creek.emit_state.failEmit(state, "missing condition in static_assert");
+	if (state.grammar.dialect == creek.driver.Dialect.creek && fp.string.contains(cstTrimmedText(state, condNode), "doir::"))
+		return emitDeferredStaticAssert(state, assertNode, condNode, depth + 1);
 	auto folded = evaluateConstantExpr(state, condNode, depth + 1);
 	scope(exit) freeConstantValue(folded);
-	if (folded.kind != ConstantKind.integer)
+	if (folded.kind != ConstantKind.integer) {
+		if (state.grammar.dialect == creek.driver.Dialect.creek)
+			return emitDeferredStaticAssert(state, assertNode, condNode, depth + 1);
 		return creek.emit_state.failEmit(state, "static_assert condition is not an integer constant expression");
+	}
 	if (folded.signedValue != 0) return true;
 
 	fp.string.String detail;
@@ -1333,6 +1378,40 @@ bool evaluateStaticAssert(ref creek.emit_state.EmitState state, ecrs.registry.En
 		return creek.emit_state.failEmit(state, fp.string.slice(fullMsg));
 	}
 	return creek.emit_state.failEmit(state, "static_assert failed");
+}
+
+private bool emitDeferredStaticAssert(ref creek.emit_state.EmitState state, ecrs.registry.EntityId assertNode, ecrs.registry.EntityId condNode, size_t depth) @trusted {
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedPure = state.emitPureComptime;
+	immutable savedInFn = state.inFunction;
+	state.activeBlock = state.inFunction ? state.activeBlock : state.rootBlock;
+	state.emitPureComptime = true;
+	scope(exit) {
+		state.activeBlock.block = savedBlock;
+		state.emitPureComptime = savedPure;
+		state.inFunction = savedInFn;
+	}
+
+	immutable condVal = creek.emit_expr.emitRvalue(state, condNode, depth);
+	if (!condVal.valid)
+		return creek.emit_state.failEmit(state, "static_assert condition is not a constant expression");
+	immutable flag = creek.emit_state.emitToU1(state, condVal.doirName, condVal.typeId);
+	if (flag == doir.core.strings.refused)
+		return creek.emit_state.failEmit(state, "out of memory converting static_assert condition");
+
+	fp.string.String detail;
+	scope(exit) fp.string.free(detail);
+	cast(void) decodeAdjacentStrings(state, assertNode, detail);
+	const msgText = fp.string.size(detail) > 0 ? fp.string.slice(detail) : "static_assert failed";
+	immutable msgConst = creek.emit_state.freshName(state, "_c_sa_");
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+	immutable msgId = doir.core.strings.intern(*state.strings, msgText);
+	immutable voidType = doir.core.strings.intern(*state.strings, "void");
+	immutable doir.core.strings.StringId[2] assertArgs = [flag, msgConst];
+	if (doir.core.builders.pushConstant(state.activeBlock, msgConst, cstrType, doir.core.components.ast.bytesConstant(msgId)) == ecrs.registry.invalidEntity
+		|| doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidType, doir.core.strings.intern(*state.strings, "std.diagnostics.assert"), assertArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting comptime static_assert");
+	return true;
 }
 
 /// Applies C23 lvalue decay (arrays, functions, and `va_list` decay to pointers).
@@ -1548,7 +1627,7 @@ private struct ScalarSpecAccumulator {
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, walking declaration specifier CST subtree
-private bool collectSpecifiers(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, ref DeclSpecResult result, ref ScalarSpecAccumulator accum, size_t depth) @trusted {
+private bool collectSpecifiers(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, ref DeclSpecResult result, ref ScalarSpecAccumulator accum, size_t depth, EnumAttrHint enumAttrHint = EnumAttrHint.plain) @trusted {
 	if (depth >= creek.emit_state.maxEmitDepth) return false;
 	immutable rule = parse.cst.syntaxNodeOf(*state.store, node).ruleId;
 	const rules = &state.grammar.rules;
@@ -1582,7 +1661,7 @@ private bool collectSpecifiers(ref creek.emit_state.EmitState state, ecrs.regist
 		return true;
 	}
 	if (rule == rules.concreteTypeSpecifier)
-		return collectConcreteTypeSpec(state, node, result, accum, depth + 1);
+		return collectConcreteTypeSpec(state, node, result, accum, depth + 1, enumAttrHint);
 	if (rule == rules.typedefOrTypeCall) {
 		const rawText = cstTrimmedText(state, node);
 		if (fp.string.contains(rawText, "(")) {
@@ -1609,7 +1688,7 @@ private bool collectSpecifiers(ref creek.emit_state.EmitState state, ecrs.regist
 		return true;
 	}
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
-		if (!collectSpecifiers(state, child, result, accum, depth + 1)) return false;
+		if (!collectSpecifiers(state, child, result, accum, depth + 1, enumAttrHint)) return false;
 	}
 	return true;
 }
@@ -1634,7 +1713,7 @@ private size_t resolveAlignmentSpecifier(ref creek.emit_state.EmitState state, e
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, nested struct/union/enum/_Atomic specifiers
-private bool collectConcreteTypeSpec(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, ref DeclSpecResult result, ref ScalarSpecAccumulator accum, size_t depth) @trusted {
+private bool collectConcreteTypeSpec(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, ref DeclSpecResult result, ref ScalarSpecAccumulator accum, size_t depth, EnumAttrHint enumAttrHint = EnumAttrHint.plain) @trusted {
 	const rules = &state.grammar.rules;
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
 		immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
@@ -1653,7 +1732,7 @@ private bool collectConcreteTypeSpec(ref creek.emit_state.EmitState state, ecrs.
 			return accum.explicitType != creek.types.invalidType;
 		}
 		if (childRule == rules.enumSpecifier) {
-			accum.explicitType = resolveEnumSpecifier(state, child, depth + 1);
+			accum.explicitType = resolveEnumSpecifier(state, child, depth + 1, enumAttrHint);
 			return accum.explicitType != creek.types.invalidType;
 		}
 	}
@@ -1795,6 +1874,11 @@ creek.types.TypeId resolveRecordSpecifier(ref creek.emit_state.EmitState state, 
 	creek.emit_ns.DeclAttrInfo attrs;
 	scope(exit) creek.emit_ns.freeDeclAttrInfo(attrs);
 	creek.emit_ns.extractDeclAttrs(state, node, attrs);
+	fp.dynarray.DynamicArray!(creek.emit_attr.RawAttribute) rawAttrs;
+	scope(exit) creek.emit_attr.freeRawAttributes(rawAttrs);
+	creek.emit_attr.collectAttributes(state, node, rawAttrs, creek.emit_attr.AttrScanMode.directOnly, 0);
+	immutable layoutHints = creek.emit_attr.extractLayoutHints(state, fp.dynarray.slice(rawAttrs));
+
 	creek.types.TypeId recordId = creek.types.invalidType;
 	if (tagName.length > 0) recordId = creek.emit_state.lookupTag(state, tagName);
 	if (recordId == creek.types.invalidType) {
@@ -1804,8 +1888,9 @@ creek.types.TypeId resolveRecordSpecifier(ref creek.emit_state.EmitState state, 
 		if (tagName.length > 0 && !creek.emit_state.registerTag(state, tagName, recordId))
 			return creek.types.invalidType;
 	}
-	if (attrs.isCxxClass)
-		creek.types.markCxxClass(*state.types, recordId);
+	if (attrs.isCxxClass) creek.types.markCxxClass(*state.types, recordId);
+	if (layoutHints.isPacked) creek.types.markRecordPacked(*state.types, recordId);
+	if (layoutHints.alignBytes > 0) creek.types.raiseRecordAlignment(*state.types, recordId, layoutHints.alignBytes);
 	if (!hasBody || creek.types.typeOf(*state.types, recordId).recordComplete)
 		return recordId;
 
@@ -1816,7 +1901,85 @@ creek.types.TypeId resolveRecordSpecifier(ref creek.emit_state.EmitState state, 
 			return creek.types.invalidType;
 	}
 	creek.types.markRecordComplete(*state.types, recordId);
+	if (!applyRecordFieldAttributes(state, recordId, node, depth + 1))
+		return creek.types.invalidType;
+	if (fp.dynarray.size(rawAttrs) > 0) {
+		if (!creek.emit_attr.registerRecordAttrSpec(state, fp.dynarray.slice(rawAttrs), recordId))
+			return creek.types.invalidType;
+		immutable recDoir = creek.types.ensureDoirType(*state.types, recordId, state.typesBlock, *state.strings);
+		if (!creek.emit_attr.applyEntityAttributes(state, fp.dynarray.slice(rawAttrs), creek.types.AttrTarget.type_, recDoir))
+			return creek.types.invalidType;
+	}
 	return recordId;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, applying `creek::target::field` attributes after record completion
+private bool applyRecordFieldAttributes(ref creek.emit_state.EmitState state, creek.types.TypeId recordId, ecrs.registry.EntityId recordNode, size_t depth) @trusted {
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, recordNode)) {
+		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId != rules.memberDeclaration) continue;
+		fp.dynarray.DynamicArray!(creek.emit_attr.RawAttribute) memberAttrs;
+		scope(exit) creek.emit_attr.freeRawAttributes(memberAttrs);
+		creek.emit_attr.collectAttributes(state, child, memberAttrs, creek.emit_attr.AttrScanMode.declaration, 0);
+		immutable specNode = findDirectChild(state, child, rules.specifierQualifierList);
+		creek.emit_attr.stripSpecTypeTransformers(state, specNode, memberAttrs);
+		if (!applyAttrsToMemberDeclarators(state, recordId, child, fp.dynarray.slice(memberAttrs), depth))
+			return false;
+	}
+	return true;
+}
+
+// bounded: `creek.emit_state.maxEmitDepth`, visiting member_declarator nodes under a member_declaration
+private bool applyAttrsToMemberDeclarators(ref creek.emit_state.EmitState state, creek.types.TypeId recordId, ecrs.registry.EntityId node, const(creek.emit_attr.RawAttribute)[] memberAttrs, size_t depth) @trusted {
+	if (depth >= creek.emit_state.maxEmitDepth) return true;
+	const rules = &state.grammar.rules;
+	foreach (child; parse.cst.childrenOf(*state.store, node)) {
+		immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
+		if (childRule == rules.memberDeclarator) {
+			fp.dynarray.DynamicArray!(creek.emit_attr.RawAttribute) combined;
+			scope(exit) creek.emit_attr.freeRawAttributes(combined);
+			foreach (ref item; memberAttrs) {
+				creek.emit_attr.RawAttribute dup;
+				dup.token = fp.string.clone(fp.string.slice(item.token)).get(fp.string.String.init);
+				dup.argsText = fp.string.clone(fp.string.slice(item.argsText)).get(fp.string.String.init);
+				dup.hasArgs = item.hasArgs;
+				dup.isGnu = item.isGnu;
+				cast(void) fp.dynarray.pushBack(combined, dup);
+			}
+			creek.emit_attr.collectAttributes(state, child, combined, creek.emit_attr.AttrScanMode.directOnly, 0);
+			immutable declNode = findDirectChild(state, child, rules.declarator);
+			if (declNode != ecrs.registry.invalidEntity) {
+				immutable direct = findDirectChild(state, declNode, rules.directDeclarator);
+				if (direct != ecrs.registry.invalidEntity)
+					creek.emit_attr.collectAttributes(state, direct, combined, creek.emit_attr.AttrScanMode.directOnly, 0);
+			}
+			if (fp.dynarray.size(combined) == 0) continue;
+			const fieldName = extractMemberDeclName(state, declNode, 0);
+			if (fieldName.length == 0) continue;
+			immutable fieldIdx = creek.types.findField(*state.types, recordId, fieldName);
+			if (fieldIdx == fp.pointer.notFound) continue;
+			immutable fieldEnt = creek.emit_state.ensureFieldEntity(state, recordId, fieldIdx);
+			if (!creek.emit_attr.applyEntityAttributes(state, fp.dynarray.slice(combined), creek.types.AttrTarget.field, fieldEnt, creek.emit_attr.AttrTargetForm.entityValue))
+				return false;
+		} else if (childRule != rules.specifierQualifierList && childRule != rules.attributeSpecifier && childRule != rules.standaloneTypeDefinition) {
+			if (!applyAttrsToMemberDeclarators(state, recordId, child, memberAttrs, depth + 1)) return false;
+		}
+	}
+	return true;
+}
+
+// bounded: `32`, extracting member declarator leaf identifier
+private const(char)[] extractMemberDeclName(ref const creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth) @trusted {
+	if (node == ecrs.registry.invalidEntity || depth >= 32) return null;
+	const rules = &state.grammar.rules;
+	immutable rule = parse.cst.syntaxNodeOf(*state.store, node).ruleId;
+	if (rule == rules.qualifiedIdentifier) return extractIdentifierText(state, node);
+	if (rule == rules.declaratorSuffix || rule == rules.arrayDeclaratorSuffix || rule == rules.functionDeclaratorSuffix) return null;
+	foreach (child; parse.cst.childrenOf(*state.store, node)) {
+		const found = extractMemberDeclName(state, child, depth + 1);
+		if (found.length > 0) return found;
+	}
+	return null;
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, nested record members and bitfield packing
@@ -1909,8 +2072,9 @@ private bool addOneRecordMember(ref creek.emit_state.EmitState state, creek.type
 ///   state = Emitter state.
 ///   node = `enum_specifier` / `enum_definition` CST entity.
 ///   depth = Recursion depth counter.
+///   attrHint = Whether an enclosing attribute-bearing declaration targets this `enum`.
 ///
-/// Returns: Underlying integer `TypeId`, or `creek.types.invalidType` on error.
+/// Returns: Underlying integer `TypeId` (or distinct copy when attributed), or `creek.types.invalidType` on error.
 ///
 /// Examples:
 /// ---
@@ -1920,10 +2084,11 @@ private bool addOneRecordMember(ref creek.emit_state.EmitState state, creek.type
 /// creek.emit_state.EmitState state;
 /// assert(resolveEnumSpecifier(state, ecrs.registry.invalidEntity) == creek.types.invalidType);
 /// ---
-creek.types.TypeId resolveEnumSpecifier(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth = 0) @trusted {
+creek.types.TypeId resolveEnumSpecifier(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth = 0, EnumAttrHint attrHint = EnumAttrHint.plain) @trusted {
 	if (node == ecrs.registry.invalidEntity || depth >= creek.emit_state.maxEmitDepth)
 		return creek.types.invalidType;
 	const rules = &state.grammar.rules;
+	immutable hasBody = fp.string.contains(cstTrimmedText(state, node), "{");
 	creek.types.TypeId underlyingType = creek.types.builtinType(*state.types, creek.types.TypeKind.int_);
 	immutable typeSpecNode = findDirectChild(state, node, rules.enumTypeSpecifier);
 	if (typeSpecNode != ecrs.registry.invalidEntity) {
@@ -1935,18 +2100,40 @@ creek.types.TypeId resolveEnumSpecifier(ref creek.emit_state.EmitState state, ec
 		}
 	}
 	const(char)[] tagName;
-	long nextValue = 0;
+	foreach (child; parse.cst.childrenOf(*state.store, node)) {
+		if (parse.cst.syntaxNodeOf(*state.store, child).ruleId == rules.qualifiedIdentifier) {
+			tagName = extractIdentifierText(state, child);
+			break;
+		}
+	}
+	if (!hasBody && tagName.length > 0) {
+		immutable existing = creek.emit_state.lookupTag(state, tagName);
+		if (existing != creek.types.invalidType) return existing;
+	}
 
+	fp.dynarray.DynamicArray!(creek.emit_attr.RawAttribute) enumAttrs;
+	scope(exit) creek.emit_attr.freeRawAttributes(enumAttrs);
+	creek.emit_attr.collectAttributes(state, node, enumAttrs, creek.emit_attr.AttrScanMode.directOnly, 0);
+	creek.types.TypeId enumType = underlyingType;
+	if (hasBody && (attrHint == EnumAttrHint.attributed || fp.dynarray.size(enumAttrs) > 0)) {
+		immutable distinctEnum = creek.types.makeDistinctCopy(*state.types, underlyingType);
+		if (distinctEnum != creek.types.invalidType) enumType = distinctEnum;
+	}
+
+	long nextValue = 0;
 	foreach (child; parse.cst.childrenOf(*state.store, node)) {
 		immutable childRule = parse.cst.syntaxNodeOf(*state.store, child).ruleId;
-		if (childRule == rules.qualifiedIdentifier)
-			tagName = extractIdentifierText(state, child);
-		else if (childRule != rules.enumTypeSpecifier)
+		if (childRule != rules.qualifiedIdentifier && childRule != rules.enumTypeSpecifier)
 			collectEnumerators(state, child, underlyingType, nextValue, depth + 1);
 	}
 	if (tagName.length > 0)
-		cast(void) creek.emit_state.registerTag(state, tagName, underlyingType);
-	return underlyingType;
+		cast(void) creek.emit_state.registerTag(state, tagName, enumType);
+	if (fp.dynarray.size(enumAttrs) > 0) {
+		immutable enumDoir = creek.types.ensureDoirType(*state.types, enumType, state.typesBlock, *state.strings);
+		if (!creek.emit_attr.applyEntityAttributes(state, fp.dynarray.slice(enumAttrs), creek.types.AttrTarget.type_, enumDoir))
+			return creek.types.invalidType;
+	}
+	return state.failed ? creek.types.invalidType : enumType;
 }
 
 // bounded: `creek.emit_state.maxEmitDepth`, walking enumerator_list
@@ -1973,6 +2160,17 @@ private void collectEnumerators(ref creek.emit_state.EmitState state, ecrs.regis
 				entry.typeId = enumType;
 				entry.kind = creek.emit_state.SymbolKind.enumConstant;
 				entry.constantValue = nextValue;
+				fp.dynarray.DynamicArray!(creek.emit_attr.RawAttribute) evAttrs;
+				scope(exit) creek.emit_attr.freeRawAttributes(evAttrs);
+				creek.emit_attr.collectAttributes(state, node, evAttrs, creek.emit_attr.AttrScanMode.directOnly, 0);
+				if (fp.dynarray.size(evAttrs) > 0) {
+					immutable evId = materializeAttributedEnumerator(state, enumType, nextValue);
+					if (evId != doir.core.strings.refused) {
+						const doirCopy = fp.string.clone(doir.core.strings.text(*state.strings, evId));
+						if (!doirCopy.isNull) entry.doirName = cast(fp.string.String) doirCopy.get;
+						cast(void) creek.emit_attr.applyEntityAttributes(state, fp.dynarray.slice(evAttrs), creek.types.AttrTarget.enumerator, evId);
+					}
+				}
 				cast(void) creek.emit_state.registerSymbol(state, entry);
 			}
 		}
@@ -1983,11 +2181,33 @@ private void collectEnumerators(ref creek.emit_state.EmitState state, ecrs.regis
 		collectEnumerators(state, child, enumType, nextValue, depth + 1);
 }
 
+private doir.core.strings.StringId materializeAttributedEnumerator(ref creek.emit_state.EmitState state, creek.types.TypeId enumType, long enumValue) {
+	immutable evId = creek.emit_state.freshName(state, "_c_ev_");
+	immutable typeDoir = creek.types.ensureDoirType(*state.types, enumType, state.typesBlock, *state.strings);
+	immutable isSigned = creek.types.isSignedKind(creek.types.typeOf(*state.types, enumType).kind);
+	immutable constVal = (isSigned && enumValue < 0)
+		? doir.core.components.ast.negativeIntegerConstant(0UL - cast(ulong) enumValue)
+		: doir.core.components.ast.integerConstant(cast(ulong) enumValue);
+	if (doir.core.builders.pushConstant(state.rootBlock, evId, typeDoir, constVal) == ecrs.registry.invalidEntity)
+		return doir.core.strings.refused;
+	return evId;
+}
+
 private creek.types.TypeId applyPointerStars(ref creek.emit_state.EmitState state, ecrs.registry.EntityId pointerNode, creek.types.TypeId baseType, ref creek.types.PointerQualifiers pendingQuals) @trusted {
 	const text = cstTrimmedText(state, pointerNode);
 	creek.types.TypeId current = baseType;
 	size_t cursor = 0;
 	while (cursor < text.length) {
+		if (text[cursor] == '[') {
+			size_t depth = 1;
+			++cursor;
+			while (cursor < text.length && depth > 0) {
+				if (text[cursor] == '[') ++depth;
+				else if (text[cursor] == ']') --depth;
+				++cursor;
+			}
+			continue;
+		}
 		if (text[cursor] == '*') {
 			current = creek.types.makePointer(*state.types, current, pendingQuals);
 			if (current == creek.types.invalidType) return creek.types.invalidType;
@@ -2007,7 +2227,7 @@ private creek.types.TypeId applyPointerStars(ref creek.emit_state.EmitState stat
 			++cursor;
 		}
 	}
-	return current;
+	return creek.emit_attr.applyTypeUseAttributes(state, pointerNode, current, 0);
 }
 
 private bool isWordStart(char byteChar) @safe {

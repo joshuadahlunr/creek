@@ -47,18 +47,18 @@ header_angle_literal <-
 
 namespace_declaration <-
 	kw_namespace Identifier '=' _ qualified_identifier ';' _
-	/ kw_namespace qualified_identifier '{' _ external_declaration* '}' _
+	/ attribute_specifier_seq? kw_namespace attribute_specifier_seq? qualified_identifier '{' _ external_declaration* '}' _
 
 using_declaration <-
 	kw_using kw_namespace qualified_identifier ';' _
-	/ kw_using Identifier '=' _ type_name ';' _
+	/ kw_using Identifier attribute_specifier_seq? '=' _ type_name ';' _
 	/ kw_using qualified_identifier ';' _
 
 language_block <-
 	kw_language string_literal+ matching_braces _
 
 unittest_declaration <-
-	kw_comptime? kw_unittest attribute_specifier_seq? string_literal* block_expression
+	attribute_specifier_seq? kw_comptime? kw_unittest attribute_specifier_seq? string_literal* block_expression
 
 standalone_type_definition <-
 	attribute_specifier_seq? (
@@ -414,8 +414,7 @@ attribute <-
 	attribute_token attribute_argument_clause?
 
 attribute_token <-
-	Identifier '::' _ Identifier
-	/ Identifier
+	('::' _)? RawIdentifier _ ('::' _ RawIdentifier _)*
 
 attribute_argument_clause <-
 	'(' _ balanced_token_sequence? ')' _
@@ -740,7 +739,7 @@ pp_ws <-
 # =============================================================================
 
 qualified_identifier <-
-	('::' _)? Identifier ('::' _ Identifier)*
+	('::' _)? Identifier ('::' _ RawIdentifier _)*
 
 Identifier <-
 	!Keywords RawIdentifier _

@@ -101,6 +101,46 @@ struct FieldEntry {
 	bool erasedPointer = false; /// True when emitted as `std.byte_pointer` in DOIR to break recursive record cycles.
 }
 
+/// Target attachment bitmask for `[[creek::attribute(targets, policy)]]` (`CK-Attr`).
+enum AttrTarget : uint {
+	none = 0, /// No targets allowed.
+	function_ = 1u << 0, /// Function declaration or definition (`creek::target::function`).
+	type_ = 1u << 1, /// `struct`, `union`, or `enum` definition (`creek::target::type`).
+	field = 1u << 2, /// `struct` or `union` member field (`creek::target::field`).
+	enumerator = 1u << 3, /// Enumerator constant (`creek::target::enumerator`).
+	variable = 1u << 4, /// Global, static, or local variable (`creek::target::variable`).
+	param = 1u << 5, /// Function parameter (`creek::target::param`).
+	typeAlias = 1u << 6, /// `typedef` or `using Alias = T` (`creek::target::type_alias`).
+	statement = 1u << 7, /// Statement (`creek::target::statement`).
+	block = 1u << 8, /// Block expression or compound statement (`creek::target::block`).
+	ns = 1u << 9, /// Namespace declaration (`creek::target::ns`).
+	test = 1u << 10, /// `unittest` / `comptime unittest` block (`creek::target::test`).
+	typeUse = 1u << 11, /// Declarator type-use position (`creek::target::type_use`).
+	any = 0x7FFu, /// All entity targets (`function` through `test`; excludes `type_use`).
+}
+
+/// Duplicate-application policy for `[[creek::attribute(targets, policy)]]` (`CK-Attr`).
+enum AttrPolicy : ubyte {
+	unique = 0, /// Duplicate application on the same entity is a compile-time error (`creek::attr_policy::unique`).
+	lastWins = 1, /// Later application overwrites earlier component (`creek::attr_policy::last_wins`).
+	repeatable = 2, /// Active `comptime void` hooks only; invoked on every occurrence (`creek::attr_policy::repeatable`).
+}
+
+/// Classification of a `[[creek::attribute(...)]]` declaration (`CK-Attr`).
+enum AttrDeclKind : ubyte {
+	none = 0, /// Not declared as a Creek attribute.
+	dataMarker = 1, /// Data or marker `struct` lowered to `std.attributes.mark` / `std.attributes.set`.
+	activeHook = 2, /// `comptime void f(doir::std::meta::entity e, ...)` invoked immediately before `M-Freeze`.
+	typeTransformer = 3, /// `comptime type f(comptime type T, ...)` transforming a `type_use` declarator type.
+}
+
+/// Extensible attribute metadata stored on `CType` (for `struct` attributes) and `SymbolEntry` (for function attributes) (`CK-Attr`).
+struct AttrSpecInfo {
+	AttrDeclKind kind = AttrDeclKind.none; /// Attribute declaration form (`none` when not an attribute).
+	uint targets = 0; /// Bitmask of permitted `AttrTarget` attachment sites.
+	AttrPolicy policy = AttrPolicy.unique; /// Duplicate application policy.
+}
+
 /// Descriptor for one canonical C23 type stored inside `TypeTable`.
 struct CType {
 	TypeKind kind = TypeKind.void_; /// Category of this type.
@@ -108,11 +148,15 @@ struct CType {
 	VariadicKind variadic = VariadicKind.fixed; /// Fixed vs variadic for `TypeKind.function_`.
 	FunctionStage fnStage = FunctionStage.neverComptime; /// Comptime/runtime stage for `TypeKind.function_`.
 	PointerQualifiers pointerQuals = PointerQualifiers.none; /// Pointee qualifiers for `TypeKind.pointer`.
+	AttrSpecInfo attrSpec; /// `[[creek::attribute(...)]]` metadata when this `struct` is a Creek attribute.
 	bool recordComplete = false; /// True once a struct/union definition body has been populated.
 	bool recordEmitting = false; /// True while `emitRecordDoirType` is actively lowering this record's fields.
 	bool isCxxClass = false; /// True when annotated with `[[creek::cxx_class]]` (MSVC `V` vs `U`).
+	bool isPacked = false; /// True when annotated with `[[gnu::packed]]` / `__attribute__((packed))`.
+	bool hasDedicatedParams = false; /// True for function types with attributed parameters so their DOIR parameter entities stay unshared.
 	bool doirEmitted = false; /// True once any required DOIR type declaration has been emitted.
 	TypeId inner = invalidType; /// Pointee, element, or function return type.
+	TypeId distinctBase = invalidType; /// Underlying `TypeId` when created by `std.types.distinct_copy` (`M-Distinct`), or `invalidType`.
 	size_t arraySize = 0; /// Element count for `TypeKind.array` (`0` for incomplete).
 	size_t recordAlignBytes = 0; /// Explicit minimum record alignment from `alignas(...)`, or `0` for natural.
 	size_t ownerNamespace = 0; /// Owning Creek namespace index (`0` = global root).
@@ -286,7 +330,7 @@ TypeId makePointer(ref TypeTable table, TypeId pointee, PointerQualifiers qualif
 	assert(pointee < fp.dynarray.size(table.entries), "valid pointee type");
 
 	foreach (index, ref entry; fp.dynarray.slice(table.entries))
-		if (entry.kind == TypeKind.pointer && entry.inner == pointee && entry.pointerQuals == qualifiers)
+		if (entry.kind == TypeKind.pointer && entry.inner == pointee && entry.pointerQuals == qualifiers && entry.distinctBase == invalidType)
 			return cast(TypeId) index;
 
 	CType created;
@@ -330,7 +374,7 @@ TypeId makeArray(ref TypeTable table, TypeId element, size_t count) {
 	assert(element < fp.dynarray.size(table.entries), "valid element type");
 
 	foreach (index, ref entry; fp.dynarray.slice(table.entries))
-		if (entry.kind == TypeKind.array && entry.inner == element && entry.arraySize == count)
+		if (entry.kind == TypeKind.array && entry.inner == element && entry.arraySize == count && entry.distinctBase == invalidType)
 			return cast(TypeId) index;
 
 	CType created;
@@ -666,7 +710,7 @@ TypeId makeFunction(ref TypeTable table, TypeId returnType, const(TypeId)[] para
 		? FunctionStage.neverComptime
 		: stage;
 	foreach (index, ref entry; fp.dynarray.slice(table.entries)) {
-		if (entry.kind != TypeKind.function_ || entry.inner != returnType || entry.variadic != variadic || entry.fnStage != effectiveStage)
+		if (entry.kind != TypeKind.function_ || entry.inner != returnType || entry.variadic != variadic || entry.fnStage != effectiveStage || entry.distinctBase != invalidType || entry.hasDedicatedParams)
 			continue;
 		if (fp.dynarray.size(entry.paramStages) != 0) continue;
 		if (fp.dynarray.slice(entry.parameters) == parameters)
@@ -720,6 +764,242 @@ TypeId withFunctionStage(ref TypeTable table, TypeId fnType, FunctionStage stage
 	if (fp.dynarray.size(info.paramStages) > 0)
 		return makeParameterizedFunction(table, info.inner, fp.dynarray.slice(info.parameters), fp.dynarray.slice(info.paramStages), fp.dynarray.slice(info.paramNames), info.variadic, stage);
 	return makeFunction(table, info.inner, fp.dynarray.slice(info.parameters), info.variadic, stage);
+}
+
+/// Records `[[creek::attribute(...)]]` metadata on record type `recordId` (`CK-Attr`).
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Target `TypeKind.record` type id.
+///   spec = Validated `AttrSpecInfo` descriptor.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "Tag");
+/// setTypeAttrSpec(table, rec, AttrSpecInfo(AttrDeclKind.dataMarker, AttrTarget.type_, AttrPolicy.unique));
+/// assert(typeOf(table, rec).attrSpec.kind == AttrDeclKind.dataMarker);
+/// ---
+void setTypeAttrSpec(ref TypeTable table, TypeId recordId, AttrSpecInfo spec) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid type id");
+	table.entries[recordId].attrSpec = spec;
+}
+
+/// Packing policy for `applyRecordLayoutModifiers`.
+enum RecordPackMode : ubyte {
+	natural, /// Keep natural field alignment.
+	packed, /// Apply `std.types.packed` (`Flags.Packed`).
+}
+
+/// Applies `packed` and/or explicit minimum byte alignment `alignBytes` to `recordId`, immediately emitting DOIR modifiers into `typesBlock` if `recordId` was already materialized.
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Target `TypeKind.record` type id.
+///   typesBlock = Detached types block builder receiving late modifiers.
+///   strings = Interned string table.
+///   packMode = Whether to mark `recordId` packed.
+///   alignBytes = Minimum alignment in bytes (`0` to leave unchanged).
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// auto root = doir.core.builders.createRoot(store);
+/// immutable rec = createRecord(table, RecordKind.struct_, "Packed");
+/// assert(applyRecordLayoutModifiers(table, rec, root, strings, RecordPackMode.packed, 16));
+/// assert(typeOf(table, rec).isPacked);
+/// assert(typeOf(table, rec).recordAlignBytes == 16);
+/// ---
+bool applyRecordLayoutModifiers(ref TypeTable table, TypeId recordId, ref doir.core.builders.BlockBuilder typesBlock, ref doir.core.strings.Strings strings, RecordPackMode packMode, size_t alignBytes) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
+	immutable wasPacked = table.entries[recordId].isPacked;
+	immutable prevAlign = table.entries[recordId].recordAlignBytes;
+	if (packMode == RecordPackMode.packed) table.entries[recordId].isPacked = true;
+	if (alignBytes > table.entries[recordId].recordAlignBytes)
+		table.entries[recordId].recordAlignBytes = alignBytes;
+	if (!table.entries[recordId].doirEmitted || fp.string.size(table.entries[recordId].doirName) == 0)
+		return true;
+	immutable nameId = doir.core.strings.intern(strings, fp.string.slice(table.entries[recordId].doirName));
+	immutable typeId = doir.core.strings.intern(strings, "type");
+	if (packMode == RecordPackMode.packed && !wasPacked) {
+		immutable packedMod = doir.core.strings.intern(strings, "std.types.packed");
+		immutable doir.core.strings.StringId[1] arguments = [nameId];
+		if (doir.core.builders.pushCall(typesBlock, doir.core.strings.unnamed, typeId, packedMod, arguments[]) == ecrs.registry.invalidEntity)
+			return false;
+	}
+	if (table.entries[recordId].recordAlignBytes > prevAlign)
+		return emitRecordAlignmentModifier(table, recordId, nameId, typeId, typesBlock, strings);
+	return true;
+}
+
+/// Marks record type `recordId` as packed (`[[gnu::packed]]` / `__attribute__((packed))`).
+///
+/// Params:
+///   table = Type table owning `recordId`.
+///   recordId = Target `TypeKind.record` type id.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable rec = createRecord(table, RecordKind.struct_, "Packed");
+/// markRecordPacked(table, rec);
+/// assert(typeOf(table, rec).isPacked);
+/// ---
+void markRecordPacked(ref TypeTable table, TypeId recordId) {
+	assert(recordId < fp.dynarray.size(table.entries), "valid record id");
+	table.entries[recordId].isPacked = true;
+}
+
+/// Allocates a dedicated unshared copy of function type `fnType` so parameter-level ECRS attributes never collide across functions with identical signatures (`CK-Attr`).
+///
+/// Params:
+///   table = Target type table.
+///   fnType = Existing `TypeKind.function_` type id.
+///
+/// Returns: Fresh `TypeKind.function_` `TypeId`, or `invalidType` on refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable intId = builtinType(table, TypeKind.int_);
+/// immutable TypeId[1] parameterTypes = [intId];
+/// immutable baseFn = makeFunction(table, intId, parameterTypes[], VariadicKind.fixed);
+/// immutable cloned = cloneFunctionType(table, baseFn);
+/// assert(cloned != invalidType);
+/// assert(cloned != baseFn);
+/// ---
+TypeId cloneFunctionType(ref TypeTable table, TypeId fnType) {
+	assert(table.initialized, "type table initialized");
+	if (fnType >= fp.dynarray.size(table.entries) || table.entries[fnType].kind != TypeKind.function_)
+		return invalidType;
+	const source = &table.entries[fnType];
+	CType created;
+	created.kind = TypeKind.function_;
+	created.variadic = source.variadic;
+	created.fnStage = source.fnStage;
+	created.inner = source.inner;
+	created.hasDedicatedParams = true;
+	if (!cloneTypeOwnedSlices(*source, created)) return invalidType;
+	immutable id = cast(TypeId) fp.dynarray.size(table.entries);
+	if (!fp.dynarray.pushBack(table.entries, created)) {
+		freeTypeOwnedSlices(created);
+		return invalidType;
+	}
+	return id;
+}
+
+/// Allocates a fresh distinct copy of `baseType` lowered via DOIR `std.types.distinct_copy` (`M-Distinct`, `CK-Attr` type transformers).
+///
+/// Params:
+///   table = Target type table.
+///   baseType = Underlying canonical `TypeId` to copy.
+///
+/// Returns: Fresh distinct `TypeId`, or `invalidType` on refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable ptr = makePointer(table, builtinType(table, TypeKind.int_));
+/// immutable distinct = makeDistinctCopy(table, ptr);
+/// assert(distinct != invalidType);
+/// assert(distinct != ptr);
+/// assert(typeOf(table, distinct).distinctBase == ptr);
+/// ---
+TypeId makeDistinctCopy(ref TypeTable table, TypeId baseType) {
+	assert(table.initialized, "type table initialized");
+	if (baseType >= fp.dynarray.size(table.entries)) return invalidType;
+	const source = &table.entries[baseType];
+	CType created;
+	created.kind = source.kind;
+	created.recordKind = source.recordKind;
+	created.variadic = source.variadic;
+	created.fnStage = source.fnStage;
+	created.pointerQuals = source.pointerQuals;
+	created.recordComplete = source.recordComplete;
+	created.isCxxClass = source.isCxxClass;
+	created.isPacked = source.isPacked;
+	created.inner = source.inner;
+	created.distinctBase = baseType;
+	created.arraySize = source.arraySize;
+	created.recordAlignBytes = source.recordAlignBytes;
+	created.ownerNamespace = source.ownerNamespace;
+	if (!cloneTypeOwnedSlices(*source, created)) return invalidType;
+	immutable id = cast(TypeId) fp.dynarray.size(table.entries);
+	if (!fp.dynarray.pushBack(table.entries, created)) {
+		freeTypeOwnedSlices(created);
+		return invalidType;
+	}
+	return id;
+}
+
+private bool cloneTypeOwnedSlices(ref const CType source, ref CType target) {
+	if (fp.string.size(source.tagName) > 0) {
+		const tagCopy = fp.string.clone(fp.string.slice(source.tagName));
+		if (tagCopy.isNull) return false;
+		target.tagName = cast(fp.string.String) tagCopy.get;
+	}
+	foreach (ref field; fp.dynarray.slice(source.fields)) {
+		FieldEntry fieldCopy;
+		fieldCopy.fieldType = field.fieldType;
+		fieldCopy.backingFieldIndex = field.backingFieldIndex;
+		fieldCopy.bitOffset = field.bitOffset;
+		fieldCopy.bitWidth = field.bitWidth;
+		fieldCopy.isBackingStorage = field.isBackingStorage;
+		fieldCopy.erasedPointer = field.erasedPointer;
+		if (fp.string.size(field.name) > 0) {
+			const nameCopy = fp.string.clone(fp.string.slice(field.name));
+			if (nameCopy.isNull) { freeTypeOwnedSlices(target); return false; }
+			fieldCopy.name = cast(fp.string.String) nameCopy.get;
+		}
+		if (!fp.dynarray.pushBack(target.fields, fieldCopy)) {
+			fp.string.free(fieldCopy.name);
+			freeTypeOwnedSlices(target);
+			return false;
+		}
+	}
+	foreach (paramType; fp.dynarray.slice(source.parameters))
+		if (!fp.dynarray.pushBack(target.parameters, paramType)) { freeTypeOwnedSlices(target); return false; }
+	foreach (stage; fp.dynarray.slice(source.paramStages))
+		if (!fp.dynarray.pushBack(target.paramStages, stage)) { freeTypeOwnedSlices(target); return false; }
+	foreach (ref pName; fp.dynarray.slice(source.paramNames)) {
+		const copy = fp.string.clone(fp.string.slice(pName));
+		if (copy.isNull || !fp.dynarray.pushBack(target.paramNames, cast(fp.string.String) copy.get)) {
+			if (!copy.isNull) { auto owned = cast(fp.string.String) copy.get; fp.string.free(owned); }
+			freeTypeOwnedSlices(target);
+			return false;
+		}
+	}
+	return true;
+}
+
+private void freeTypeOwnedSlices(ref CType entry) {
+	fp.string.free(entry.tagName);
+	fp.string.free(entry.doirName);
+	foreach (ref field; fp.dynarray.slice(entry.fields)) fp.string.free(field.name);
+	fp.dynarray.free(entry.fields);
+	fp.dynarray.free(entry.parameters);
+	fp.dynarray.free(entry.paramStages);
+	foreach (ref pName; fp.dynarray.slice(entry.paramNames)) fp.string.free(pName);
+	fp.dynarray.free(entry.paramNames);
 }
 
 /// Interns a named comptime type parameter placeholder (`T`) for use inside a parameterized Creek function.
@@ -1218,6 +1498,8 @@ doir.core.strings.StringId ensureDoirType(ref TypeTable table, TypeId id, ref do
 	if (table.entries[id].doirEmitted && fp.string.size(table.entries[id].doirName) > 0)
 		return doir.core.strings.intern(strings, fp.string.slice(table.entries[id].doirName));
 
+	if (table.entries[id].distinctBase != invalidType)
+		return emitDistinctDoirType(table, id, rootBlock, strings, depth + 1);
 	immutable kind = table.entries[id].kind;
 	if (kind == TypeKind.pointer) return emitPointerDoirType(table, id, rootBlock, strings, depth + 1);
 	if (kind == TypeKind.array) return emitArrayDoirType(table, id, rootBlock, strings, depth + 1);
@@ -1282,6 +1564,8 @@ size_t typeAlignBytes(ref const TypeTable table, TypeId id, size_t depth = 0) {
 	if (entry.kind == TypeKind.complexLdouble || entry.kind == TypeKind.ldouble || entry.kind == TypeKind.int128 || entry.kind == TypeKind.uint128) return 16;
 	if (entry.kind == TypeKind.array) return typeAlignBytes(table, entry.inner, depth + 1);
 	if (entry.kind == TypeKind.record) {
+		if (entry.isPacked)
+			return entry.recordAlignBytes > 0 ? entry.recordAlignBytes : 1;
 		size_t maxAlign = entry.recordAlignBytes > 0 ? entry.recordAlignBytes : 1;
 		foreach (ref field; fp.dynarray.slice(entry.fields)) {
 			if (field.bitWidth > 0) continue;
@@ -1357,6 +1641,25 @@ private fp.string.String makeSyntheticName(ref TypeTable table, const(char)[] pr
 		return fp.string.String.init;
 	}
 	return name;
+}
+
+// bounded: `64`, distinct copy type nesting (`M-Distinct`)
+private doir.core.strings.StringId emitDistinctDoirType(ref TypeTable table, TypeId id, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings, size_t depth) {
+	immutable baseName = ensureDoirType(table, table.entries[id].distinctBase, rootBlock, strings, depth);
+	if (baseName == doir.core.strings.refused) return doir.core.strings.refused;
+	auto name = makeSyntheticName(table, "_c_dist_");
+	if (fp.string.size(name) == 0) return doir.core.strings.refused;
+	immutable nameId = doir.core.strings.intern(strings, fp.string.slice(name));
+	immutable typeId = doir.core.strings.intern(strings, "type");
+	immutable callee = doir.core.strings.intern(strings, "std.types.distinct_copy");
+	immutable doir.core.strings.StringId[1] arguments = [baseName];
+	if (doir.core.builders.pushCall(rootBlock, nameId, typeId, callee, arguments[]) == ecrs.registry.invalidEntity) {
+		fp.string.free(name);
+		return doir.core.strings.refused;
+	}
+	table.entries[id].doirName = name;
+	table.entries[id].doirEmitted = true;
+	return nameId;
 }
 
 // bounded: `64`, pointer type nesting
@@ -1472,7 +1775,6 @@ private doir.core.strings.StringId emitRecordDoirType(ref TypeTable table, TypeI
 	immutable typeId = doir.core.strings.intern(strings, "type");
 	auto aggBlock = doir.core.builders.pushAggregate(rootBlock, nameId, typeId);
 	if (aggBlock.block == ecrs.registry.invalidEntity) return doir.core.strings.refused;
-	size_t emittedFields = 0;
 	foreach (index; 0 .. fieldCount) {
 		if (table.entries[id].fields[index].bitWidth > 0) continue;
 		const rawName = fp.string.slice(table.entries[id].fields[index].name);
@@ -1487,41 +1789,41 @@ private doir.core.strings.StringId emitRecordDoirType(ref TypeTable table, TypeI
 		}
 		if (doir.core.builders.pushValueless(aggBlock, memberNameId, fieldTypeIds[index]) == ecrs.registry.invalidEntity)
 			return doir.core.strings.refused;
-		++emittedFields;
-	}
-	if (emittedFields == 0) {
-		immutable padName = doir.core.strings.intern(strings, "_pad");
-		immutable u8Type = doir.core.strings.intern(strings, "std.numbers.u8");
-		if (doir.core.builders.pushValueless(aggBlock, padName, u8Type) == ecrs.registry.invalidEntity)
-			return doir.core.strings.refused;
 	}
 	if (!emitRecordModifiers(table, id, nameId, typeId, rootBlock, strings))
 		return doir.core.strings.refused;
 	return nameId;
 }
 
-private bool emitRecordModifiers(ref const TypeTable table, TypeId id, doir.core.strings.StringId nameId, doir.core.strings.StringId typeId, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings) {
+private bool emitRecordModifiers(ref TypeTable table, TypeId id, doir.core.strings.StringId nameId, doir.core.strings.StringId typeId, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings) {
 	if (table.entries[id].recordKind == RecordKind.union_) {
 		immutable unionMod = doir.core.strings.intern(strings, "std.types.union");
 		immutable doir.core.strings.StringId[1] arguments = [nameId];
 		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, unionMod, arguments[]) == ecrs.registry.invalidEntity)
 			return false;
 	}
-	if (table.entries[id].recordAlignBytes > 0) {
-		fp.string.String alignName;
-		scope(exit) fp.string.free(alignName);
-		if (!fp.string.concatenate(alignName, "_c_al_") || !fp.string.numbers.appendUnsigned(alignName, cast(ulong) id))
-			return false;
-		immutable alignConstId = doir.core.strings.intern(strings, fp.string.slice(alignName));
-		immutable ptrSizeId = doir.core.strings.intern(strings, "std.pointer_sized");
-		if (doir.core.builders.pushConstant(rootBlock, alignConstId, ptrSizeId, doir.core.components.ast.integerConstant(cast(ulong) table.entries[id].recordAlignBytes * 8UL)) == ecrs.registry.invalidEntity)
-			return false;
-		immutable setAlign = doir.core.strings.intern(strings, "std.types.set_alignment_bits");
-		immutable doir.core.strings.StringId[2] alignArgs = [nameId, alignConstId];
-		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, setAlign, alignArgs[]) == ecrs.registry.invalidEntity)
+	if (table.entries[id].isPacked) {
+		immutable packedMod = doir.core.strings.intern(strings, "std.types.packed");
+		immutable doir.core.strings.StringId[1] arguments = [nameId];
+		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, packedMod, arguments[]) == ecrs.registry.invalidEntity)
 			return false;
 	}
+	if (table.entries[id].recordAlignBytes > 0)
+		return emitRecordAlignmentModifier(table, id, nameId, typeId, rootBlock, strings);
 	return true;
+}
+
+private bool emitRecordAlignmentModifier(ref TypeTable table, TypeId id, doir.core.strings.StringId nameId, doir.core.strings.StringId typeId, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings) {
+	auto alignName = makeSyntheticName(table, "_c_al_");
+	if (fp.string.size(alignName) == 0) return false;
+	scope(exit) fp.string.free(alignName);
+	immutable alignConstId = doir.core.strings.intern(strings, fp.string.slice(alignName));
+	immutable ptrSizeId = doir.core.strings.intern(strings, "std.pointer_sized");
+	if (doir.core.builders.pushConstant(rootBlock, alignConstId, ptrSizeId, doir.core.components.ast.integerConstant(cast(ulong) table.entries[id].recordAlignBytes * 8UL)) == ecrs.registry.invalidEntity)
+		return false;
+	immutable setAlign = doir.core.strings.intern(strings, "std.types.set_alignment_bits");
+	immutable doir.core.strings.StringId[2] alignArgs = [nameId, alignConstId];
+	return doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, setAlign, alignArgs[]) != ecrs.registry.invalidEntity;
 }
 
 // bounded: `64`, cycle detection across pointer/function/array type graphs
@@ -1547,9 +1849,9 @@ private size_t recordSizeBytes(ref const TypeTable table, TypeId id, size_t dept
 	size_t offset = 0;
 	foreach (ref field; fp.dynarray.slice(entry.fields)) {
 		if (field.bitWidth > 0) continue;
-		immutable fieldAlign = typeAlignBytes(table, field.fieldType, depth);
+		immutable fieldAlign = entry.isPacked ? 1 : typeAlignBytes(table, field.fieldType, depth);
 		immutable fieldSize = typeSizeBytes(table, field.fieldType, depth);
-		if (fieldAlign > maxAlign) maxAlign = fieldAlign;
+		if (!entry.isPacked && fieldAlign > maxAlign) maxAlign = fieldAlign;
 		if (entry.recordKind == RecordKind.union_) {
 			if (fieldSize > offset) offset = fieldSize;
 		} else {
@@ -1557,7 +1859,7 @@ private size_t recordSizeBytes(ref const TypeTable table, TypeId id, size_t dept
 			offset += fieldSize;
 		}
 	}
-	return (offset + maxAlign - 1) & ~(maxAlign - 1);
+	return entry.isPacked ? offset : ((offset + maxAlign - 1) & ~(maxAlign - 1));
 }
 
 private void freeFunctionArrays(ref CType created) {

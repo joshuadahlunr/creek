@@ -2,6 +2,7 @@
 module creek.emit_interop;
 
 static import creek.driver;
+static import creek.emit_attr;
 static import creek.emit_comptime;
 static import creek.emit_expr;
 static import creek.emit_ns;
@@ -9,6 +10,7 @@ static import creek.emit_state;
 static import creek.emit_stmt;
 static import creek.emit_types;
 static import creek.headers;
+static import creek.syntax.grammar;
 static import creek.types;
 static import doir.core.builders;
 static import doir.core.components.ast;
@@ -174,6 +176,11 @@ bool emitUnittestDeclaration(ref creek.emit_state.EmitState state, ecrs.registry
 
 	if (!emitUnittestBody(state, fnBlock, fnType, bodyNode)) return false;
 	if (!attachUnitTestAttribute(state, testFnId, fp.string.slice(displayName), isComptime)) return false;
+	fp.dynarray.DynamicArray!(creek.emit_attr.RawAttribute) utAttrs;
+	scope(exit) creek.emit_attr.freeRawAttributes(utAttrs);
+	creek.emit_attr.collectAttributes(state, node, utAttrs, creek.emit_attr.AttrScanMode.directOnly, 0);
+	if (fp.dynarray.size(utAttrs) > 0 && !creek.emit_attr.applyEntityAttributes(state, fp.dynarray.slice(utAttrs), creek.types.AttrTarget.test, testFnId))
+		return false;
 
 	if (isComptime) {
 		immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
@@ -1023,12 +1030,34 @@ private creek.emit_state.EmittedValue emitDirectDoirCall(ref creek.emit_state.Em
 			return creek.emit_state.EmittedValue.init;
 	}
 
-	immutable retType = inferDoirCallReturnType(state, doirCallee, fp.dynarray.slice(argNodes), depth + 1);
+	const(char)[] effectiveCallee = doirCallee;
+	if (doirCallee == "std.attributes.mark" || doirCallee == "std.attributes.has"
+		|| doirCallee == "std.attributes.get" || doirCallee == "std.attributes.set") {
+		if (fp.dynarray.size(argIds) < 2) return creek.emit_state.EmittedValue.init;
+		immutable entType = doir.core.strings.intern(*state.strings, "std.meta.entity");
+		immutable tgtEnt = creek.emit_state.emitUnaryCall(state, entType, "std.meta.entity_of", argIds[0]);
+		immutable attrEnt = creek.emit_state.emitUnaryCall(state, entType, "std.meta.entity_of", argIds[1]);
+		if (tgtEnt == doir.core.strings.refused || attrEnt == doir.core.strings.refused)
+			return creek.emit_state.EmittedValue.init;
+		argIds[0] = tgtEnt;
+		argIds[1] = attrEnt;
+		if (doirCallee == "std.attributes.mark") {
+			immutable doir.core.strings.StringId[2] markArgs = [tgtEnt, attrEnt];
+			if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, entType, doir.core.strings.intern(*state.strings, "std.meta.attributes.mark"), markArgs[]) == ecrs.registry.invalidEntity)
+				return creek.emit_state.EmittedValue.init;
+			return creek.emit_state.EmittedValue(doir.core.strings.unnamed, creek.types.builtinType(*state.types, creek.types.TypeKind.void_), false, true, true);
+		}
+		if (doirCallee == "std.attributes.has") effectiveCallee = "std.meta.attributes.has";
+		else if (doirCallee == "std.attributes.get") effectiveCallee = "std.meta.attributes.get";
+		else effectiveCallee = "std.meta.attributes.set";
+	}
+
+	immutable retType = inferDoirCallReturnType(state, effectiveCallee, fp.dynarray.slice(argNodes), depth + 1);
 	immutable retKind = creek.types.typeOf(*state.types, retType).kind;
 	immutable isVoid = retKind == creek.types.TypeKind.void_;
 	immutable resName = isVoid ? doir.core.strings.unnamed : creek.emit_state.freshName(state, "_doir_");
-	immutable retDoir = isVoid ? doir.core.strings.intern(*state.strings, "_") : inferDoirResultBindingType(state, doirCallee, retType);
-	if (doir.core.builders.pushCall(state.activeBlock, resName, retDoir, doir.core.strings.intern(*state.strings, doirCallee), fp.dynarray.slice(argIds)) == ecrs.registry.invalidEntity)
+	immutable retDoir = isVoid ? doir.core.strings.intern(*state.strings, "_") : inferDoirResultBindingType(state, effectiveCallee, retType);
+	if (doir.core.builders.pushCall(state.activeBlock, resName, retDoir, doir.core.strings.intern(*state.strings, effectiveCallee), fp.dynarray.slice(argIds)) == ecrs.registry.invalidEntity)
 		return creek.emit_state.EmittedValue.init;
 	if (isVoid)
 		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, retType, false, true, true);
@@ -1037,14 +1066,21 @@ private creek.emit_state.EmittedValue emitDirectDoirCall(ref creek.emit_state.Em
 
 private creek.emit_state.EmittedValue finalizeDoirCallResult(ref creek.emit_state.EmitState state, doir.core.strings.StringId resName, creek.types.TypeId retType, bool isComptimeApi, bool callerPure) {
 	immutable retKind = creek.types.typeOf(*state.types, retType).kind;
-	if (!isComptimeApi || callerPure || state.inComptimeExpr || !state.inFunction || retKind == creek.types.TypeKind.doirType)
-		return creek.emit_state.EmittedValue(resName, retType, false, false, true);
 	if (retKind == creek.types.TypeKind.bool_) {
 		immutable u8Type = doir.core.strings.intern(*state.strings, "creek.types.c_bool");
 		immutable widened = creek.emit_state.emitUnaryCall(state, u8Type, "std.numbers.widen", resName);
+		if (!isComptimeApi || callerPure || state.inComptimeExpr || !state.inFunction)
+			return creek.emit_state.EmittedValue(widened, retType, false, false, widened != doir.core.strings.refused);
 		immutable runtimeBool = creek.emit_state.emitUnaryCall(state, u8Type, "std.comptime_to_runtime", widened);
 		return creek.emit_state.EmittedValue(runtimeBool, retType, false, false, runtimeBool != doir.core.strings.refused);
 	}
+	if (retKind == creek.types.TypeKind.record && isComptimeApi) {
+		auto recordValue = creek.emit_state.EmittedValue(resName, retType, false, false, true);
+		recordValue.isComptimeValue = true;
+		return recordValue;
+	}
+	if (!isComptimeApi || callerPure || state.inComptimeExpr || !state.inFunction || retKind == creek.types.TypeKind.doirType)
+		return creek.emit_state.EmittedValue(resName, retType, false, false, true);
 	if (creek.types.isIntegerKind(retKind) || creek.types.isFloatKind(retKind)) {
 		immutable destDoir = creek.emit_state.emitTypeName(state, retType);
 		immutable crossed = creek.emit_state.emitUnaryCall(state, destDoir, "std.comptime_to_runtime", resName);
@@ -1069,15 +1105,38 @@ private doir.core.strings.StringId emitDoirCallArg(ref creek.emit_state.EmitStat
 		}
 	}
 	if (expectsRawEntityOrSymbolArg(doirCallee, argIndex)) {
+		immutable fieldRef = tryResolveRecordFieldDoirRef(state, rawText);
+		if (fieldRef != doir.core.strings.unnamed) return fieldRef;
 		auto sym = creek.emit_state.lookupSymbol(state, rawText);
-		if (sym !is null && (sym.kind == creek.emit_state.SymbolKind.functionDecl || sym.kind == creek.emit_state.SymbolKind.globalSlot || sym.kind == creek.emit_state.SymbolKind.doirSymbol)) {
+		if (sym !is null && (sym.kind == creek.emit_state.SymbolKind.functionDecl || sym.kind == creek.emit_state.SymbolKind.globalSlot || sym.kind == creek.emit_state.SymbolKind.localSlot || sym.kind == creek.emit_state.SymbolKind.doirSymbol || sym.kind == creek.emit_state.SymbolKind.enumConstant || sym.kind == creek.emit_state.SymbolKind.comptimeConstant)) {
 			if (!creek.emit_state.materializeExternSymbol(state, *sym)) return doir.core.strings.refused;
-			return doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
+			if (fp.string.size(sym.doirName) > 0)
+				return doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
+		}
+		size_t nsIndex = 0;
+		fp.string.String nsDot;
+		scope(exit) fp.string.free(nsDot);
+		if (creek.emit_ns.resolveKnownNamespacePrefix(state, rawText, nsIndex, nsDot) && nsIndex < fp.dynarray.size(state.namespaces)) {
+			const nsPath = fp.string.slice(state.namespaces[nsIndex].doirPath);
+			if (nsPath.length > 0) return doir.core.strings.intern(*state.strings, nsPath);
 		}
 	}
 	immutable maybeType = tryResolveTypeArg(state, rawText, argNode, depth + 1);
-	if (maybeType != creek.types.invalidType)
-		return creek.emit_state.emitTypeName(state, maybeType);
+	if (maybeType != creek.types.invalidType) {
+		immutable typeDoir = creek.emit_state.emitTypeName(state, maybeType);
+		if (fp.string.startsWith(doirCallee, "std.meta.attributes.") && argIndex == 1 && typeDoir != doir.core.strings.refused)
+			return creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "std.meta.entity"), "std.meta.entity_of", typeDoir);
+		return typeDoir;
+	}
+	if ((fp.string.startsWith(doirCallee, "std.attributes.") || fp.string.startsWith(doirCallee, "std.meta.attributes.")) && argIndex == 1) {
+		const doirSym = creek.emit_state.lookupSymbol(state, rawText);
+		if (doirSym !is null && doirSym.kind == creek.emit_state.SymbolKind.doirSymbol && fp.string.size(doirSym.doirName) > 0) {
+			immutable symDoir = doir.core.strings.intern(*state.strings, fp.string.slice(doirSym.doirName));
+			if (fp.string.startsWith(doirCallee, "std.meta.attributes."))
+				return creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "std.meta.entity"), "std.meta.entity_of", symDoir);
+			return symDoir;
+		}
+	}
 
 	if (isDoirComptimeApiPath(doirCallee) && expectsUnsignedIndexArg(doirCallee, argIndex)) {
 		auto folded = creek.emit_types.evaluateComptimeOrFold(state, argNode, creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_), depth + 1);
@@ -1093,9 +1152,44 @@ private doir.core.strings.StringId emitDoirCallArg(ref creek.emit_state.EmitStat
 	return emittedArg.valid ? emittedArg.doirName : doir.core.strings.refused;
 }
 
+private doir.core.strings.StringId tryResolveRecordFieldDoirRef(ref creek.emit_state.EmitState state, const(char)[] rawText) {
+	size_t dotPos = fp.pointer.notFound;
+	foreach (index, byteChar; rawText) {
+		if (byteChar == '.') { dotPos = index; break; }
+	}
+	if (dotPos == fp.pointer.notFound || dotPos == 0 || dotPos + 1 >= rawText.length)
+		return doir.core.strings.unnamed;
+	const recText = rawText[0 .. dotPos];
+	const fieldName = rawText[dotPos + 1 .. $];
+	creek.types.TypeId recId = creek.emit_state.lookupTypedef(state, recText);
+	if (recId == creek.types.invalidType) recId = creek.emit_state.lookupTag(state, recText);
+	if (recId == creek.types.invalidType || creek.types.typeOf(*state.types, recId).kind != creek.types.TypeKind.record)
+		return doir.core.strings.unnamed;
+	if (creek.types.findField(*state.types, recId, fieldName) == fp.pointer.notFound)
+		return doir.core.strings.unnamed;
+	immutable recDoir = creek.types.ensureDoirType(*state.types, recId, state.typesBlock, *state.strings);
+	if (recDoir == doir.core.strings.refused) return doir.core.strings.unnamed;
+	const joined = fp.string.joined(doir.core.strings.text(*state.strings, recDoir), ".", fieldName);
+	if (joined.isNull) return doir.core.strings.unnamed;
+	auto owned = cast(fp.string.String) joined.get;
+	scope(exit) fp.string.free(owned);
+	return doir.core.strings.intern(*state.strings, fp.string.slice(owned));
+}
+
 private creek.types.TypeId tryResolveTypeArg(ref creek.emit_state.EmitState state, const(char)[] rawText, ecrs.registry.EntityId argNode, size_t depth) @trusted {
 	if (fp.string.startsWith(rawText, "type(") || fp.string.startsWith(rawText, "_Type("))
 		return creek.emit_comptime.resolveTypeExpression(state, argNode, depth);
+	if (fp.string.startsWith(rawText, "typeof(") || fp.string.startsWith(rawText, "typeof_unqual(")) {
+		immutable savedRoot = state.cstRoot;
+		auto reparsed = creek.syntax.grammar.parseInto(*state.grammar, *state.store, rawText, creek.syntax.grammar.GrammarEntry.standaloneTypeName);
+		if (reparsed.ok) {
+			state.cstRoot = reparsed.root;
+			scope(exit) state.cstRoot = savedRoot;
+			immutable tnNode = creek.emit_types.findDirectChild(state, reparsed.root, state.grammar.rules.typeName);
+			immutable resolved = creek.emit_types.resolveTypeName(state, tnNode, depth + 1);
+			if (resolved != creek.types.invalidType) return resolved;
+		}
+	}
 	const(char)[] tagQuery = rawText;
 	if (fp.string.startsWith(tagQuery, "struct ")) tagQuery = tagQuery[7 .. $];
 	else if (fp.string.startsWith(tagQuery, "union ")) tagQuery = tagQuery[6 .. $];
@@ -1176,6 +1270,7 @@ private bool isDoirEntityReturnPath(const(char)[] path) @safe {
 		|| fp.string.endsWith(path, ".parameter") || fp.string.endsWith(path, ".member")
 		|| fp.string.endsWith(path, ".return_type") || fp.string.endsWith(path, ".argument")
 		|| fp.string.endsWith(path, ".parent") || fp.string.endsWith(path, ".active_target")
+		|| fp.string.endsWith(path, ".mark")
 		|| fp.string.startsWith(path, "std.meta.builder.") || fp.string.startsWith(path, "compiler.builder.create_");
 }
 

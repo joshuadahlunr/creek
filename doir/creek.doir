@@ -1010,4 +1010,56 @@ creek : namespace = {
 			_ : _ = std.return(std.nothing)
 		}
 	}
+
+	// Extensible attribute metadata and built-in C23 / GNU ECRS components (`CK-Attr`).
+	export attr : namespace = {
+		export spec : type = {
+			targets : creek.types.c_uint
+			policy : creek.types.c_uint
+			kind : std.numbers.u8
+		}
+
+		export nodiscard : type = {
+			reason : std.c_string
+		}
+
+		export deprecated : type = {
+			reason : std.c_string
+		}
+
+		export maybe_unused : type = {}
+		export noreturn : type = {}
+		export unsequenced : type = {}
+		export reproducible : type = {}
+		export fallthrough : type = {}
+
+		export gnu_section : type = {
+			name : std.c_string
+		}
+
+		export gnu_visibility : type = {
+			name : std.c_string
+		}
+
+		export gnu_weak : type = {}
+		export gnu_used : type = {}
+		export gnu_always_inline : type = {}
+		export gnu_noinline : type = {}
+		export gnu_constructor : type = {
+			priority : creek.types.c_int
+		}
+
+		export gnu_destructor : type = {
+			priority : creek.types.c_int
+		}
+
+		export gnu_alias : type = {
+			target : std.c_string
+		}
+
+		export gnu_packed : type = {}
+		export gnu_aligned : type = {
+			bytes : creek.types.c_ulong
+		}
+	}
 }

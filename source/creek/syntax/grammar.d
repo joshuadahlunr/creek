@@ -142,6 +142,18 @@ struct RuleIds {
 	parse.grammar.RuleId comptimeMemberBlock = parse.grammar.invalidRule; /// `comptime_member_block` rule id.
 	parse.grammar.RuleId typeExpression = parse.grammar.invalidRule; /// `type_expression` rule id.
 	parse.grammar.RuleId attributeSpecifier = parse.grammar.invalidRule; /// `attribute_specifier` rule id.
+	parse.grammar.RuleId attributeSpecifierSeq = parse.grammar.invalidRule; /// `attribute_specifier_seq` rule id.
+	parse.grammar.RuleId declPostfixSpec = parse.grammar.invalidRule; /// `decl_postfix_spec` rule id.
+	parse.grammar.RuleId typeQualifierList = parse.grammar.invalidRule; /// `type_qualifier_list` rule id.
+	parse.grammar.RuleId concreteDeclSpecifiers = parse.grammar.invalidRule; /// `concrete_declaration_specifiers` rule id.
+	parse.grammar.RuleId typedefDeclSpecifiers = parse.grammar.invalidRule; /// `typedef_declaration_specifiers` rule id.
+	parse.grammar.RuleId inferredDeclSpecifiers = parse.grammar.invalidRule; /// `inferred_declaration_specifiers` rule id.
+	parse.grammar.RuleId nonTypeDeclSpecifier = parse.grammar.invalidRule; /// `non_type_declaration_specifier` rule id.
+	parse.grammar.RuleId nonTypeQualSpecifier = parse.grammar.invalidRule; /// `non_type_qualifier_specifier` rule id.
+	parse.grammar.RuleId gnuAttributeSpecifier = parse.grammar.invalidRule; /// `gnu_attribute_specifier` rule id.
+	parse.grammar.RuleId attribute = parse.grammar.invalidRule; /// `attribute` rule id.
+	parse.grammar.RuleId attributeToken = parse.grammar.invalidRule; /// `attribute_token` rule id.
+	parse.grammar.RuleId attributeArgumentClause = parse.grammar.invalidRule; /// `attribute_argument_clause` rule id.
 	parse.grammar.RuleId qualifiedIdentifier = parse.grammar.invalidRule; /// `qualified_identifier` rule id.
 	parse.grammar.RuleId identifier = parse.grammar.invalidRule; /// `Identifier` rule id.
 	parse.grammar.RuleId rawIdentifier = parse.grammar.invalidRule; /// `RawIdentifier` token rule id.
@@ -470,7 +482,7 @@ private void cacheStatementAndExprRuleIds(ref const parse.grammar.CompiledGramma
 	rules.comptimeMemberItem = parse.grammar.findCompiledRule(compiled, "comptime_member_item");
 	rules.comptimeMemberBlock = parse.grammar.findCompiledRule(compiled, "comptime_member_block");
 	rules.typeExpression = parse.grammar.findCompiledRule(compiled, "type_expression");
-	rules.attributeSpecifier = parse.grammar.findCompiledRule(compiled, "attribute_specifier");
+	cacheAttributeRuleIds(compiled, rules);
 	rules.qualifiedIdentifier = parse.grammar.findCompiledRule(compiled, "qualified_identifier");
 	rules.identifier = parse.grammar.findCompiledRule(compiled, "Identifier");
 	rules.rawIdentifier = parse.grammar.findCompiledRule(compiled, "RawIdentifier");
@@ -481,6 +493,22 @@ private void cacheStatementAndExprRuleIds(ref const parse.grammar.CompiledGramma
 	rules.predefinedConstant = parse.grammar.findCompiledRule(compiled, "predefined_constant");
 	rules.stringLiteral = parse.grammar.findCompiledRule(compiled, "string_literal");
 	rules.headerAngleLiteral = parse.grammar.findCompiledRule(compiled, "header_angle_literal");
+}
+
+private void cacheAttributeRuleIds(ref const parse.grammar.CompiledGrammar compiled, ref RuleIds rules) {
+	rules.attributeSpecifier = parse.grammar.findCompiledRule(compiled, "attribute_specifier");
+	rules.attributeSpecifierSeq = parse.grammar.findCompiledRule(compiled, "attribute_specifier_seq");
+	rules.declPostfixSpec = parse.grammar.findCompiledRule(compiled, "decl_postfix_spec");
+	rules.typeQualifierList = parse.grammar.findCompiledRule(compiled, "type_qualifier_list");
+	rules.concreteDeclSpecifiers = parse.grammar.findCompiledRule(compiled, "concrete_declaration_specifiers");
+	rules.typedefDeclSpecifiers = parse.grammar.findCompiledRule(compiled, "typedef_declaration_specifiers");
+	rules.inferredDeclSpecifiers = parse.grammar.findCompiledRule(compiled, "inferred_declaration_specifiers");
+	rules.nonTypeDeclSpecifier = parse.grammar.findCompiledRule(compiled, "non_type_declaration_specifier");
+	rules.nonTypeQualSpecifier = parse.grammar.findCompiledRule(compiled, "non_type_qualifier_specifier");
+	rules.gnuAttributeSpecifier = parse.grammar.findCompiledRule(compiled, "gnu_attribute_specifier");
+	rules.attribute = parse.grammar.findCompiledRule(compiled, "attribute");
+	rules.attributeToken = parse.grammar.findCompiledRule(compiled, "attribute_token");
+	rules.attributeArgumentClause = parse.grammar.findCompiledRule(compiled, "attribute_argument_clause");
 }
 
 private void cacheOperatorRuleIds(ref const parse.grammar.CompiledGrammar compiled, ref RuleIds rules) {

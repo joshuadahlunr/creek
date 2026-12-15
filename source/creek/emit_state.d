@@ -67,6 +67,7 @@ struct EmittedValue {
 	uint bitOffset = 0; /// Starting bit offset inside `bitfieldStorageType` when `isBitfield` is true.
 	uint bitWidth = 0; /// Bitfield width in bits when `isBitfield` is true.
 	creek.types.TypeId bitfieldStorageType = creek.types.invalidType; /// Backing integer storage type when `isBitfield` is true.
+	bool isComptimeValue = false; /// True when `doirName` holds a pure comptime DOIR aggregate value (extracted via `std.meta.field_of`).
 }
 
 /// One symbol binding inside a lexical scope.
@@ -83,6 +84,7 @@ struct SymbolEntry {
 	size_t ownerNamespace = 0; /// Owning Creek namespace index (`0` = global root).
 	ecrs.registry.EntityId templateNode = ecrs.registry.invalidEntity; /// CST `function_definition` entity for `typeConstructor` functions.
 	SymbolKind kind = SymbolKind.localSlot; /// Storage and linkage category.
+	creek.types.AttrSpecInfo attrSpec; /// `[[creek::attribute(...)]]` metadata when this function is an active hook or type transformer.
 	ecrs.registry.EntityId moduleBlock = ecrs.registry.invalidEntity; /// Owning header DOIR namespace block, or `invalidEntity` for TU root.
 	doir.core.strings.StringId vlaSizeName = doir.core.strings.unnamed; /// Runtime byte-size SSA binding for VLA local arrays.
 	bool isUnsignedConstant = false; /// True when `constantValue` is unsigned.
@@ -190,12 +192,21 @@ struct PromotedExport {
 	bool isUnsigned = false; /// True for unsigned `intConstant`.
 }
 
+/// One Creek namespace's exported typedefs, tags, and symbols captured inside `HeaderExports` (`PP-Headers`, `CK-Namespace`).
+struct ExportedNamespace {
+	fp.string.String fullPath; /// Qualified Creek namespace path (e.g. `"attrlib"` or `"a::b"`); owned.
+	fp.dynarray.DynamicArray!TypedefEntry typedefs; /// Exported typedefs in this namespace; owned.
+	fp.dynarray.DynamicArray!TagEntry tags; /// Exported struct/union/enum tags in this namespace; owned.
+	fp.dynarray.DynamicArray!SymbolEntry symbols; /// Exported non-static symbols in this namespace; owned.
+}
+
 /// Export summary attached to a promoted header entity in the shared ECRS store (`PP-Headers`).
 struct HeaderExports {
 	fp.dynarray.DynamicArray!TypedefEntry typedefs; /// Exported typedefs; owned.
 	fp.dynarray.DynamicArray!TagEntry tags; /// Exported struct/union/enum tags; owned.
 	fp.dynarray.DynamicArray!SymbolEntry symbols; /// Exported functions, extern globals, enums, and promoted constants; owned.
 	fp.dynarray.DynamicArray!PromotedExport promotedExports; /// Promoted Tier 1–4 DOIR exports for on-disk cache replay; owned.
+	fp.dynarray.DynamicArray!ExportedNamespace namespaces; /// Exported user-defined Creek namespaces and their contents; owned.
 }
 
 /// Cached `(recordId, fieldIndex) -> std.meta.entity` DOIR binding name.
@@ -393,12 +404,84 @@ bool initializeEmitState(ref EmitState state, ref ecrs.context.Context store, re
 	doirNs.name = cast(fp.string.String) doirName.get;
 	doirNs.fullPath = cast(fp.string.String) doirFull.get;
 	doirNs.isDoirPassthrough = true;
-	if (!fp.dynarray.pushBack(state.namespaces, rootNs) || !fp.dynarray.pushBack(state.namespaces, doirNs) || !pushScope(state)) {
+	if (!fp.dynarray.pushBack(state.namespaces, rootNs) || !fp.dynarray.pushBack(state.namespaces, doirNs) || !pushScope(state) || !registerBuiltinCreekNamespaces(state)) {
 		free(state);
 		return false;
 	}
 	assert(validateInvariants(state), "initialized emit state satisfies invariants");
 	return true;
+}
+
+private bool registerBuiltinCreekNamespaces(ref EmitState state) {
+	immutable creekIdx = addBuiltinNamespace(state, 0, "creek", "creek");
+	if (creekIdx == fp.pointer.notFound) return false;
+	immutable targetIdx = addBuiltinNamespace(state, creekIdx, "target", "creek::target");
+	immutable policyIdx = addBuiltinNamespace(state, creekIdx, "attr_policy", "creek::attr_policy");
+	if (targetIdx == fp.pointer.notFound || policyIdx == fp.pointer.notFound) return false;
+	immutable uintId = creek.types.builtinType(*state.types, creek.types.TypeKind.uint_);
+
+	static immutable struct NamedConst { string name; uint value; }
+	static immutable NamedConst[13] targetConsts = [
+		NamedConst("function", cast(uint) creek.types.AttrTarget.function_),
+		NamedConst("type", cast(uint) creek.types.AttrTarget.type_),
+		NamedConst("field", cast(uint) creek.types.AttrTarget.field),
+		NamedConst("enumerator", cast(uint) creek.types.AttrTarget.enumerator),
+		NamedConst("variable", cast(uint) creek.types.AttrTarget.variable),
+		NamedConst("param", cast(uint) creek.types.AttrTarget.param),
+		NamedConst("type_alias", cast(uint) creek.types.AttrTarget.typeAlias),
+		NamedConst("statement", cast(uint) creek.types.AttrTarget.statement),
+		NamedConst("block", cast(uint) creek.types.AttrTarget.block),
+		NamedConst("ns", cast(uint) creek.types.AttrTarget.ns),
+		NamedConst("test", cast(uint) creek.types.AttrTarget.test),
+		NamedConst("type_use", cast(uint) creek.types.AttrTarget.typeUse),
+		NamedConst("any", cast(uint) creek.types.AttrTarget.any),
+	];
+	foreach (item; targetConsts)
+		if (!addBuiltinUintConst(state, targetIdx, item.name, item.value, uintId)) return false;
+
+	static immutable NamedConst[3] policyConsts = [
+		NamedConst("unique", cast(uint) creek.types.AttrPolicy.unique),
+		NamedConst("last_wins", cast(uint) creek.types.AttrPolicy.lastWins),
+		NamedConst("repeatable", cast(uint) creek.types.AttrPolicy.repeatable),
+	];
+	foreach (item; policyConsts)
+		if (!addBuiltinUintConst(state, policyIdx, item.name, item.value, uintId)) return false;
+	return true;
+}
+
+private size_t addBuiltinNamespace(ref EmitState state, size_t parentIdx, const(char)[] leaf, const(char)[] fullPath) {
+	NamespaceEntry entry;
+	const leafCopy = fp.string.clone(leaf);
+	const fullCopy = fp.string.clone(fullPath);
+	if (leafCopy.isNull || fullCopy.isNull) {
+		if (!leafCopy.isNull) { auto owned = cast(fp.string.String) leafCopy.get; fp.string.free(owned); }
+		if (!fullCopy.isNull) { auto owned = cast(fp.string.String) fullCopy.get; fp.string.free(owned); }
+		return fp.pointer.notFound;
+	}
+	entry.name = cast(fp.string.String) leafCopy.get;
+	entry.fullPath = cast(fp.string.String) fullCopy.get;
+	entry.parentIndex = parentIdx;
+	entry.doirBlock = state.rootBlock.block;
+	immutable index = fp.dynarray.size(state.namespaces);
+	if (!fp.dynarray.pushBack(state.namespaces, entry)) {
+		freeNamespaceEntry(entry);
+		return fp.pointer.notFound;
+	}
+	return index;
+}
+
+private bool addBuiltinUintConst(ref EmitState state, size_t nsIdx, const(char)[] name, uint constantValue, creek.types.TypeId uintId) {
+	SymbolEntry sym;
+	const nameCopy = fp.string.clone(name);
+	if (nameCopy.isNull) return false;
+	sym.name = cast(fp.string.String) nameCopy.get;
+	sym.typeId = uintId;
+	sym.kind = SymbolKind.comptimeConstant;
+	sym.constantValue = cast(long) constantValue;
+	sym.isUnsignedConstant = true;
+	sym.ownerNamespace = nsIdx;
+	sym.doirMaterialized = true;
+	return registerSymbolInto(state, state.namespaces[nsIdx].symbols, sym) !is null;
 }
 
 /// Returns the DOIR `BlockBuilder` receiving top-level declarations for the active namespace (`state.rootBlock` at global root).
@@ -525,6 +608,16 @@ void freeHeaderExports(ref HeaderExports exports) {
 		fp.dynarray.free(item.macroParams);
 	}
 	fp.dynarray.free(exports.promotedExports);
+	foreach (ref nsItem; fp.dynarray.slice(exports.namespaces)) {
+		fp.string.free(nsItem.fullPath);
+		foreach (ref td; fp.dynarray.slice(nsItem.typedefs)) fp.string.free(td.name);
+		fp.dynarray.free(nsItem.typedefs);
+		foreach (ref tg; fp.dynarray.slice(nsItem.tags)) fp.string.free(tg.name);
+		fp.dynarray.free(nsItem.tags);
+		foreach (ref sy; fp.dynarray.slice(nsItem.symbols)) freeSymbolEntry(sy);
+		fp.dynarray.free(nsItem.symbols);
+	}
+	fp.dynarray.free(exports.namespaces);
 	exports = HeaderExports.init;
 }
 
@@ -986,7 +1079,7 @@ bool importHeaderExports(ref EmitState state, ref const HeaderExports exports) {
 		if (!cloneSymbolEntry(item, copy)) return failEmit(state, "out of memory importing header symbol");
 		if (registerSymbol(state, copy) is null) return false;
 	}
-	return true;
+	return importExportedNamespaces(state, fp.dynarray.slice(exports.namespaces), 0);
 }
 
 /// Imports every typedef, tag, and symbol from a promoted header's `HeaderExports` into Creek namespace `targetNs` (`CK-Import`).
@@ -1021,7 +1114,7 @@ bool importHeaderExportsIntoNamespace(ref EmitState state, ref const HeaderExpor
 		if (!cloneSymbolEntry(item, copy)) return failEmit(state, "out of memory importing header symbol into namespace");
 		if (registerSymbolInto(state, nsEntry.symbols, copy) is null) return false;
 	}
-	return true;
+	return importExportedNamespaces(state, fp.dynarray.slice(exports.namespaces), targetNs);
 }
 
 /// Captures all file-scope typedefs, tags, and symbols from `state` into `exports`.
@@ -1066,7 +1159,136 @@ bool captureFileExports(ref const EmitState state, ref HeaderExports exports) {
 			return false;
 		}
 	}
+	return captureNamespaceExports(state, exports);
+}
+
+private bool isBuiltinOrPassthroughNs(ref const EmitState state, size_t nsIndex) {
+	const list = fp.dynarray.slice(state.namespaces);
+	size_t cursor = nsIndex;
+	size_t steps = 0;
+	while (cursor > 0 && cursor < list.length && steps < 64) {
+		if (list[cursor].isDoirPassthrough) return true;
+		if (list[cursor].parentIndex == 0) {
+			const rootName = fp.string.slice(list[cursor].name);
+			return rootName == "creek" || rootName == "doir";
+		}
+		cursor = list[cursor].parentIndex;
+		++steps;
+	}
 	return true;
+}
+
+private bool captureNamespaceExports(ref const EmitState state, ref HeaderExports exports) {
+	const list = fp.dynarray.slice(state.namespaces);
+	foreach (nsIndex; 1 .. list.length) {
+		if (isBuiltinOrPassthroughNs(state, nsIndex)) continue;
+		const nsEntry = &list[nsIndex];
+		if (fp.string.size(nsEntry.fullPath) == 0) continue;
+		ExportedNamespace exported;
+		const pathCopy = fp.string.clone(fp.string.slice(nsEntry.fullPath));
+		if (pathCopy.isNull) return false;
+		exported.fullPath = cast(fp.string.String) pathCopy.get;
+		if (!cloneNamespaceItems(*nsEntry, exported) || !fp.dynarray.pushBack(exports.namespaces, exported)) {
+			freeExportedNamespace(exported);
+			return false;
+		}
+	}
+	return true;
+}
+
+private bool cloneNamespaceItems(ref const NamespaceEntry sourceNs, ref ExportedNamespace output) {
+	foreach (ref item; fp.dynarray.slice(sourceNs.typedefs)) {
+		const copy = fp.string.clone(fp.string.slice(item.name));
+		if (copy.isNull || !fp.dynarray.pushBack(output.typedefs, TypedefEntry(cast(fp.string.String) copy.get, item.typeId, item.qualifiers))) {
+			if (!copy.isNull) { auto owned = cast(fp.string.String) copy.get; fp.string.free(owned); }
+			return false;
+		}
+	}
+	foreach (ref item; fp.dynarray.slice(sourceNs.tags)) {
+		const copy = fp.string.clone(fp.string.slice(item.name));
+		if (copy.isNull || !fp.dynarray.pushBack(output.tags, TagEntry(cast(fp.string.String) copy.get, item.typeId))) {
+			if (!copy.isNull) { auto owned = cast(fp.string.String) copy.get; fp.string.free(owned); }
+			return false;
+		}
+	}
+	foreach (ref item; fp.dynarray.slice(sourceNs.symbols)) {
+		if (item.isStatic) continue;
+		SymbolEntry copy;
+		if (!cloneSymbolEntry(item, copy) || !fp.dynarray.pushBack(output.symbols, copy)) {
+			freeSymbolEntry(copy);
+			return false;
+		}
+	}
+	return true;
+}
+
+private void freeExportedNamespace(ref ExportedNamespace item) {
+	fp.string.free(item.fullPath);
+	foreach (ref td; fp.dynarray.slice(item.typedefs)) fp.string.free(td.name);
+	fp.dynarray.free(item.typedefs);
+	foreach (ref tg; fp.dynarray.slice(item.tags)) fp.string.free(tg.name);
+	fp.dynarray.free(item.tags);
+	foreach (ref sy; fp.dynarray.slice(item.symbols)) freeSymbolEntry(sy);
+	fp.dynarray.free(item.symbols);
+	item = ExportedNamespace.init;
+}
+
+private bool importExportedNamespaces(ref EmitState state, const(ExportedNamespace)[] list, size_t baseNs) {
+	foreach (ref item; list) {
+		immutable destNs = ensureImportedNamespacePath(state, baseNs, fp.string.slice(item.fullPath));
+		if (destNs == fp.pointer.notFound) return false;
+		auto nsEntry = &state.namespaces[destNs];
+		foreach (ref td; fp.dynarray.slice(item.typedefs))
+			if (!registerTypedefInto(state, nsEntry.typedefs, fp.string.slice(td.name), td.typeId, td.qualifiers))
+				return false;
+		foreach (ref tg; fp.dynarray.slice(item.tags))
+			if (!registerTagInto(state, nsEntry.tags, fp.string.slice(tg.name), tg.typeId))
+				return false;
+		foreach (ref sy; fp.dynarray.slice(item.symbols)) {
+			SymbolEntry copy;
+			if (!cloneSymbolEntry(sy, copy)) return failEmit(state, "out of memory importing namespaced header symbol");
+			copy.ownerNamespace = destNs;
+			if (registerSymbolInto(state, nsEntry.symbols, copy) is null) return false;
+		}
+	}
+	return true;
+}
+
+private size_t ensureImportedNamespacePath(ref EmitState state, size_t baseNs, const(char)[] fullPath) {
+	size_t cursor = baseNs;
+	size_t pos = 0;
+	while (pos < fullPath.length) {
+		size_t sepPos = pos;
+		while (sepPos + 1 < fullPath.length && !(fullPath[sepPos] == ':' && fullPath[sepPos + 1] == ':'))
+			++sepPos;
+		immutable end = (sepPos + 1 < fullPath.length && fullPath[sepPos] == ':' && fullPath[sepPos + 1] == ':') ? sepPos : fullPath.length;
+		const segment = fullPath[pos .. end];
+		if (segment.length > 0) {
+			cursor = findOrAddImportedNamespace(state, cursor, segment);
+			if (cursor == fp.pointer.notFound) return fp.pointer.notFound;
+		}
+		pos = end < fullPath.length ? end + 2 : fullPath.length;
+	}
+	return cursor;
+}
+
+private size_t findOrAddImportedNamespace(ref EmitState state, size_t parentIdx, const(char)[] segment) {
+	foreach (index, ref existing; fp.dynarray.slice(state.namespaces)) {
+		if (index != 0 && existing.parentIndex == parentIdx && fp.string.slice(existing.name) == segment)
+			return index;
+	}
+	fp.string.String fullJoined;
+	if (parentIdx == 0) {
+		const copy = fp.string.clone(segment);
+		if (copy.isNull) return fp.pointer.notFound;
+		fullJoined = cast(fp.string.String) copy.get;
+	} else {
+		const joined = fp.string.joined(fp.string.slice(state.namespaces[parentIdx].fullPath), "::", segment);
+		if (joined.isNull) return fp.pointer.notFound;
+		fullJoined = cast(fp.string.String) joined.get;
+	}
+	scope(exit) fp.string.free(fullJoined);
+	return addBuiltinNamespace(state, parentIdx, segment, fp.string.slice(fullJoined));
 }
 
 
@@ -1529,7 +1751,7 @@ doir.core.strings.StringId emitRuntimeString(ref EmitState state, const(char)[] 
 	immutable doir.core.strings.StringId[1] roArgs = [litName];
 	if (doir.core.builders.pushCall(state.rootBlock, slotName, bytePtrType, allocRo, roArgs[]) == ecrs.registry.invalidEntity)
 		return doir.core.strings.refused;
-	if (!state.inFunction) return slotName;
+	if (!state.inFunction || state.emitPureComptime) return slotName;
 	immutable runName = freshName(state, "_rs_");
 	immutable cross = doir.core.strings.intern(*state.strings, "std.comptime_to_runtime");
 	immutable doir.core.strings.StringId[1] crossArgs = [slotName];
@@ -1596,6 +1818,8 @@ doir.core.strings.StringId emitConvert(ref EmitState state, doir.core.strings.St
 		return emitUnaryCall(state, destDoirType, "std.numbers.widen", flag);
 	}
 	if (fromKind == creek.types.TypeKind.pointer && toKind == creek.types.TypeKind.pointer)
+		return emitUnaryCall(state, destDoirType, "std.reinterpret_bits", sourceName);
+	if (fromKind == creek.types.TypeKind.record && toKind == creek.types.TypeKind.record)
 		return emitUnaryCall(state, destDoirType, "std.reinterpret_bits", sourceName);
 	if (fromKind == creek.types.TypeKind.array && toKind == creek.types.TypeKind.pointer)
 		return emitUnaryCall(state, destDoirType, "std.reinterpret_bits", sourceName);
@@ -2591,6 +2815,7 @@ private bool cloneSymbolEntry(ref const SymbolEntry source, ref SymbolEntry dest
 	destination.typeId = source.typeId;
 	destination.constantValue = source.constantValue;
 	destination.kind = source.kind;
+	destination.attrSpec = source.attrSpec;
 	destination.moduleBlock = source.moduleBlock;
 	destination.isUnsignedConstant = source.isUnsignedConstant;
 	destination.isStatic = source.isStatic;

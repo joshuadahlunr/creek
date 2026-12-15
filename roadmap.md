@@ -52,16 +52,17 @@ This roadmap sequences Creek using a walking-skeleton-first strategy: stand up a
 
 ---
 
-## Milestone 3: Creek Language Extensions and Cross-Language DOIR Interop
+## Milestone 3: Creek Language Extensions and Cross-Language DOIR Interop (Complete)
 
-- **Goal:** Layer Creek's structural, cleanup, comptime, namespace, C++ ABI mangling, meta/builder, `language`, and `unittest` extensions thinly onto `doir/creek.doir` and DOIR's own passes, comptime engine, and ABI layer.
+- **Goal:** Layer Creek's structural, cleanup, comptime, namespace, C++ ABI mangling, meta/builder, `language`, `unittest`, and extensible custom-attribute extensions thinly onto `doir/creek.doir` and DOIR's own passes, comptime engine, and ABI layer.
 - **Deliverables:**
   - **Slice 3.1 — Expression Control Flow & Lexical `defer`:** Expression blocks (`CK-Block` -> `std.run_block` + `std.block_result`) with labeled/freestanding block early yield (`blk: { break blk: val; }`), implicit tail return (`CK-TailReturn`), expression `if`/`else` (`CK-If` -> `std.if`), dual-mode expression loops (`CK-LoopCollect` -> `std.for`/`std.while` for fixed `T[N]` and heap `T *` with `creek::loop_size` / `creek::free_loop_result` + `auto` deduction, `CK-LoopBreak` `break expr;` + `else expr`, labeled loops `outer: for/while/do` with `break outer: val;` / `continue outer:;`, `CK-LoopMix`), optional `;` after braced `struct`/`union`/`enum` definitions in Creek mode, and lexical LIFO `defer` (`CK-Defer` -> `std.defer` / `lower_defers`, plus `CK-DeferJump` / `CK-DeferEscape` diagnostics).
   - **Slice 3.2 — Full DOIR `comptime` & Parameterized Functions:** Normal functions with `comptime` parameters (no separate generic syntax, explicit args by default + `auto type T` -> DOIR `deduced type` `D-Deduce`), polymorphic `creek.ops.*` in `doir/creek.doir`, `comptime` vars/functions/blocks, `comptime type` constructors (`TF-Local`/`S-Struct`), and `comptime if`/`for`/`while` (`C-Splice`).
   - **Slice 3.3 — Namespaces, `using`, Generalized C++ ABI Manglers (`DOIR/manglers/`), `[[creek::method]]`, & UFCS:** `namespace a::b` (`R-Merge`), `namespace alias = ...`, `using`, pure-DOIR `DOIR/manglers/mangle.itanium.doir` (SysV) & `DOIR/manglers/mangle.msvc.doir` (Win64) pasted into `DOIR/abis/` (`T-Optional`), `[[creek::method(TYPE)]]`, `[[creek::cxx_class]]`, `[[creek::link_name]]` / `[[creek::unmangled]]`, and general UFCS (`x.f(...)` / `p->f(...)`) in Creek mode.
   - **Slice 3.4 — `doir::` Meta/Builder Passthrough, `language "name" { ... }`, `import`, & `unittest` / `creek test`:** Built-in `doir::` root namespace exposing `std.meta.*`, `std.meta.builder.*`, `std.attributes.*`, `compiler.builder.*`, and `compiler.levels.*`; `language "name" { ... }` / `_Language` (`I-Language`); `import "mod.doir" as ns;`, macro-free `import <stdio.h> as c;`, and `--emit-doir-module`; plus `unittest { ... }` / `unittest "name" { ... }` / `comptime unittest` lowering to DOIR Wave-F-compatible ECRS `unit_test` functions with `creek::expect` / `creek::expect_equal` and `creek test`.
+  - **Slice 3.5 — Extensible Custom Attributes (`CK-Attr`):** Opt-in `[[creek::attribute(targets, policy)]]` with built-in `creek::target::*` and `creek::attr_policy::*` (`unique`, `last_wins`, `repeatable`), three unified forms (Form A Data/Marker `struct`s lowering to `std.meta.attributes.mark`/`set`, Form B Active `comptime void` hooks in pure-SSA comptime mode, Form C `comptime type` `type_use` transformers), `[[creek::ecrs(DoirAttrType, ...)]]` raw DOIR bridge, C23 standard attributes (`nodiscard`, `deprecated`, `maybe_unused`, `noreturn`, `fallthrough`, `unsequenced`, `reproducible`), GNU `__attribute__((...))` normalization (`packed`, `aligned`, `weak`, `visibility`, `section`, `used`, `always_inline`, `noinline`, `constructor`/`destructor`, `alias`), `__has_c_attribute`/`__has_attribute` preprocessor feature-test macros, dedicated unshared parameter entities, and `.creekhdr` namespace + attribute metadata persistence.
 - **Verification:**
-  - End-to-end execution tests for every Creek extension, negative diagnostics for `CK-LoopMix`/`CK-DeferJump`/`CK-DeferEscape`, `g++`/`c++filt` + `clang++ --target=x86_64-pc-windows-msvc`/`llvm-undname` mangling & cross-object C++ ABI parity, `creek test` execution, and `H-Det` (`jit` vs `mizu`) determinism checks.
+  - End-to-end execution tests for every Creek extension (including all 3 `CK-Attr` forms, `.creekhdr` namespace/attribute caching, and 6 `CK-Attr` negative diagnostics), negative diagnostics for `CK-LoopMix`/`CK-LoopEscape`/`CK-DeferJump`/`CK-DeferEscape`, `g++`/`c++filt` + `clang++ --target=x86_64-pc-windows-msvc`/`llvm-undname` mangling & cross-object C++ ABI parity, `creek test` execution, and `H-Det` (`jit` vs `mizu`) determinism checks.
 
 ---
 
@@ -69,7 +70,7 @@ This roadmap sequences Creek using a walking-skeleton-first strategy: stand up a
 
 - **Goal:** Compile real multi-TU C23/Creek projects across DOIR targets with debug info, optimization libraries, incremental queries, and LSP support.
 - **Deliverables:**
-  - Expanded glibc/musl and GNU attribute compatibility (`packed`, `aligned`, `visibility`, `section`, `weak`, `constructor`/`destructor`).
+  - Expanded glibc/musl and GNU attribute codegen/warning passes (`section`, `constructor`/`destructor`, `alias`, `nodiscard`/`deprecated` diagnostics).
   - Integration with DOIR's `std/optimize.doir` passes, `-g` DWARF v4 debug info mapped through `MacroOrigin`, and multi-target emission (Linux x86-64, Mizu, ISO C11, future targets).
   - Integration with DOIR Phase 15.6 `I-Language` (`bind_peg_frontend`), incremental `doir.query` early cutoff, seeded edit simulation, and `creek lsp`.
 - **Verification:**

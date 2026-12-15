@@ -887,7 +887,15 @@ private bool rewriteIfOperators(ref PreprocessContext context, const(char)[] inp
 				return false;
 			continue;
 		}
-		if (ident == "__has_builtin" || ident == "__has_attribute" || ident == "__has_c_attribute") {
+		if (ident == "__has_c_attribute") {
+			if (!rewriteHasAttrOperator(true, input, cursor, output)) return false;
+			continue;
+		}
+		if (ident == "__has_attribute") {
+			if (!rewriteHasAttrOperator(false, input, cursor, output)) return false;
+			continue;
+		}
+		if (ident == "__has_builtin") {
 			if (!skipBalancedCall(input, cursor)) return false;
 			if (!appendByte(output, '0')) return false;
 			continue;
@@ -911,9 +919,63 @@ private bool rewriteDefinedOperator(ref PreprocessContext context, const(char)[]
 		while (cursor < input.length && (input[cursor] == ' ' || input[cursor] == '\t')) ++cursor;
 		if (cursor < input.length && input[cursor] == ')') ++cursor;
 	}
-	immutable builtinOp = name == "__has_include" || name == "__has_include_next" || name == "__has_embed";
+	immutable builtinOp = name == "__has_include" || name == "__has_include_next" || name == "__has_embed"
+		|| name == "__has_c_attribute" || name == "__has_attribute";
 	immutable present = builtinOp || (name.length > 0 && creek.preprocess_macro.queryDefined(context.result.macros, name));
 	return appendByte(output, present ? '1' : '0');
+}
+
+private bool rewriteHasAttrOperator(bool isC23, const(char)[] input, ref size_t cursor, ref fp.string.String output) {
+	while (cursor < input.length && (input[cursor] == ' ' || input[cursor] == '\t')) ++cursor;
+	if (cursor >= input.length || input[cursor] != '(') return appendByte(output, '0');
+	++cursor;
+	immutable start = cursor;
+	size_t depth = 1;
+	while (cursor < input.length && depth > 0) {
+		if (input[cursor] == '(') ++depth;
+		else if (input[cursor] == ')') --depth;
+		if (depth > 0) ++cursor;
+	}
+	const rawToken = trimHorizontal(input[start .. cursor]);
+	if (cursor < input.length && input[cursor] == ')') ++cursor;
+	const valueText = isC23 ? evaluateHasCAttribute(rawToken) : (isSupportedGnuAttrName(stripAttrUnderscores(rawToken)) ? "1" : "0");
+	return fp.string.concatenate(output, valueText);
+}
+
+private const(char)[] evaluateHasCAttribute(const(char)[] token) @safe {
+	if (token.length == 0) return "0";
+	const clean = fp.string.startsWith(token, "::") ? token[2 .. $] : token;
+	if (!fp.string.contains(clean, "::")) {
+		const bare = stripAttrUnderscores(clean);
+		if (bare == "deprecated" || bare == "fallthrough" || bare == "maybe_unused"
+			|| bare == "nodiscard" || bare == "noreturn" || bare == "reproducible" || bare == "unsequenced")
+			return "202311L";
+		return "0";
+	}
+	if (fp.string.startsWith(clean, "creek::")) {
+		const leaf = clean["creek::".length .. $];
+		if (leaf == "attribute" || leaf == "ecrs" || leaf == "method" || leaf == "cxx_class"
+			|| leaf == "link_name" || leaf == "unmangled" || leaf == "export_specialization" || leaf == "instantiate")
+			return "1";
+		return "0";
+	}
+	if (fp.string.startsWith(clean, "gnu::"))
+		return isSupportedGnuAttrName(stripAttrUnderscores(clean["gnu::".length .. $])) ? "1" : "0";
+	return "0";
+}
+
+private const(char)[] stripAttrUnderscores(const(char)[] name) @safe {
+	if (name.length > 4 && name[0] == '_' && name[1] == '_' && name[$ - 1] == '_' && name[$ - 2] == '_')
+		return name[2 .. $ - 2];
+	return name;
+}
+
+private bool isSupportedGnuAttrName(const(char)[] name) @safe {
+	return name == "packed" || name == "aligned" || name == "section" || name == "visibility"
+		|| name == "weak" || name == "always_inline" || name == "noinline" || name == "used"
+		|| name == "constructor" || name == "destructor" || name == "alias"
+		|| name == "noreturn" || name == "deprecated" || name == "unused"
+		|| name == "fallthrough" || name == "warn_unused_result" || name == "pure" || name == "const";
 }
 
 private bool rewriteHasIncludeOperator(ref PreprocessContext context, bool isNext, const(char)[] input, ref size_t cursor, const(char)[] currentFile, size_t searchIndex, ref fp.string.String output) {
@@ -1099,7 +1161,13 @@ private bool handleDefine(ref PreprocessContext context, const(char)[] rest, siz
 	} else {
 		entry.kind = creek.components.source.MacroKind.objectLike;
 	}
-	const bodyCopy = fp.string.clone(trimHorizontal(rest[cursor .. $]));
+	const trimmedBody = trimHorizontal(rest[cursor .. $]);
+	// Preserve Creek's native GNU `__attribute__((...))` syntax against glibc `<sys/cdefs.h>`'s empty fallback macro.
+	if (name == "__attribute__" && entry.kind == creek.components.source.MacroKind.functionLike && trimmedBody.length == 0) {
+		creek.components.source.free(entry);
+		return true;
+	}
+	const bodyCopy = fp.string.clone(trimmedBody);
 	if (bodyCopy.isNull) {
 		creek.components.source.free(entry);
 		return setError(*context.result, lineNumber, "out of memory storing macro body");

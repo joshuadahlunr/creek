@@ -26,7 +26,7 @@ static import fp.string.ascii;
 immutable char[4] headerCacheMagic = "CKHD";
 
 /// Binary container format version for `.creekhdr` files.
-enum uint headerCacheVersion = 1;
+enum uint headerCacheVersion = 3;
 
 /// Maximum serialized type-graph entries accepted from a `.creekhdr` cache file.
 enum uint maxCachedTypes = 65_536;
@@ -429,6 +429,14 @@ private bool buildTypeSubgraph(ref const creek.types.TypeTable types, ref const 
 		if (!markReachableType(types, item.typeId, typeMap, 0)) return false;
 	foreach (ref item; fp.dynarray.slice(exports.promotedExports))
 		if (!markReachableType(types, item.typeId, typeMap, 0)) return false;
+	foreach (ref nsItem; fp.dynarray.slice(exports.namespaces)) {
+		foreach (ref item; fp.dynarray.slice(nsItem.typedefs))
+			if (!markReachableType(types, item.typeId, typeMap, 0)) return false;
+		foreach (ref item; fp.dynarray.slice(nsItem.tags))
+			if (!markReachableType(types, item.typeId, typeMap, 0)) return false;
+		foreach (ref item; fp.dynarray.slice(nsItem.symbols))
+			if (!markReachableType(types, item.typeId, typeMap, 0)) return false;
+	}
 	return true;
 }
 
@@ -470,7 +478,10 @@ private bool writeTypeSubgraph(ref ByteWriter writer, ref const creek.types.Type
 			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) entry.recordKind)
 			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) entry.variadic)
 			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) entry.pointerQuals)
-			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) (entry.recordComplete ? 1 : 0))
+			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) ((entry.recordComplete ? 1 : 0) | (entry.isPacked ? 2 : 0)))
+			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) entry.attrSpec.kind)
+			|| !writeU32(writer, entry.attrSpec.targets)
+			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) entry.attrSpec.policy)
 			|| !writeU32(writer, mapType(typeMap, entry.inner))
 			|| !writeU64(writer, cast(ulong) entry.arraySize)
 			|| !writeU64(writer, cast(ulong) entry.recordAlignBytes)
@@ -496,7 +507,14 @@ private bool writeTypeSubgraph(ref ByteWriter writer, ref const creek.types.Type
 }
 
 private bool writeHeaderExports(ref ByteWriter writer, ref const creek.emit_state.HeaderExports exports, ref const TypeIndexMap typeMap) {
-	const typedefs = fp.dynarray.slice(exports.typedefs);
+	if (!writeTypedefList(writer, fp.dynarray.slice(exports.typedefs), typeMap)) return false;
+	if (!writeTagList(writer, fp.dynarray.slice(exports.tags), typeMap)) return false;
+	if (!writeSymbolList(writer, fp.dynarray.slice(exports.symbols), typeMap)) return false;
+	if (!writePromotedExports(writer, fp.dynarray.slice(exports.promotedExports), typeMap)) return false;
+	return writeExportedNamespaces(writer, fp.dynarray.slice(exports.namespaces), typeMap);
+}
+
+private bool writeTypedefList(ref ByteWriter writer, const(creek.emit_state.TypedefEntry)[] typedefs, ref const TypeIndexMap typeMap) {
 	if (!writeU32(writer, cast(uint) typedefs.length)) return false;
 	foreach (ref item; typedefs) {
 		if (!writeSlice(writer, fp.string.slice(item.name))
@@ -504,13 +522,19 @@ private bool writeHeaderExports(ref ByteWriter writer, ref const creek.emit_stat
 			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) item.qualifiers))
 			return false;
 	}
-	const tags = fp.dynarray.slice(exports.tags);
+	return true;
+}
+
+private bool writeTagList(ref ByteWriter writer, const(creek.emit_state.TagEntry)[] tags, ref const TypeIndexMap typeMap) {
 	if (!writeU32(writer, cast(uint) tags.length)) return false;
 	foreach (ref item; tags) {
 		if (!writeSlice(writer, fp.string.slice(item.name)) || !writeU32(writer, mapType(typeMap, item.typeId)))
 			return false;
 	}
-	const symbols = fp.dynarray.slice(exports.symbols);
+	return true;
+}
+
+private bool writeSymbolList(ref ByteWriter writer, const(creek.emit_state.SymbolEntry)[] symbols, ref const TypeIndexMap typeMap) {
 	if (!writeU32(writer, cast(uint) symbols.length)) return false;
 	foreach (ref sym; symbols) {
 		immutable ubyte flags = cast(ubyte) ((sym.isUnsignedConstant ? 1 : 0) | (sym.isStatic ? 2 : 0)
@@ -520,10 +544,25 @@ private bool writeHeaderExports(ref ByteWriter writer, ref const creek.emit_stat
 			|| !writeU32(writer, mapType(typeMap, sym.typeId))
 			|| !writeU64(writer, cast(ulong) sym.constantValue)
 			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) sym.kind)
-			|| !fp.dynarray.pushBack(writer.bytes, flags))
+			|| !fp.dynarray.pushBack(writer.bytes, flags)
+			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) sym.attrSpec.kind)
+			|| !writeU32(writer, sym.attrSpec.targets)
+			|| !fp.dynarray.pushBack(writer.bytes, cast(ubyte) sym.attrSpec.policy))
 			return false;
 	}
-	return writePromotedExports(writer, fp.dynarray.slice(exports.promotedExports), typeMap);
+	return true;
+}
+
+private bool writeExportedNamespaces(ref ByteWriter writer, const(creek.emit_state.ExportedNamespace)[] namespaces, ref const TypeIndexMap typeMap) {
+	if (!writeU32(writer, cast(uint) namespaces.length)) return false;
+	foreach (ref nsItem; namespaces) {
+		if (!writeSlice(writer, fp.string.slice(nsItem.fullPath))
+			|| !writeTypedefList(writer, fp.dynarray.slice(nsItem.typedefs), typeMap)
+			|| !writeTagList(writer, fp.dynarray.slice(nsItem.tags), typeMap)
+			|| !writeSymbolList(writer, fp.dynarray.slice(nsItem.symbols), typeMap))
+			return false;
+	}
+	return true;
 }
 
 private bool writePromotedExports(ref ByteWriter writer, const(creek.emit_state.PromotedExport)[] promoted, ref const TypeIndexMap typeMap) {
@@ -562,7 +601,9 @@ private struct DecodedType {
 	creek.types.RecordKind recordKind = creek.types.RecordKind.struct_;
 	creek.types.VariadicKind variadic = creek.types.VariadicKind.fixed;
 	creek.types.PointerQualifiers pointerQuals = creek.types.PointerQualifiers.none;
+	creek.types.AttrSpecInfo attrSpec;
 	bool recordComplete = false;
+	bool isPacked = false;
 	uint innerCompact = uint.max;
 	size_t arraySize = 0;
 	size_t recordAlignBytes = 0;
@@ -746,6 +787,9 @@ private bool readOneDecodedType(ref ByteReader reader, ref DecodedType item) {
 	immutable varByte = readByte(reader);
 	immutable qualByte = readByte(reader);
 	immutable completeByte = readByte(reader);
+	immutable attrKindByte = readByte(reader);
+	immutable attrTargetsVal = readU32(reader);
+	immutable attrPolicyByte = readByte(reader);
 	item.innerCompact = readU32(reader);
 	immutable arraySizeValue = readU64(reader);
 	immutable alignBytes = readU64(reader);
@@ -756,7 +800,9 @@ private bool readOneDecodedType(ref ByteReader reader, ref DecodedType item) {
 	item.recordKind = cast(creek.types.RecordKind) recKindByte;
 	item.variadic = cast(creek.types.VariadicKind) varByte;
 	item.pointerQuals = cast(creek.types.PointerQualifiers) qualByte;
-	item.recordComplete = completeByte != 0;
+	item.recordComplete = (completeByte & 1) != 0;
+	item.isPacked = (completeByte & 2) != 0;
+	item.attrSpec = creek.types.AttrSpecInfo(cast(creek.types.AttrDeclKind) attrKindByte, attrTargetsVal, cast(creek.types.AttrPolicy) attrPolicyByte);
 	item.arraySize = cast(size_t) arraySizeValue;
 	item.recordAlignBytes = cast(size_t) alignBytes;
 	foreach (_; 0 .. fieldCount) {
@@ -836,6 +882,10 @@ private bool populateDecodedRecords(ref const fp.dynarray.DynamicArray!DecodedTy
 		}
 		if (item.recordAlignBytes > 0)
 			creek.types.raiseRecordAlignment(targetTypes, recordId, item.recordAlignBytes);
+		if (item.isPacked)
+			creek.types.markRecordPacked(targetTypes, recordId);
+		if (item.attrSpec.kind != creek.types.AttrDeclKind.none)
+			creek.types.setTypeAttrSpec(targetTypes, recordId, item.attrSpec);
 		if (item.recordComplete)
 			creek.types.markRecordComplete(targetTypes, recordId);
 	}
@@ -843,6 +893,14 @@ private bool populateDecodedRecords(ref const fp.dynarray.DynamicArray!DecodedTy
 }
 
 private bool readHeaderExports(ref ByteReader reader, const(creek.types.TypeId)[] compactToTarget, ref creek.emit_state.HeaderExports exports) {
+	if (!readTypedefList(reader, compactToTarget, exports.typedefs)) return false;
+	if (!readTagList(reader, compactToTarget, exports.tags)) return false;
+	if (!readExportedSymbols(reader, compactToTarget, exports.symbols)) return false;
+	if (!readPromotedExports(reader, compactToTarget, exports.promotedExports)) return false;
+	return readExportedNamespaces(reader, compactToTarget, exports.namespaces);
+}
+
+private bool readTypedefList(ref ByteReader reader, const(creek.types.TypeId)[] compactToTarget, ref fp.dynarray.DynamicArray!(creek.emit_state.TypedefEntry) output) {
 	immutable typedefCount = readU32(reader);
 	if (reader.failed || typedefCount > maxCachedTypes) return false;
 	foreach (_; 0 .. typedefCount) {
@@ -854,11 +912,15 @@ private bool readHeaderExports(ref ByteReader reader, const(creek.types.TypeId)[
 			fp.string.free(name);
 			return false;
 		}
-		if (!fp.dynarray.pushBack(exports.typedefs, creek.emit_state.TypedefEntry(name, compactToTarget[typeCompact], cast(creek.types.PointerQualifiers) qualByte))) {
+		if (!fp.dynarray.pushBack(output, creek.emit_state.TypedefEntry(name, compactToTarget[typeCompact], cast(creek.types.PointerQualifiers) qualByte))) {
 			fp.string.free(name);
 			return false;
 		}
 	}
+	return true;
+}
+
+private bool readTagList(ref ByteReader reader, const(creek.types.TypeId)[] compactToTarget, ref fp.dynarray.DynamicArray!(creek.emit_state.TagEntry) output) {
 	immutable tagCount = readU32(reader);
 	if (reader.failed || tagCount > maxCachedTypes) return false;
 	foreach (_; 0 .. tagCount) {
@@ -869,13 +931,35 @@ private bool readHeaderExports(ref ByteReader reader, const(creek.types.TypeId)[
 			fp.string.free(name);
 			return false;
 		}
-		if (!fp.dynarray.pushBack(exports.tags, creek.emit_state.TagEntry(name, compactToTarget[typeCompact]))) {
+		if (!fp.dynarray.pushBack(output, creek.emit_state.TagEntry(name, compactToTarget[typeCompact]))) {
 			fp.string.free(name);
 			return false;
 		}
 	}
-	if (!readExportedSymbols(reader, compactToTarget, exports.symbols)) return false;
-	return readPromotedExports(reader, compactToTarget, exports.promotedExports);
+	return true;
+}
+
+private bool readExportedNamespaces(ref ByteReader reader, const(creek.types.TypeId)[] compactToTarget, ref fp.dynarray.DynamicArray!(creek.emit_state.ExportedNamespace) output) {
+	immutable count = readU32(reader);
+	if (reader.failed || count > maxCachedTypes) return false;
+	foreach (_; 0 .. count) {
+		creek.emit_state.ExportedNamespace nsItem;
+		if (!readString(reader, nsItem.fullPath)
+			|| !readTypedefList(reader, compactToTarget, nsItem.typedefs)
+			|| !readTagList(reader, compactToTarget, nsItem.tags)
+			|| !readExportedSymbols(reader, compactToTarget, nsItem.symbols)
+			|| !fp.dynarray.pushBack(output, nsItem)) {
+			fp.string.free(nsItem.fullPath);
+			foreach (ref td; fp.dynarray.slice(nsItem.typedefs)) fp.string.free(td.name);
+			fp.dynarray.free(nsItem.typedefs);
+			foreach (ref tg; fp.dynarray.slice(nsItem.tags)) fp.string.free(tg.name);
+			fp.dynarray.free(nsItem.tags);
+			foreach (ref sy; fp.dynarray.slice(nsItem.symbols)) creek.emit_state.freeSymbolEntry(sy);
+			fp.dynarray.free(nsItem.symbols);
+			return false;
+		}
+	}
+	return true;
 }
 
 private bool readExportedSymbols(ref ByteReader reader, const(creek.types.TypeId)[] compactToTarget, ref fp.dynarray.DynamicArray!(creek.emit_state.SymbolEntry) output) {
@@ -891,6 +975,9 @@ private bool readExportedSymbols(ref ByteReader reader, const(creek.types.TypeId
 		immutable constBits = readU64(reader);
 		immutable kindByte = readByte(reader);
 		immutable flags = readByte(reader);
+		immutable attrKindByte = readByte(reader);
+		immutable attrTargetsVal = readU32(reader);
+		immutable attrPolicyByte = readByte(reader);
 		if (reader.failed || typeCompact >= compactToTarget.length) {
 			creek.emit_state.freeSymbolEntry(sym);
 			return false;
@@ -898,6 +985,7 @@ private bool readExportedSymbols(ref ByteReader reader, const(creek.types.TypeId
 		sym.typeId = compactToTarget[typeCompact];
 		sym.constantValue = cast(long) constBits;
 		sym.kind = cast(creek.emit_state.SymbolKind) kindByte;
+		sym.attrSpec = creek.types.AttrSpecInfo(cast(creek.types.AttrDeclKind) attrKindByte, attrTargetsVal, cast(creek.types.AttrPolicy) attrPolicyByte);
 		sym.isUnsignedConstant = (flags & 1) != 0;
 		sym.isStatic = (flags & 2) != 0;
 		sym.isVolatile = (flags & 4) != 0;
