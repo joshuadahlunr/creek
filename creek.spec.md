@@ -12,7 +12,7 @@
   - `.c` and `.h` files default to **strict C23 mode** (`--std=c23`).
   - `.ck` and `.hk` files default to **Creek mode** (`--std=creek`).
   - Passing `--std=creek` enables Creek keywords in `.c`/`.h` files; passing `--std=c23` restricts `.ck`/`.hk` files to strict C23 keywords.
-  - Predefined macros: Creek defines `__STDC_VERSION__` as `202311L` in both modes, and defines `__CREEK__` to the compiler version in Creek mode (and `__CREEK_EXTENSIONS__` when underscore aliases are active).
+  - Predefined macros: Creek defines `__STDC_VERSION__` as `202311L`, `__CREEK__` as `1`, and `__CREEK_EXTENSIONS__` as `1` in both modes (since underscore aliases are always active), and defines `__CREEK_DIALECT__` as `1` when Creek dialect mode (`.ck`/`.hk` or `--std=creek`) is active.
 
 ### Keyword Partition
 

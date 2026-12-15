@@ -389,10 +389,12 @@ private bool stripComments(const(char)[] input, ref fp.string.String output) {
 }
 
 private bool populatePredefinedMacros(ref creek.preprocess_macro.MacroTable macros, ref const PreprocessOptions options) {
-	static immutable string[2][39] builtins = [
+	static immutable string[2][41] builtins = [
 		["__STDC__", "1"],
 		["__STDC_HOSTED__", "1"],
 		["__STDC_VERSION__", "202311L"],
+		["__CREEK__", "1"],
+		["__CREEK_EXTENSIONS__", "1"],
 		["__STDC_EMBED_NOT_FOUND__", "0"],
 		["__STDC_EMBED_FOUND__", "1"],
 		["__STDC_EMBED_EMPTY__", "2"],
@@ -434,7 +436,7 @@ private bool populatePredefinedMacros(ref creek.preprocess_macro.MacroTable macr
 		if (!creek.preprocess_macro.defineObject(macros, pair[0], pair[1])) return false;
 	if (!defineBuiltinNumericLimits(macros)) return false;
 	if (options.dialect == creek.driver.Dialect.creek)
-		if (!creek.preprocess_macro.defineObject(macros, "__CREEK__", "1")) return false;
+		if (!creek.preprocess_macro.defineObject(macros, "__CREEK_DIALECT__", "1")) return false;
 	foreach (spec; options.defines)
 		if (!applyCommandLineDefine(macros, spec)) return false;
 	foreach (name; options.undefines)
@@ -1417,4 +1419,36 @@ private bool hasClassicIfndefGuard(const(char)[] text, ref fp.string.String guar
 	assert(detectIncludeGuard("/* header */\n#ifndef MY_H\n#define MY_H 1\n#if 1\nint a;\n#endif\n#endif\n") == IncludeGuardKind.ifndefGuard, "detects nested ifndef guard");
 	assert(detectIncludeGuard("#ifndef PART\n#define PART\n#endif\nint trailing;\n") == IncludeGuardKind.none, "rejects trailing code after guard");
 	assert(detectIncludeGuard("#ifndef A\n#define A\n#else\n#endif\n") == IncludeGuardKind.none, "rejects guard with top-level else");
+}
+
+@system unittest {
+	// `__CREEK__` and `__CREEK_EXTENSIONS__` are predefined in all builds, while `__CREEK_DIALECT__` tracks `--std=creek`.
+	auto store = ecrs.context.create();
+	scope(exit) {
+		creek.components.source.freeAllSourceComponents(store);
+		ecrs.context.free(store);
+	}
+	static immutable string probe =
+		"#if defined(__CREEK__) && defined(__CREEK_EXTENSIONS__)\n" ~
+		"int has_creek = __CREEK__;\n" ~
+		"#endif\n" ~
+		"#ifdef __CREEK_DIALECT__\n" ~
+		"int in_dialect = __CREEK_DIALECT__;\n" ~
+		"#endif\n";
+
+	PreprocessOptions c23Opts;
+	c23Opts.dialect = creek.driver.Dialect.strictC23;
+	auto c23Out = preprocessSource(store, "probe.c", probe, c23Opts);
+	scope(exit) free(c23Out);
+	assert(c23Out.ok, "strict C23 probe preprocesses");
+	assert(fp.string.contains(c23Out.output, "int has_creek = 1;"), "__CREEK__ defined in strict C23 mode");
+	assert(!fp.string.contains(c23Out.output, "in_dialect"), "__CREEK_DIALECT__ omitted in strict C23 mode");
+
+	PreprocessOptions creekOpts;
+	creekOpts.dialect = creek.driver.Dialect.creek;
+	auto creekOut = preprocessSource(store, "probe.ck", probe, creekOpts);
+	scope(exit) free(creekOut);
+	assert(creekOut.ok, "Creek dialect probe preprocesses");
+	assert(fp.string.contains(creekOut.output, "int has_creek = 1;"), "__CREEK__ defined in Creek dialect mode");
+	assert(fp.string.contains(creekOut.output, "int in_dialect = 1;"), "__CREEK_DIALECT__ defined in Creek dialect mode");
 }

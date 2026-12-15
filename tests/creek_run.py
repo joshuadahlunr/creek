@@ -931,13 +931,23 @@ def test_cli_modes(work_dir):
 	"""Exercises `-E`, `-D`, `--syntax`, `--std=c23`, and non-zero failure exit codes."""
 	source_path = work_dir / "cli_case.c"
 	source_path.write_text(
+		"#if !defined(__CREEK__) || !defined(__CREEK_EXTENSIONS__)\n"
+		"#error missing __CREEK__ predefined macro\n"
+		"#endif\n"
 		"int type = ANSWER;\n"
+		"#ifdef __CREEK_DIALECT__\n"
+		"int dialect_flag = __CREEK_DIALECT__;\n"
+		"#endif\n"
 		"int main(void) { return type; }\n",
 		encoding="utf-8",
 	)
 	pre_out = run_checked([str(CREEK), "-E", "-DANSWER=42", str(source_path)], work_dir, "preprocess -E -D").stdout
-	if "int type = 42;" not in pre_out:
+	if "int type = 42;" not in pre_out or "dialect_flag" in pre_out:
 		raise RuntimeError(f"unexpected -E output: {pre_out!r}")
+
+	creek_pre = run_checked([str(CREEK), "-E", "--std=creek", "-DANSWER=42", str(source_path)], work_dir, "preprocess --std=creek").stdout
+	if "int dialect_flag = 1;" not in creek_pre:
+		raise RuntimeError(f"expected __CREEK_DIALECT__ under --std=creek: {creek_pre!r}")
 
 	run_checked([str(CREEK), "--syntax", "--std=c23", "-DANSWER=42", str(source_path)], work_dir, "strict C23 --syntax")
 
