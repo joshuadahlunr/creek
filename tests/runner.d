@@ -4,7 +4,9 @@ module runner;
 
 private alias modules = imported!"std.meta".AliasSeq!(
 	"creek.components.source",
+	"creek.comptime_eval",
 	"creek.driver",
+	"creek.emit_comptime",
 	"creek.emit_expr",
 	"creek.emit_init",
 	"creek.emit_state",

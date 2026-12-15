@@ -46,10 +46,26 @@ enum TypeKind : ubyte {
 	complexDouble, /// `double _Complex` (`creek.types.c_complex_double`)
 	complexLdouble, /// `long double _Complex` (`creek.types.c_complex_ldouble`)
 	vaList, /// `__builtin_va_list` (`creek.types.c_va_list`)
+	type_, /// Creek first-class `type` meta-type (DOIR `type`, comptime-only)
 	pointer, /// `T *`
 	array, /// `T[N]` (or incomplete `T[]` when `arraySize == 0`)
 	record, /// `struct` or `union`
 	function_, /// `(params...) -> returnType`
+	typeParam, /// Unbound comptime type parameter `T` inside a parameterized function
+}
+
+/// Evaluation stage constraint for a DOIR function type (`C-Call`, `C-Specialize`).
+enum FunctionStage : ubyte {
+	dual, /// Callable in both comptime and runtime stages (default for >= 1 non-variadic params).
+	neverComptime, /// Runtime-only (`std.types.never_comptime`: `extern`, variadic, 0-param runtime).
+	alwaysComptime, /// Comptime-only (`std.types.always_comptime`: `comptime` functions).
+}
+
+/// Parameter stage classification for Creek parameterized functions (`C-Specialize`, `D-Deduce`).
+enum ParamStage : ubyte {
+	runtime_, /// Ordinary runtime parameter (`T x`).
+	comptime_, /// Explicit compile-time parameter (`comptime type T`, `comptime int N`).
+	deducedType, /// Deduced compile-time type parameter (`auto type T` -> DOIR `deduced type`).
 }
 
 /// Whether a pointer's pointee carries `volatile` and/or `_Atomic` qualifiers.
@@ -88,6 +104,7 @@ struct CType {
 	TypeKind kind = TypeKind.void_; /// Category of this type.
 	RecordKind recordKind = RecordKind.struct_; /// Struct vs union for `TypeKind.record`.
 	VariadicKind variadic = VariadicKind.fixed; /// Fixed vs variadic for `TypeKind.function_`.
+	FunctionStage fnStage = FunctionStage.neverComptime; /// Comptime/runtime stage for `TypeKind.function_`.
 	PointerQualifiers pointerQuals = PointerQualifiers.none; /// Pointee qualifiers for `TypeKind.pointer`.
 	bool recordComplete = false; /// True once a struct/union definition body has been populated.
 	bool recordEmitting = false; /// True while `emitRecordDoirType` is actively lowering this record's fields.
@@ -95,10 +112,12 @@ struct CType {
 	TypeId inner = invalidType; /// Pointee, element, or function return type.
 	size_t arraySize = 0; /// Element count for `TypeKind.array` (`0` for incomplete).
 	size_t recordAlignBytes = 0; /// Explicit minimum record alignment from `alignas(...)`, or `0` for natural.
-	fp.string.String tagName; /// Optional struct/union tag name; owned.
+	fp.string.String tagName; /// Optional struct/union tag or type-parameter name; owned.
 	fp.string.String doirName; /// DOIR type identifier (e.g. `"creek.types.c_int"` or `"_ct_ptr_5"`); owned.
 	fp.dynarray.DynamicArray!FieldEntry fields; /// Member fields for `TypeKind.record`; owned.
 	fp.dynarray.DynamicArray!TypeId parameters; /// Parameter types for `TypeKind.function_`; owned.
+	fp.dynarray.DynamicArray!ParamStage paramStages; /// Per-parameter stage for parameterized functions; owned.
+	fp.dynarray.DynamicArray!(fp.string.String) paramNames; /// DOIR parameter names for parameterized functions; owned.
 }
 
 /// Arena storing all canonical C23 types for a compilation session.
@@ -129,21 +148,21 @@ struct TypeTable {
 /// ---
 bool initialize(ref TypeTable table) {
 	free(table);
-	static immutable TypeKind[22] kinds = [
+	static immutable TypeKind[23] kinds = [
 		TypeKind.void_, TypeKind.bool_, TypeKind.char_, TypeKind.schar,
 		TypeKind.uchar, TypeKind.short_, TypeKind.ushort_, TypeKind.int_,
 		TypeKind.uint_, TypeKind.long_, TypeKind.ulong_, TypeKind.llong,
 		TypeKind.ullong, TypeKind.int128, TypeKind.uint128, TypeKind.float_,
 		TypeKind.double_, TypeKind.ldouble, TypeKind.complexFloat, TypeKind.complexDouble,
-		TypeKind.complexLdouble, TypeKind.vaList,
+		TypeKind.complexLdouble, TypeKind.vaList, TypeKind.type_,
 	];
-	static immutable string[22] doirNames = [
+	static immutable string[23] doirNames = [
 		"creek.types.c_void", "creek.types.c_bool", "creek.types.c_char", "creek.types.c_schar",
 		"creek.types.c_uchar", "creek.types.c_short", "creek.types.c_ushort", "creek.types.c_int",
 		"creek.types.c_uint", "creek.types.c_long", "creek.types.c_ulong", "creek.types.c_llong",
 		"creek.types.c_ullong", "creek.types.c_i128", "creek.types.c_u128", "creek.types.c_float",
 		"creek.types.c_double", "creek.types.c_ldouble", "creek.types.c_complex_float", "creek.types.c_complex_double",
-		"creek.types.c_complex_ldouble", "creek.types.c_va_list",
+		"creek.types.c_complex_ldouble", "creek.types.c_va_list", "type",
 	];
 	foreach (index; 0 .. kinds.length) {
 		CType entry;
@@ -184,6 +203,10 @@ void free(ref TypeTable table) {
 			fp.string.free(field.name);
 		fp.dynarray.free(entry.fields);
 		fp.dynarray.free(entry.parameters);
+		fp.dynarray.free(entry.paramStages);
+		foreach (ref pname; fp.dynarray.slice(entry.paramNames))
+			fp.string.free(pname);
+		fp.dynarray.free(entry.paramNames);
 	}
 	fp.dynarray.free(table.entries);
 	table = TypeTable.init;
@@ -211,7 +234,7 @@ void free(ref TypeTable table) {
 /// ---
 TypeId builtinType(ref const TypeTable table, TypeKind kind) {
 	assert(table.initialized, "type table must be initialized");
-	assert(cast(size_t) kind < 22, "builtinType requires a scalar TypeKind");
+	assert(cast(size_t) kind < 23, "builtinType requires a scalar TypeKind");
 	return cast(TypeId) kind;
 }
 
@@ -539,6 +562,7 @@ size_t findField(ref const TypeTable table, TypeId recordId, const(char)[] field
 ///   returnType = Return `TypeId`.
 ///   parameters = Parameter `TypeId` slice.
 ///   variadic = Fixed or variadic calling convention.
+///   stage = Function comptime evaluation stage (`dual`, `neverComptime`, or `alwaysComptime`).
 ///
 /// Returns: Canonical `TypeId` for the function type, or `invalidType` on refusal.
 ///
@@ -552,13 +576,17 @@ size_t findField(ref const TypeTable table, TypeId recordId, const(char)[] field
 /// immutable fnType = makeFunction(table, intId, parameterTypes[], VariadicKind.fixed);
 /// assert(typeOf(table, fnType).kind == TypeKind.function_);
 /// ---
-TypeId makeFunction(ref TypeTable table, TypeId returnType, const(TypeId)[] parameters, VariadicKind variadic) {
+TypeId makeFunction(ref TypeTable table, TypeId returnType, const(TypeId)[] parameters, VariadicKind variadic, FunctionStage stage = FunctionStage.dual) {
 	assert(table.initialized, "type table initialized");
 	assert(returnType < fp.dynarray.size(table.entries), "valid return type");
 
+	immutable effectiveStage = (stage == FunctionStage.dual && (variadic == VariadicKind.variadic || parameters.length == 0))
+		? FunctionStage.neverComptime
+		: stage;
 	foreach (index, ref entry; fp.dynarray.slice(table.entries)) {
-		if (entry.kind != TypeKind.function_ || entry.inner != returnType || entry.variadic != variadic)
+		if (entry.kind != TypeKind.function_ || entry.inner != returnType || entry.variadic != variadic || entry.fnStage != effectiveStage)
 			continue;
+		if (fp.dynarray.size(entry.paramStages) != 0) continue;
 		if (fp.dynarray.slice(entry.parameters) == parameters)
 			return cast(TypeId) index;
 	}
@@ -567,6 +595,7 @@ TypeId makeFunction(ref TypeTable table, TypeId returnType, const(TypeId)[] para
 	created.kind = TypeKind.function_;
 	created.inner = returnType;
 	created.variadic = variadic;
+	created.fnStage = effectiveStage;
 	foreach (paramType; parameters) {
 		if (!fp.dynarray.pushBack(created.parameters, paramType)) {
 			fp.dynarray.free(created.parameters);
@@ -579,6 +608,275 @@ TypeId makeFunction(ref TypeTable table, TypeId returnType, const(TypeId)[] para
 		return invalidType;
 	}
 	return id;
+}
+
+/// Returns a function `TypeId` matching `fnType` but with its `fnStage` set to `stage`.
+///
+/// Params:
+///   table = Target type table.
+///   fnType = Existing `TypeKind.function_` type id.
+///   stage = Target `FunctionStage`.
+///
+/// Returns: Function `TypeId` carrying `stage`, or `invalidType` on refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable intId = builtinType(table, TypeKind.int_);
+/// immutable TypeId[1] parameterTypes = [intId];
+/// immutable fnType = makeFunction(table, intId, parameterTypes[], VariadicKind.fixed);
+/// immutable ctFn = withFunctionStage(table, fnType, FunctionStage.alwaysComptime);
+/// assert(typeOf(table, ctFn).fnStage == FunctionStage.alwaysComptime);
+/// ---
+TypeId withFunctionStage(ref TypeTable table, TypeId fnType, FunctionStage stage) {
+	assert(fnType < fp.dynarray.size(table.entries), "valid function type");
+	const info = table.entries[fnType];
+	assert(info.kind == TypeKind.function_, "expected function type");
+	if (info.fnStage == stage) return fnType;
+	if (fp.dynarray.size(info.paramStages) > 0)
+		return makeParameterizedFunction(table, info.inner, fp.dynarray.slice(info.parameters), fp.dynarray.slice(info.paramStages), fp.dynarray.slice(info.paramNames), info.variadic, stage);
+	return makeFunction(table, info.inner, fp.dynarray.slice(info.parameters), info.variadic, stage);
+}
+
+/// Interns a named comptime type parameter placeholder (`T`) for use inside a parameterized Creek function.
+///
+/// Params:
+///   table = Target type table.
+///   paramName = Parameter identifier (e.g. `"T"`).
+///
+/// Returns: Fresh `TypeId` of `TypeKind.typeParam`, or `invalidType` on refusal.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable tp = makeTypeParam(table, "T");
+/// assert(typeOf(table, tp).kind == TypeKind.typeParam);
+/// ---
+TypeId makeTypeParam(ref TypeTable table, const(char)[] paramName) {
+	assert(table.initialized, "type table initialized");
+	assert(paramName.length > 0, "type parameter name non-empty");
+	CType created;
+	created.kind = TypeKind.typeParam;
+	created.doirEmitted = true;
+	const tagCopy = fp.string.clone(paramName);
+	const doirCopy = fp.string.clone(paramName);
+	if (tagCopy.isNull || doirCopy.isNull) {
+		if (!tagCopy.isNull) { auto owned = cast(fp.string.String) tagCopy.get; fp.string.free(owned); }
+		if (!doirCopy.isNull) { auto owned = cast(fp.string.String) doirCopy.get; fp.string.free(owned); }
+		return invalidType;
+	}
+	created.tagName = cast(fp.string.String) tagCopy.get;
+	created.doirName = cast(fp.string.String) doirCopy.get;
+	immutable id = cast(TypeId) fp.dynarray.size(table.entries);
+	if (!fp.dynarray.pushBack(table.entries, created)) {
+		fp.string.free(created.tagName);
+		fp.string.free(created.doirName);
+		return invalidType;
+	}
+	return id;
+}
+
+/// Creates a parameterized Creek function type carrying `comptime` and/or `auto type` parameters (`C-Specialize`, `D-Deduce`).
+///
+/// Params:
+///   table = Target type table.
+///   returnType = Return `TypeId` (may reference `typeParam`).
+///   parameters = Parameter `TypeId` slice.
+///   stages = Parallel `ParamStage` slice for each parameter.
+///   names = Parallel parameter identifier slice.
+///   variadic = Fixed or variadic calling convention.
+///   stage = Function evaluation stage (`dual` or `alwaysComptime`).
+///
+/// Returns: Fresh `TypeId` for the parameterized function type, or `invalidType` on refusal.
+///
+/// Examples:
+/// ---
+/// static import fp.string;
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable tp = makeTypeParam(table, "T");
+/// immutable TypeId[2] paramTypes = [builtinType(table, TypeKind.type_), tp];
+/// immutable ParamStage[2] stages = [ParamStage.comptime_, ParamStage.runtime_];
+/// fp.string.String[2] names;
+/// scope(exit) { fp.string.free(names[0]); fp.string.free(names[1]); }
+/// assert(fp.string.concatenate(names[0], "T"));
+/// assert(fp.string.concatenate(names[1], "x"));
+/// immutable fnType = makeParameterizedFunction(table, tp, paramTypes[], stages[], names[], VariadicKind.fixed, FunctionStage.dual);
+/// assert(isParameterizedFunction(table, fnType));
+/// ---
+TypeId makeParameterizedFunction(ref TypeTable table, TypeId returnType, const(TypeId)[] parameters, const(ParamStage)[] stages, const(fp.string.String)[] names, VariadicKind variadic, FunctionStage stage) {
+	assert(table.initialized, "type table initialized");
+	assert(parameters.length == stages.length, "param stages match param count");
+	CType created;
+	created.kind = TypeKind.function_;
+	created.inner = returnType;
+	created.variadic = variadic;
+	created.fnStage = stage;
+	foreach (index; 0 .. parameters.length) {
+		if (!fp.dynarray.pushBack(created.parameters, parameters[index])
+			|| !fp.dynarray.pushBack(created.paramStages, stages[index])) {
+			freeFunctionArrays(created);
+			return invalidType;
+		}
+		fp.string.String nameCopy;
+		if (index < names.length && fp.string.size(names[index]) > 0) {
+			const cloned = fp.string.clone(fp.string.slice(names[index]));
+			if (cloned.isNull) { freeFunctionArrays(created); return invalidType; }
+			nameCopy = cast(fp.string.String) cloned.get;
+		}
+		if (!fp.dynarray.pushBack(created.paramNames, nameCopy)) {
+			fp.string.free(nameCopy);
+			freeFunctionArrays(created);
+			return invalidType;
+		}
+	}
+	immutable id = cast(TypeId) fp.dynarray.size(table.entries);
+	if (!fp.dynarray.pushBack(table.entries, created)) {
+		freeFunctionArrays(created);
+		return invalidType;
+	}
+	return id;
+}
+
+/// Returns true when `fnType` carries at least one `comptime` or `deducedType` parameter.
+///
+/// Params:
+///   table = Type table.
+///   fnType = Function `TypeId`.
+///
+/// Returns: True if parameterized.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// assert(!isParameterizedFunction(table, builtinType(table, TypeKind.int_)));
+/// ---
+bool isParameterizedFunction(ref const TypeTable table, TypeId fnType) {
+	if (fnType >= fp.dynarray.size(table.entries)) return false;
+	const entry = &table.entries[fnType];
+	if (entry.kind != TypeKind.function_) return false;
+	foreach (stage; fp.dynarray.slice(entry.paramStages))
+		if (stage != ParamStage.runtime_) return true;
+	return false;
+}
+
+// bounded: `64`, checking whether a composite type references any `TypeKind.typeParam`
+/// Returns true if `id` is a `typeParam` or a composite type containing a `typeParam`.
+///
+/// Params:
+///   table = Type table.
+///   id = Canonical type id.
+///   depth = Recursion depth counter.
+///
+/// Returns: True if `id` depends on a type parameter.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable tp = makeTypeParam(table, "T");
+/// assert(containsTypeParam(table, makePointer(table, tp)));
+/// assert(!containsTypeParam(table, builtinType(table, TypeKind.int_)));
+/// ---
+bool containsTypeParam(ref const TypeTable table, TypeId id, size_t depth = 0) {
+	if (depth >= 64 || id >= fp.dynarray.size(table.entries)) return false;
+	const entry = &table.entries[id];
+	if (entry.kind == TypeKind.typeParam) return true;
+	if (entry.kind == TypeKind.pointer || entry.kind == TypeKind.array)
+		return containsTypeParam(table, entry.inner, depth + 1);
+	if (entry.kind == TypeKind.function_) {
+		if (containsTypeParam(table, entry.inner, depth + 1)) return true;
+		foreach (paramType; fp.dynarray.slice(entry.parameters))
+			if (containsTypeParam(table, paramType, depth + 1)) return true;
+	}
+	return false;
+}
+
+// bounded: `64`, substituting concrete `TypeId`s for `TypeKind.typeParam` placeholders
+/// Substitutes any `typeParam` matching `paramNames` inside `id` with its corresponding concrete `TypeId` from `replacements`.
+///
+/// Params:
+///   table = Type table.
+///   id = Potentially parameterized `TypeId`.
+///   paramNames = Type parameter names to replace.
+///   replacements = Concrete replacement `TypeId`s parallel to `paramNames`.
+///   depth = Recursion depth counter.
+///
+/// Returns: Concrete substituted `TypeId`.
+///
+/// Examples:
+/// ---
+/// TypeTable table;
+/// scope(exit) free(table);
+/// assert(initialize(table));
+/// immutable tp = makeTypeParam(table, "T");
+/// immutable intId = builtinType(table, TypeKind.int_);
+/// const(char)[][1] names = ["T"];
+/// immutable TypeId[1] repl = [intId];
+/// assert(substituteTypeParam(table, makePointer(table, tp), names[], repl[]) == makePointer(table, intId));
+/// ---
+TypeId substituteTypeParam(ref TypeTable table, TypeId id, const(char)[][] paramNames, const(TypeId)[] replacements, size_t depth = 0) {
+	if (depth >= 64 || id >= fp.dynarray.size(table.entries)) return id;
+	immutable kind = table.entries[id].kind;
+	if (kind == TypeKind.typeParam) {
+		const name = fp.string.slice(table.entries[id].tagName);
+		foreach (index; 0 .. paramNames.length)
+			if (index < replacements.length && paramNames[index] == name && replacements[index] != invalidType)
+				return replacements[index];
+		return id;
+	}
+	if (kind == TypeKind.pointer) {
+		immutable inner = substituteTypeParam(table, table.entries[id].inner, paramNames, replacements, depth + 1);
+		return inner == table.entries[id].inner ? id : makePointer(table, inner, table.entries[id].pointerQuals);
+	}
+	if (kind == TypeKind.array) {
+		immutable inner = substituteTypeParam(table, table.entries[id].inner, paramNames, replacements, depth + 1);
+		return inner == table.entries[id].inner ? id : makeArray(table, inner, table.entries[id].arraySize);
+	}
+	return id;
+}
+
+/// Returns the `creek.types.ct_*` always-comptime distinct wrapper type name for scalar `kind`, or empty slice if unsupported.
+///
+/// Params:
+///   kind = Scalar `TypeKind` for a `comptime` value parameter.
+///
+/// Returns: DOIR type name string (e.g. `"creek.types.ct_int"`), or `""`.
+///
+/// Examples:
+/// ---
+/// assert(comptimeValueDoirName(TypeKind.int_) == "creek.types.ct_int");
+/// assert(comptimeValueDoirName(TypeKind.double_) == "creek.types.ct_double");
+/// ---
+string comptimeValueDoirName(TypeKind kind) @safe {
+	switch (kind) {
+		case TypeKind.bool_: return "creek.types.ct_bool";
+		case TypeKind.char_: return "creek.types.ct_char";
+		case TypeKind.schar: return "creek.types.ct_schar";
+		case TypeKind.uchar: return "creek.types.ct_uchar";
+		case TypeKind.short_: return "creek.types.ct_short";
+		case TypeKind.ushort_: return "creek.types.ct_ushort";
+		case TypeKind.int_: return "creek.types.ct_int";
+		case TypeKind.uint_: return "creek.types.ct_uint";
+		case TypeKind.long_: return "creek.types.ct_long";
+		case TypeKind.ulong_: return "creek.types.ct_ulong";
+		case TypeKind.llong: return "creek.types.ct_llong";
+		case TypeKind.ullong: return "creek.types.ct_ullong";
+		case TypeKind.int128: return "creek.types.ct_i128";
+		case TypeKind.uint128: return "creek.types.ct_u128";
+		case TypeKind.float_: return "creek.types.ct_float";
+		case TypeKind.double_: return "creek.types.ct_double";
+		case TypeKind.ldouble: return "creek.types.ct_ldouble";
+		default: return "";
+	}
 }
 
 
@@ -687,7 +985,7 @@ TypeId complexElementType(ref const TypeTable table, TypeId complexId) {
 /// ---
 uint scalarBits(TypeKind kind) @safe {
 	final switch (kind) {
-		case TypeKind.void_, TypeKind.array, TypeKind.record, TypeKind.function_, TypeKind.vaList:
+		case TypeKind.void_, TypeKind.array, TypeKind.record, TypeKind.function_, TypeKind.vaList, TypeKind.type_, TypeKind.typeParam:
 			return 0;
 		case TypeKind.bool_, TypeKind.char_, TypeKind.schar, TypeKind.uchar:
 			return 8;
@@ -928,7 +1226,7 @@ size_t typeAlignBytes(ref const TypeTable table, TypeId id, size_t depth = 0) {
 /// ---
 bool validateInvariants(ref const TypeTable table) {
 	if (!table.initialized) return fp.dynarray.size(table.entries) == 0;
-	return fp.dynarray.size(table.entries) >= 22;
+	return fp.dynarray.size(table.entries) >= 23;
 }
 
 
@@ -1180,18 +1478,24 @@ private size_t recordSizeBytes(ref const TypeTable table, TypeId id, size_t dept
 	return (offset + maxAlign - 1) & ~(maxAlign - 1);
 }
 
+private void freeFunctionArrays(ref CType created) {
+	fp.dynarray.free(created.parameters);
+	fp.dynarray.free(created.paramStages);
+	foreach (ref pname; fp.dynarray.slice(created.paramNames))
+		fp.string.free(pname);
+	fp.dynarray.free(created.paramNames);
+}
+
 // bounded: `64`, function signature type nesting
 private doir.core.strings.StringId emitFunctionDoirType(ref TypeTable table, TypeId id, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings, size_t depth) {
-	immutable returnName = ensureDoirType(table, table.entries[id].inner, rootBlock, strings, depth);
+	immutable isParam = isParameterizedFunction(table, id);
+	immutable retContainsTp = isParam && containsTypeParam(table, table.entries[id].inner)
+		&& table.entries[table.entries[id].inner].kind != TypeKind.typeParam;
+	immutable returnName = retContainsTp
+		? doir.core.strings.intern(strings, "_c_ret_t")
+		: ensureDoirType(table, table.entries[id].inner, rootBlock, strings, depth);
 	if (returnName == doir.core.strings.refused) return doir.core.strings.refused;
-	immutable paramCount = fp.dynarray.size(table.entries[id].parameters);
-	fp.dynarray.DynamicArray!(doir.core.strings.StringId) paramTypeIds;
-	scope(exit) fp.dynarray.free(paramTypeIds);
-	foreach (index; 0 .. paramCount) {
-		immutable resolved = ensureDoirType(table, table.entries[id].parameters[index], rootBlock, strings, depth);
-		if (resolved == doir.core.strings.refused || !fp.dynarray.pushBack(paramTypeIds, resolved))
-			return doir.core.strings.refused;
-	}
+
 	auto name = makeSyntheticName(table, "_c_fn_");
 	if (fp.string.size(name) == 0) return doir.core.strings.refused;
 	immutable nameId = doir.core.strings.intern(strings, fp.string.slice(name));
@@ -1201,47 +1505,103 @@ private doir.core.strings.StringId emitFunctionDoirType(ref TypeTable table, Typ
 		fp.string.free(name);
 		return doir.core.strings.refused;
 	}
-	foreach (index; 0 .. paramCount) {
-		fp.string.String paramName;
-		scope(exit) fp.string.free(paramName);
-		if (!fp.string.concatenate(paramName, "_p") || !fp.string.numbers.appendUnsigned(paramName, index)) {
-			fp.string.free(name);
-			return doir.core.strings.refused;
-		}
-		immutable paramNameId = doir.core.strings.intern(strings, fp.string.slice(paramName));
-		if (doir.core.builders.pushParameter(*rootBlock.store, fnEntity, paramNameId, paramTypeIds[index]) == ecrs.registry.invalidEntity) {
+	if (retContainsTp) {
+		immutable deducedId = doir.core.strings.intern(strings, doir.core.components.ast.deducedTypeName);
+		if (doir.core.builders.pushParameter(*rootBlock.store, fnEntity, returnName, deducedId) == ecrs.registry.invalidEntity) {
 			fp.string.free(name);
 			return doir.core.strings.refused;
 		}
 	}
-	if (table.entries[id].variadic == VariadicKind.variadic) {
-		immutable packParam = doir.core.strings.intern(strings, "_va");
-		immutable packType = doir.core.strings.intern(strings, "pack");
-		if (doir.core.builders.pushParameter(*rootBlock.store, fnEntity, packParam, packType) == ecrs.registry.invalidEntity) {
-			fp.string.free(name);
-			return doir.core.strings.refused;
-		}
+	if (!emitFunctionParameters(table, id, fnEntity, isParam, rootBlock, strings, depth)) {
+		fp.string.free(name);
+		return doir.core.strings.refused;
 	}
 	if (!doir.core.builders.setReturnType(*rootBlock.store, fnEntity, returnName)) {
 		fp.string.free(name);
 		return doir.core.strings.refused;
 	}
-	immutable neverComptime = doir.core.strings.intern(strings, "std.types.never_comptime");
-	immutable doir.core.strings.StringId[1] arguments = [nameId];
-	if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, neverComptime, arguments[]) == ecrs.registry.invalidEntity) {
+	if (!emitFunctionModifiers(table, id, nameId, typeId, rootBlock, strings)) {
 		fp.string.free(name);
 		return doir.core.strings.refused;
-	}
-	if (table.entries[id].variadic == VariadicKind.variadic) {
-		immutable runtimeVariadic = doir.core.strings.intern(strings, "std.functions.runtime_variadic");
-		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, runtimeVariadic, arguments[]) == ecrs.registry.invalidEntity) {
-			fp.string.free(name);
-			return doir.core.strings.refused;
-		}
 	}
 	table.entries[id].doirName = name;
 	table.entries[id].doirEmitted = true;
 	return nameId;
+}
+
+// bounded: `64`, emitting DOIR function type parameters (normal, comptime, deduced, and `D-Assert` composite wrappers)
+private bool emitFunctionParameters(ref TypeTable table, TypeId id, ecrs.registry.EntityId fnEntity, bool isParam, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings, size_t depth) {
+	immutable paramCount = fp.dynarray.size(table.entries[id].parameters);
+	immutable deducedId = doir.core.strings.intern(strings, doir.core.components.ast.deducedTypeName);
+	foreach (index; 0 .. paramCount) {
+		immutable paramType = table.entries[id].parameters[index];
+		immutable stage = (isParam && index < fp.dynarray.size(table.entries[id].paramStages))
+			? table.entries[id].paramStages[index]
+			: ParamStage.runtime_;
+		immutable paramNameId = buildDoirParamName(table, id, index, isParam && stage != ParamStage.runtime_, strings);
+		if (paramNameId == doir.core.strings.refused) return false;
+		doir.core.strings.StringId paramTypeId = doir.core.strings.refused;
+		if (stage == ParamStage.deducedType) {
+			paramTypeId = deducedId;
+		} else if (stage == ParamStage.comptime_ && table.entries[paramType].kind == TypeKind.type_) {
+			paramTypeId = doir.core.strings.intern(strings, "type");
+		} else if (stage == ParamStage.comptime_) {
+			const ctName = comptimeValueDoirName(table.entries[paramType].kind);
+			paramTypeId = ctName.length > 0
+				? doir.core.strings.intern(strings, ctName)
+				: ensureDoirType(table, paramType, rootBlock, strings, depth);
+		} else if (isParam && containsTypeParam(table, paramType) && table.entries[paramType].kind != TypeKind.typeParam) {
+			fp.string.String dedName;
+			scope(exit) fp.string.free(dedName);
+			if (!fp.string.concatenate(dedName, "_pt_") || !fp.string.numbers.appendUnsigned(dedName, index)) return false;
+			paramTypeId = doir.core.strings.intern(strings, fp.string.slice(dedName));
+			if (doir.core.builders.pushParameter(*rootBlock.store, fnEntity, paramTypeId, deducedId) == ecrs.registry.invalidEntity)
+				return false;
+		} else {
+			paramTypeId = ensureDoirType(table, paramType, rootBlock, strings, depth);
+		}
+		if (paramTypeId == doir.core.strings.refused
+			|| doir.core.builders.pushParameter(*rootBlock.store, fnEntity, paramNameId, paramTypeId) == ecrs.registry.invalidEntity)
+			return false;
+	}
+	if (table.entries[id].variadic == VariadicKind.variadic) {
+		immutable packParam = doir.core.strings.intern(strings, "_va");
+		immutable packType = doir.core.strings.intern(strings, "pack");
+		if (doir.core.builders.pushParameter(*rootBlock.store, fnEntity, packParam, packType) == ecrs.registry.invalidEntity)
+			return false;
+	}
+	return true;
+}
+
+private doir.core.strings.StringId buildDoirParamName(ref const TypeTable table, TypeId id, size_t index, bool useSourceName, ref doir.core.strings.Strings strings) {
+	if (useSourceName && index < fp.dynarray.size(table.entries[id].paramNames)) {
+		const raw = fp.string.slice(table.entries[id].paramNames[index]);
+		if (raw.length > 0) return doir.core.strings.intern(strings, raw);
+	}
+	fp.string.String paramName;
+	scope(exit) fp.string.free(paramName);
+	if (!fp.string.concatenate(paramName, "_p") || !fp.string.numbers.appendUnsigned(paramName, index))
+		return doir.core.strings.refused;
+	return doir.core.strings.intern(strings, fp.string.slice(paramName));
+}
+
+private bool emitFunctionModifiers(ref const TypeTable table, TypeId id, doir.core.strings.StringId nameId, doir.core.strings.StringId typeId, ref doir.core.builders.BlockBuilder rootBlock, ref doir.core.strings.Strings strings) {
+	immutable doir.core.strings.StringId[1] arguments = [nameId];
+	if (table.entries[id].fnStage == FunctionStage.neverComptime) {
+		immutable neverComptime = doir.core.strings.intern(strings, "std.types.never_comptime");
+		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, neverComptime, arguments[]) == ecrs.registry.invalidEntity)
+			return false;
+	} else if (table.entries[id].fnStage == FunctionStage.alwaysComptime) {
+		immutable alwaysComptime = doir.core.strings.intern(strings, "std.types.always_comptime");
+		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, alwaysComptime, arguments[]) == ecrs.registry.invalidEntity)
+			return false;
+	}
+	if (table.entries[id].variadic == VariadicKind.variadic) {
+		immutable runtimeVariadic = doir.core.strings.intern(strings, "std.functions.runtime_variadic");
+		if (doir.core.builders.pushCall(rootBlock, doir.core.strings.unnamed, typeId, runtimeVariadic, arguments[]) == ecrs.registry.invalidEntity)
+			return false;
+	}
+	return true;
 }
 
 

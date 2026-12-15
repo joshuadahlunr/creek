@@ -13,6 +13,7 @@ static import doir.build;
 static import doir.components.source;
 static import doir.core.builders;
 static import doir.core.components.source;
+static import doir.core.comptime;
 static import doir.core.emission;
 static import doir.core.positions;
 static import doir.core.strings;
@@ -79,6 +80,7 @@ struct CompileOptions {
 	Dialect dialect = Dialect.strictC23; /// Active language dialect.
 	ActionKind action = ActionKind.compileExecutable; /// Compilation pipeline endpoint.
 	HeaderModulePolicy headerModules = HeaderModulePolicy.enabled; /// Opportunistic header promotion switch.
+	doir.core.comptime.ComptimeHost comptimeHost = doir.core.comptime.ComptimeHost.auto_; /// DOIR comptime evaluation host (`auto_`, `jit`, or `mizu`).
 }
 
 /// Outcome and owned outputs of a single Creek compilation.
@@ -227,6 +229,7 @@ CompileResult compileSource(const(char)[] source, ref const CompileOptions optio
 	if (!creek.emit_state.initializeEmitState(state, store, strings, grammar, types, rootBlock, emitMode))
 		return failDriver(outcome, "out of memory initializing emitter state");
 	state.typesBlock = typesBlock;
+	configureEmitComptime(state, options);
 
 	if (!prepareRootPrelude(state, engine, options, outcome))
 		return outcome;
@@ -347,6 +350,7 @@ CompileResult compileFiles(const(char[])[] filePaths, ref const CompileOptions o
 		return failDriver(outcome, "out of memory initializing emitter state");
 	state.typesBlock = typesBlock;
 	state.tuCount = filePaths.length;
+	configureEmitComptime(state, options);
 
 	if (!prepareRootPrelude(state, engine, options, outcome))
 		return outcome;
@@ -527,12 +531,21 @@ private CompileResult runDoirCodegen(ref CompileResult outcome, ref doir.query.Q
 		defaultOut = defaultOutputPath(sourcePath, options.action);
 		outPath = fp.string.slice(defaultOut);
 	}
-	return executeDoirBuild(outcome, engine, strings, subjectFile, preludeDir, options.doirModuleRoot, outPath, options.action);
+	return executeDoirBuild(outcome, engine, strings, subjectFile, preludeDir, options.doirModuleRoot, outPath, options.action, options.comptimeHost);
 }
 
-private CompileResult executeDoirBuild(ref CompileResult outcome, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId subjectFile, const(char)[] preludeDir, const(char)[] moduleRoot, const(char)[] outputPath, ActionKind action) @trusted {
+private void configureEmitComptime(ref creek.emit_state.EmitState state, ref const CompileOptions options) {
+	state.comptimeHost = options.comptimeHost;
+	if (options.doirPreludeDir.length > 0)
+		cast(void) fp.string.concatenate(state.preludeDir, options.doirPreludeDir);
+	if (options.doirModuleRoot.length > 0)
+		cast(void) fp.string.concatenate(state.moduleRoot, options.doirModuleRoot);
+}
+
+private CompileResult executeDoirBuild(ref CompileResult outcome, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId subjectFile, const(char)[] preludeDir, const(char)[] moduleRoot, const(char)[] outputPath, ActionKind action, doir.core.comptime.ComptimeHost comptimeHost) @trusted {
 	doir.build.Build build;
 	scope(exit) doir.build.free(build);
+	build.comptime.host = comptimeHost;
 
 	auto normalizedPrelude = ensureTrailingSlash(preludeDir);
 	scope(exit) fp.string.free(normalizedPrelude);

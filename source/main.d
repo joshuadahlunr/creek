@@ -17,6 +17,7 @@
 module main;
 
 static import creek.driver;
+static import doir.core.comptime;
 static import fp.dynarray;
 static import fp.io;
 static import fp.string;
@@ -39,6 +40,7 @@ private enum usageText =
 	~ "  --std=c23|--std=creek   Select language dialect (default inferred from extension)\n"
 	~ "  --doir-prelude <dir>    Directory containing DOIR's builtin.doir and std/\n"
 	~ "  --module-root <dir>     Optional DOIR .bin.doir and .creekhdr cache directory\n"
+	~ "  --comptime-host=<mode>  Select DOIR comptime host: auto, jit, or mizu\n"
 	~ "  --no-header-modules     Disable opportunistic header-to-DOIR-module promotion\n"
 	~ "  --header-stats          Print header module cache statistics to stderr\n"
 	~ "  -h, --help              Show this help text\n";
@@ -55,6 +57,7 @@ private struct CliArguments {
 	creek.driver.ActionKind action = creek.driver.ActionKind.compileExecutable;
 	creek.driver.Dialect dialect = creek.driver.Dialect.strictC23;
 	creek.driver.HeaderModulePolicy headerModules = creek.driver.HeaderModulePolicy.enabled;
+	doir.core.comptime.ComptimeHost comptimeHost = doir.core.comptime.ComptimeHost.auto_;
 	bool explicitDialect = false;
 	bool headerStats = false;
 	bool showHelp = false;
@@ -176,6 +179,12 @@ private bool handleValueFlag(const(char)[] token, int argc, const(char)** argv, 
 		parsed.doirModuleRoot = token["--module-root=".length .. $];
 		return true;
 	}
+	if (fp.string.startsWith(token, "--comptime-host=")) {
+		return doir.core.comptime.parseComptimeHost(token["--comptime-host=".length .. $], parsed.comptimeHost);
+	}
+	if (token == "--comptime-host" && index + 1 < argc) {
+		return doir.core.comptime.parseComptimeHost(fp.string.slice(argv[++index]), parsed.comptimeHost);
+	}
 	return handleListFlag(token, "-I", argc, argv, index, parsed.includeDirs)
 		|| handleListFlag(token, "-D", argc, argv, index, parsed.defines)
 		|| handleListFlag(token, "-U", argc, argv, index, parsed.undefines)
@@ -197,7 +206,9 @@ private bool handleListFlag(const(char)[] token, const(char)[] prefix, int argc,
 private int runCompilation(const(char)[] executablePath, ref const CliArguments parsed) {
 	fp.string.String preludeOwned;
 	scope(exit) fp.string.free(preludeOwned);
-	if (parsed.action == creek.driver.ActionKind.compileExecutable || parsed.action == creek.driver.ActionKind.compileObject)
+	if (parsed.action == creek.driver.ActionKind.compileExecutable
+		|| parsed.action == creek.driver.ActionKind.compileObject
+		|| parsed.action == creek.driver.ActionKind.emitDoir)
 		preludeOwned = creek.driver.discoverDoirPrelude(executablePath, parsed.doirPreludeDir);
 
 	const inputs = fp.dynarray.slice(parsed.inputPaths);
@@ -213,6 +224,7 @@ private int runCompilation(const(char)[] executablePath, ref const CliArguments 
 	options.dialect = parsed.explicitDialect ? parsed.dialect : creek.driver.dialectForPath(inputs[0]);
 	options.action = parsed.action;
 	options.headerModules = parsed.headerModules;
+	options.comptimeHost = parsed.comptimeHost;
 
 	auto outcome = creek.driver.compileFiles(inputs, options);
 	scope(exit) creek.driver.free(outcome);

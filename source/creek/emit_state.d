@@ -6,6 +6,7 @@ static import creek.types;
 static import doir.core.builders;
 static import doir.core.components.ast;
 static import doir.core.components.source;
+static import doir.core.comptime;
 static import doir.core.limits;
 static import doir.core.parse;
 static import doir.core.positions;
@@ -45,7 +46,10 @@ enum SymbolKind : ubyte {
 	externGlobal, /// External global object (`extern FILE *stdout;`, valueless `pointer(T)`).
 	functionDecl, /// C function prototype or definition.
 	enumConstant, /// Compile-time C enumerator integer constant.
-	comptimeConstant, /// Promoted Tier-1 macro or `constexpr` comptime constant.
+	comptimeConstant, /// Promoted Tier-1 macro, `constexpr`, or `comptime` constant.
+	comptimeParam, /// Unbound `comptime` scalar parameter inside a DOIR-specialized function (`N`).
+	typeParam, /// Unbound `comptime type` / `auto type` parameter inside a DOIR-specialized function (`T`).
+	typeConstructor, /// Creek `comptime type` function constructing concrete types (`Vec(T)`).
 }
 
 /// One typed C23 rvalue or lvalue produced while lowering an expression into DOIR.
@@ -70,10 +74,14 @@ struct SymbolEntry {
 	fp.string.String doirName; /// DOIR binding name (or qualified `creek_mod_*.sym`); owned.
 	creek.types.TypeId typeId = creek.types.invalidType; /// Canonical C23 type of this symbol.
 	long constantValue = 0; /// Integer value for `enumConstant` / `comptimeConstant`.
+	double floatConstantValue = 0.0; /// Floating-point value for `comptimeConstant` when `hasFloatConstant`.
+	creek.types.TypeId comptimeTypeVal = creek.types.invalidType; /// Concrete `TypeId` for `comptime type` aliases.
+	ecrs.registry.EntityId templateNode = ecrs.registry.invalidEntity; /// CST `function_definition` entity for `typeConstructor` functions.
 	SymbolKind kind = SymbolKind.localSlot; /// Storage and linkage category.
 	ecrs.registry.EntityId moduleBlock = ecrs.registry.invalidEntity; /// Owning header DOIR namespace block, or `invalidEntity` for TU root.
 	doir.core.strings.StringId vlaSizeName = doir.core.strings.unnamed; /// Runtime byte-size SSA binding for VLA local arrays.
 	bool isUnsignedConstant = false; /// True when `constantValue` is unsigned.
+	bool hasFloatConstant = false; /// True when `floatConstantValue` holds a folded floating-point comptime value.
 	bool isStatic = false; /// True when declared `static` (internal linkage).
 	bool isDefined = false; /// True once a function body or global definition has been emitted.
 	bool doirMaterialized = false; /// True once its DOIR declaration has been emitted.
@@ -197,6 +205,14 @@ struct SwitchCaseBinding {
 	doir.core.strings.StringId doirLabel = doir.core.strings.unnamed; /// Interned DOIR label name placed at this case.
 }
 
+/// Memoized instantiation of a `comptime type` constructor function (`Vec(int) -> TypeId`, `TF-Local`).
+struct TypeCtorInstance {
+	fp.string.String ctorName; /// Constructor function identifier; owned.
+	fp.dynarray.DynamicArray!(creek.types.TypeId) argTypes; /// Type argument `TypeId`s (`invalidType` for value args); owned.
+	fp.dynarray.DynamicArray!long argValues; /// Integer value arguments parallel to `argTypes`; owned.
+	creek.types.TypeId resultType = creek.types.invalidType; /// Memoized resulting canonical `TypeId`.
+}
+
 /// Active `switch` statement pre-scanned label map.
 struct SwitchFrame {
 	fp.dynarray.DynamicArray!SwitchCaseBinding bindings; /// Case and default label bindings for this switch; owned.
@@ -211,6 +227,7 @@ struct EmitState {
 	const(creek.syntax.grammar.CreekGrammar)* grammar = null; /// Compiled `libparse` grammar; borrowed.
 	creek.types.TypeTable* types = null; /// Session-wide canonical C23 type table; borrowed.
 	ecrs.registry.EntityId cstRoot = ecrs.registry.invalidEntity; /// Active `libparse` CST root entity.
+	ecrs.registry.EntityId activeFunctionEntity = ecrs.registry.invalidEntity; /// Root-level DOIR function block currently under construction.
 	doir.core.builders.BlockBuilder rootBlock; /// TU root block (or header module namespace block).
 	doir.core.builders.BlockBuilder typesBlock; /// Top-level TU root block receiving canonical `_c_*` DOIR types.
 	doir.core.builders.BlockBuilder activeBlock; /// Currently active block receiving statements.
@@ -223,12 +240,16 @@ struct EmitState {
 	fp.dynarray.DynamicArray!(fp.string.String) extraLibraries; /// Extra `-l` dynamic library names (beyond `libc.so.6`); owned.
 	fp.dynarray.DynamicArray!(fp.string.String) definedAcrossUnits; /// External-linkage symbols defined by any TU in a multi-TU link; owned.
 	fp.dynarray.DynamicArray!(fp.string.String) materializedExterns; /// Root-level external symbols already emitted into `rootBlock`; owned.
+	fp.dynarray.DynamicArray!TypeCtorInstance typeCtorInstances; /// Memoized `comptime type` constructor instantiations; owned.
+	fp.string.String preludeDir; /// Discovered DOIR prelude directory for mid-frontend `creek.comptime_eval`; owned.
+	fp.string.String moduleRoot; /// Optional `--module-root` directory forwarded to `creek.comptime_eval`; owned.
 	fp.string.String modulePrefix; /// Qualified DOIR namespace prefix when emitting a promoted header module; owned.
 	fp.string.String errorMessage; /// First lowering error message; owned.
 	creek.types.TypeId currentReturnType = creek.types.invalidType; /// Return type of the function currently being lowered.
 	size_t tuIndex = 0; /// 0-based translation unit index during multi-TU compilation.
 	size_t tuCount = 1; /// Total translation units compiled into `rootBlock`.
 	size_t deferLoopFloor = 0; /// `loopStack` depth upon entering the innermost active `defer` body (`CK-DeferEscape`).
+	size_t comptimeScopeFloor = 0; /// `scopes` depth upon entering `comptime { ... }` / `comptime expr`.
 	uint nextTempId = 1; /// Monotonic counter for generated DOIR temporary names.
 	uint nextScopeId = 1; /// Monotonic counter assigning unique ids to lexical `ScopeFrame`s.
 	uint nextDeferId = 1; /// Monotonic counter assigning unique ids to `defer` bodies.
@@ -236,7 +257,11 @@ struct EmitState {
 	uint nextDynamicLoopId = 1; /// Monotonic counter assigning unique ids to dynamic value-collecting loops.
 	uint activeDynamicLoopId = 0; /// Current dynamic collecting loop id (`0` outside dynamic collecting loops).
 	EmitMode mode = EmitMode.executable; /// Active target artifact mode.
+	doir.core.comptime.ComptimeHost comptimeHost = doir.core.comptime.ComptimeHost.auto_; /// Active DOIR comptime host (`auto_`, `jit`, or `mizu`).
 	bool inFunction = false; /// True while lowering a function body.
+	bool inParameterizedFn = false; /// True while lowering a DOIR-specialized parameterized function body (`C-Specialize`).
+	bool inComptimeExpr = false; /// True while lowering an expression inside a comptime-only context.
+	bool emitPureComptime = false; /// True while emitting pure comptime DOIR values without `std.comptime_to_runtime`.
 	bool blockTerminated = false; /// True after emitting a terminator (`return` / `jump_to`) in the current straight-line run.
 	bool hasLibcHandle = false; /// True once `creek_libc` (`libc.so.6`) has been emitted at root scope.
 	bool sawMain = false; /// True when `main` is defined in the translation unit.
@@ -342,6 +367,14 @@ void free(ref EmitState state) {
 	foreach (ref sym; fp.dynarray.slice(state.materializedExterns))
 		fp.string.free(sym);
 	fp.dynarray.free(state.materializedExterns);
+	foreach (ref inst; fp.dynarray.slice(state.typeCtorInstances)) {
+		fp.string.free(inst.ctorName);
+		fp.dynarray.free(inst.argTypes);
+		fp.dynarray.free(inst.argValues);
+	}
+	fp.dynarray.free(state.typeCtorInstances);
+	fp.string.free(state.preludeDir);
+	fp.string.free(state.moduleRoot);
 	fp.string.free(state.modulePrefix);
 	fp.string.free(state.errorMessage);
 	state = EmitState.init;
@@ -738,6 +771,32 @@ SymbolEntry* lookupSymbol(ref EmitState state, const(char)[] name) {
 			if (fp.string.slice(item.name) == name) return &frame.symbols[symIndex];
 	}
 	return null;
+}
+
+/// Returns the 0-based scope frame depth where `name` is declared, or `fp.pointer.notFound` if undeclared.
+///
+/// Params:
+///   state = Emitter state.
+///   name = Symbol identifier.
+///
+/// Returns: Scope depth index (`0` = file scope), or `fp.pointer.notFound`.
+///
+/// Examples:
+/// ---
+/// static import fp.pointer;
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(pushScope(state));
+/// assert(lookupSymbolScopeDepth(state, "unknown") == fp.pointer.notFound);
+/// ---
+size_t lookupSymbolScopeDepth(ref const EmitState state, const(char)[] name) {
+	immutable depth = fp.dynarray.size(state.scopes);
+	for (size_t index = depth; index > 0; --index) {
+		const frame = &fp.dynarray.slice(state.scopes)[index - 1];
+		foreach (ref item; fp.dynarray.slice(frame.symbols))
+			if (fp.string.slice(item.name) == name) return index - 1;
+	}
+	return fp.pointer.notFound;
 }
 
 /// Imports every typedef, tag, and symbol from a promoted header's `HeaderExports` into `state`'s file scope (deduping identical `extern` symbols).
@@ -1148,6 +1207,7 @@ doir.core.strings.StringId emitRuntimeInteger(ref EmitState state, creek.types.T
 		: doir.core.components.ast.integerConstant(magnitude);
 	if (doir.core.builders.pushConstant(state.activeBlock, compName, doirType, constantValue) == ecrs.registry.invalidEntity)
 		return doir.core.strings.refused;
+	if (state.emitPureComptime) return compName;
 	immutable runName = freshName(state, "_ri_");
 	immutable cross = doir.core.strings.intern(*state.strings, "std.comptime_to_runtime");
 	immutable doir.core.strings.StringId[1] arguments = [compName];
@@ -1197,6 +1257,7 @@ doir.core.strings.StringId emitRuntimeFloat(ref EmitState state, creek.types.Typ
 	immutable rawId = rawLiteral.length > 0 ? doir.core.strings.intern(*state.strings, rawLiteral) : doir.core.strings.unnamed;
 	if (doir.core.builders.pushConstant(state.activeBlock, compName, doirType, doir.core.components.ast.floatConstant(value, rawId)) == ecrs.registry.invalidEntity)
 		return doir.core.strings.refused;
+	if (state.emitPureComptime) return compName;
 	immutable runName = freshName(state, "_rf_");
 	immutable cross = doir.core.strings.intern(*state.strings, "std.comptime_to_runtime");
 	immutable doir.core.strings.StringId[1] arguments = [compName];
@@ -1301,9 +1362,11 @@ doir.core.strings.StringId emitConvert(ref EmitState state, doir.core.strings.St
 	immutable toKind = creek.types.typeOf(*state.types, toType).kind;
 	if (toKind == creek.types.TypeKind.void_) return sourceName;
 
-	immutable destDoirType = creek.types.ensureDoirType(*state.types, toType, state.typesBlock, *state.strings);
+	immutable destDoirType = emitTypeName(state, toType);
 	if (destDoirType == doir.core.strings.refused) return doir.core.strings.refused;
 
+	if (fromKind == creek.types.TypeKind.typeParam || toKind == creek.types.TypeKind.typeParam)
+		return emitUnaryCall(state, destDoirType, "creek.ops.poly_convert", sourceName);
 	if (creek.types.isComplexKind(fromKind) || creek.types.isComplexKind(toKind))
 		return emitComplexConvert(state, sourceName, fromType, toType);
 	if (toKind == creek.types.TypeKind.bool_) {
@@ -1383,11 +1446,88 @@ doir.core.strings.StringId emitToU1(ref EmitState state, doir.core.strings.Strin
 		immutable imBool = emitUnaryCall(state, u1Type, "creek.ops.float_to_u1", imPart);
 		return emitBinaryCall(state, u1Type, "std.logical_or", reBool, imBool);
 	}
+	if (state.emitPureComptime) {
+		if (creek.types.isFloatKind(kind)) {
+			immutable zeroF = emitRuntimeFloat(state, typeId, 0.0);
+			return emitBinaryCall(state, u1Type, "std.float.is_not_equal", sourceName, zeroF);
+		}
+		immutable zeroI = emitRuntimeInteger(state, typeId, 0UL, SignKind.positive);
+		return emitBinaryCall(state, u1Type, "std.integer.is_not_equal", sourceName, zeroI);
+	}
+	if (kind == creek.types.TypeKind.typeParam)
+		return emitUnaryCall(state, u1Type, "creek.ops.poly_to_u1", sourceName);
 	if (kind == creek.types.TypeKind.pointer)
 		return emitUnaryCall(state, u1Type, "creek.ops.ptr_to_u1", sourceName);
 	if (creek.types.isFloatKind(kind))
 		return emitUnaryCall(state, u1Type, "creek.ops.float_to_u1", sourceName);
 	return emitUnaryCall(state, u1Type, "creek.ops.int_to_u1", sourceName);
+}
+
+// bounded: `64`, emitting a DOIR type name either locally (when parameterized over `T`) or at root `typesBlock`
+/// Returns the interned DOIR type name for `typeId`, emitting composite types depending on a `typeParam` into `state.activeBlock` so `T` stays in scope.
+///
+/// Params:
+///   state = Emitter state.
+///   typeId = Canonical C23/Creek type id.
+///   depth = Recursion depth counter.
+///
+/// Returns: Interned DOIR type name, or `doir.core.strings.refused` on failure.
+///
+/// Examples:
+/// ---
+/// static import creek.driver;
+/// static import creek.syntax.grammar;
+/// static import creek.types;
+/// static import doir.core.builders;
+/// static import doir.core.strings;
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// doir.core.strings.Strings strings;
+/// scope(exit) doir.core.strings.free(strings);
+/// creek.syntax.grammar.CreekGrammar grammar;
+/// scope(exit) creek.syntax.grammar.free(grammar);
+/// assert(creek.syntax.grammar.loadGrammar(grammar, creek.driver.Dialect.creek));
+/// creek.types.TypeTable types;
+/// scope(exit) creek.types.free(types);
+/// assert(creek.types.initialize(types));
+/// auto root = doir.core.builders.createRoot(store);
+/// EmitState state;
+/// scope(exit) free(state);
+/// assert(initializeEmitState(state, store, strings, grammar, types, root, EmitMode.executable));
+/// assert(emitTypeName(state, creek.types.builtinType(types, creek.types.TypeKind.int_)) != doir.core.strings.refused);
+/// ---
+doir.core.strings.StringId emitTypeName(ref EmitState state, creek.types.TypeId typeId, size_t depth = 0) {
+	if (depth >= 64) return doir.core.strings.refused;
+	if (!creek.types.containsTypeParam(*state.types, typeId))
+		return creek.types.ensureDoirType(*state.types, typeId, state.typesBlock, *state.strings);
+	const entry = &creek.types.typeOf(*state.types, typeId);
+	if (entry.kind == creek.types.TypeKind.typeParam)
+		return doir.core.strings.intern(*state.strings, fp.string.slice(entry.doirName));
+	immutable typeKeyword = doir.core.strings.intern(*state.strings, "type");
+	if (entry.kind == creek.types.TypeKind.pointer) {
+		immutable innerName = emitTypeName(state, entry.inner, depth + 1);
+		if (innerName == doir.core.strings.refused) return doir.core.strings.refused;
+		immutable localName = freshName(state, "_tp_ptr_");
+		immutable doir.core.strings.StringId[1] arguments = [innerName];
+		if (doir.core.builders.pushCall(state.activeBlock, localName, typeKeyword, doir.core.strings.intern(*state.strings, "std.types.pointer"), arguments[]) == ecrs.registry.invalidEntity)
+			return doir.core.strings.refused;
+		return localName;
+	}
+	if (entry.kind == creek.types.TypeKind.array) {
+		immutable innerName = emitTypeName(state, entry.inner, depth + 1);
+		if (innerName == doir.core.strings.refused) return doir.core.strings.refused;
+		immutable lenConst = freshName(state, "_tp_len_");
+		immutable ptrSized = doir.core.strings.intern(*state.strings, "std.pointer_sized");
+		if (doir.core.builders.pushConstant(state.activeBlock, lenConst, ptrSized, doir.core.components.ast.integerConstant(cast(ulong) entry.arraySize)) == ecrs.registry.invalidEntity)
+			return doir.core.strings.refused;
+		immutable localName = freshName(state, "_tp_arr_");
+		immutable doir.core.strings.StringId[2] arguments = [innerName, lenConst];
+		if (doir.core.builders.pushCall(state.activeBlock, localName, typeKeyword, doir.core.strings.intern(*state.strings, "std.types.array"), arguments[]) == ecrs.registry.invalidEntity)
+			return doir.core.strings.refused;
+		return localName;
+	}
+	return creek.types.ensureDoirType(*state.types, typeId, state.typesBlock, *state.strings);
 }
 
 /// Ensures a `std.meta.entity_of(RecordType.fieldName)` declaration exists at root scope for `(recordId, fieldIndex)`.

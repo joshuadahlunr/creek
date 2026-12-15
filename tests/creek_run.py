@@ -58,7 +58,7 @@ def find_c_compiler():
 
 def parse_directives(source_path):
 	"""Reads leading `// key: value` test metadata directives from `source_path`."""
-	directives = {"expect": [], "error": [], "parity": None, "flags": []}
+	directives = {"expect": [], "error": [], "parity": None, "flags": [], "hdet": False}
 	for raw_line in source_path.read_text(encoding="utf-8").splitlines():
 		stripped = raw_line.strip()
 		if not stripped.startswith("//"):
@@ -72,6 +72,8 @@ def parse_directives(source_path):
 			directives["parity"] = body[len("parity:"):].strip()
 		elif body.startswith("flags:"):
 			directives["flags"].extend(shlex.split(body[len("flags:"):].strip()))
+		elif body.startswith("hdet:"):
+			directives["hdet"] = body[len("hdet:"):].strip().lower() in ("1", "true", "yes")
 	return directives
 
 
@@ -106,6 +108,25 @@ def run_single_file_case(source_path, work_dir, cache_dir):
 		expected = "\n".join(directives["expect"]) + "\n"
 		if output != expected:
 			raise RuntimeError(f"{source_path.name} output mismatch:\n  expected: {expected!r}\n  got:      {output!r}")
+
+	if directives["hdet"]:
+		for host in ("jit", "mizu"):
+			host_bin = work_dir / f"{source_path.parent.name}_{stem}_{host}"
+			host_cmd = [
+				str(CREEK),
+				"--module-root", str(cache_dir),
+				f"--comptime-host={host}",
+				"-I", str(source_path.parent),
+				*directives["flags"],
+				str(source_path),
+				"-o", str(host_bin),
+			]
+			run_checked(host_cmd, source_path.parent, f"compile {source_path.name} ({host})")
+			host_out = run_checked([str(host_bin)], work_dir, f"run {source_path.name} ({host})").stdout
+			if host_out != output:
+				raise RuntimeError(
+					f"{source_path.name} H-Det mismatch ({host} vs default):\n  default: {output!r}\n  {host}: {host_out!r}"
+				)
 
 	parity_std = directives["parity"]
 	if parity_std is not None:

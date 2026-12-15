@@ -114,6 +114,9 @@ struct RuleIds {
 	parse.grammar.RuleId compoundLiteral = parse.grammar.invalidRule; /// `compound_literal` rule id.
 	parse.grammar.RuleId postfixSuffix = parse.grammar.invalidRule; /// `postfix_suffix` rule id.
 	parse.grammar.RuleId argumentExpression = parse.grammar.invalidRule; /// `argument_expression` rule id.
+	parse.grammar.RuleId typeArgument = parse.grammar.invalidRule; /// `type_argument` rule id.
+	parse.grammar.RuleId concreteTypeName = parse.grammar.invalidRule; /// `concrete_type_name` rule id.
+	parse.grammar.RuleId typeCallArgument = parse.grammar.invalidRule; /// `type_call_argument` rule id.
 	parse.grammar.RuleId primaryExpression = parse.grammar.invalidRule; /// `primary_expression` rule id.
 	parse.grammar.RuleId genericSelection = parse.grammar.invalidRule; /// `generic_selection` rule id.
 	parse.grammar.RuleId genericAssociation = parse.grammar.invalidRule; /// `generic_association` rule id.
@@ -129,8 +132,12 @@ struct RuleIds {
 	parse.grammar.RuleId unittestDeclaration = parse.grammar.invalidRule; /// `unittest_declaration` rule id.
 	parse.grammar.RuleId standaloneTypeDefinition = parse.grammar.invalidRule; /// `standalone_type_definition` rule id.
 	parse.grammar.RuleId comptimeTopItem = parse.grammar.invalidRule; /// `comptime_top_item` rule id.
+	parse.grammar.RuleId comptimeIfTop = parse.grammar.invalidRule; /// `comptime_if_top` rule id.
+	parse.grammar.RuleId comptimeLoopTop = parse.grammar.invalidRule; /// `comptime_loop_top` rule id.
+	parse.grammar.RuleId comptimeTopBlock = parse.grammar.invalidRule; /// `comptime_top_block` rule id.
 	parse.grammar.RuleId comptimeStatement = parse.grammar.invalidRule; /// `comptime_statement` rule id.
 	parse.grammar.RuleId comptimeMemberItem = parse.grammar.invalidRule; /// `comptime_member_item` rule id.
+	parse.grammar.RuleId comptimeMemberBlock = parse.grammar.invalidRule; /// `comptime_member_block` rule id.
 	parse.grammar.RuleId typeExpression = parse.grammar.invalidRule; /// `type_expression` rule id.
 	parse.grammar.RuleId attributeSpecifier = parse.grammar.invalidRule; /// `attribute_specifier` rule id.
 	parse.grammar.RuleId qualifiedIdentifier = parse.grammar.invalidRule; /// `qualified_identifier` rule id.
@@ -434,6 +441,9 @@ private void cacheStatementAndExprRuleIds(ref const parse.grammar.CompiledGramma
 	rules.compoundLiteral = parse.grammar.findCompiledRule(compiled, "compound_literal");
 	rules.postfixSuffix = parse.grammar.findCompiledRule(compiled, "postfix_suffix");
 	rules.argumentExpression = parse.grammar.findCompiledRule(compiled, "argument_expression");
+	rules.typeArgument = parse.grammar.findCompiledRule(compiled, "type_argument");
+	rules.concreteTypeName = parse.grammar.findCompiledRule(compiled, "concrete_type_name");
+	rules.typeCallArgument = parse.grammar.findCompiledRule(compiled, "type_call_argument");
 	rules.primaryExpression = parse.grammar.findCompiledRule(compiled, "primary_expression");
 	rules.genericSelection = parse.grammar.findCompiledRule(compiled, "generic_selection");
 	rules.genericAssociation = parse.grammar.findCompiledRule(compiled, "generic_association");
@@ -449,8 +459,12 @@ private void cacheStatementAndExprRuleIds(ref const parse.grammar.CompiledGramma
 	rules.unittestDeclaration = parse.grammar.findCompiledRule(compiled, "unittest_declaration");
 	rules.standaloneTypeDefinition = parse.grammar.findCompiledRule(compiled, "standalone_type_definition");
 	rules.comptimeTopItem = parse.grammar.findCompiledRule(compiled, "comptime_top_item");
+	rules.comptimeIfTop = parse.grammar.findCompiledRule(compiled, "comptime_if_top");
+	rules.comptimeLoopTop = parse.grammar.findCompiledRule(compiled, "comptime_loop_top");
+	rules.comptimeTopBlock = parse.grammar.findCompiledRule(compiled, "comptime_top_block");
 	rules.comptimeStatement = parse.grammar.findCompiledRule(compiled, "comptime_statement");
 	rules.comptimeMemberItem = parse.grammar.findCompiledRule(compiled, "comptime_member_item");
+	rules.comptimeMemberBlock = parse.grammar.findCompiledRule(compiled, "comptime_member_block");
 	rules.typeExpression = parse.grammar.findCompiledRule(compiled, "type_expression");
 	rules.attributeSpecifier = parse.grammar.findCompiledRule(compiled, "attribute_specifier");
 	rules.qualifiedIdentifier = parse.grammar.findCompiledRule(compiled, "qualified_identifier");

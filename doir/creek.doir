@@ -45,6 +45,41 @@ creek : namespace = {
 			im : std.numbers.f80
 		}
 		_ : type = std.types.complex(c_complex_ldouble)
+
+		export ct_bool : type = std.types.distinct_copy(c_bool)
+		_ : type = std.types.always_comptime(ct_bool)
+		export ct_char : type = std.types.distinct_copy(c_char)
+		_ : type = std.types.always_comptime(ct_char)
+		export ct_schar : type = std.types.distinct_copy(c_schar)
+		_ : type = std.types.always_comptime(ct_schar)
+		export ct_uchar : type = std.types.distinct_copy(c_uchar)
+		_ : type = std.types.always_comptime(ct_uchar)
+		export ct_short : type = std.types.distinct_copy(c_short)
+		_ : type = std.types.always_comptime(ct_short)
+		export ct_ushort : type = std.types.distinct_copy(c_ushort)
+		_ : type = std.types.always_comptime(ct_ushort)
+		export ct_int : type = std.types.distinct_copy(c_int)
+		_ : type = std.types.always_comptime(ct_int)
+		export ct_uint : type = std.types.distinct_copy(c_uint)
+		_ : type = std.types.always_comptime(ct_uint)
+		export ct_long : type = std.types.distinct_copy(c_long)
+		_ : type = std.types.always_comptime(ct_long)
+		export ct_ulong : type = std.types.distinct_copy(c_ulong)
+		_ : type = std.types.always_comptime(ct_ulong)
+		export ct_llong : type = std.types.distinct_copy(c_llong)
+		_ : type = std.types.always_comptime(ct_llong)
+		export ct_ullong : type = std.types.distinct_copy(c_ullong)
+		_ : type = std.types.always_comptime(ct_ullong)
+		export ct_i128 : type = std.types.distinct_copy(c_i128)
+		_ : type = std.types.always_comptime(ct_i128)
+		export ct_u128 : type = std.types.distinct_copy(c_u128)
+		_ : type = std.types.always_comptime(ct_u128)
+		export ct_float : type = std.types.distinct_copy(c_float)
+		_ : type = std.types.always_comptime(ct_float)
+		export ct_double : type = std.types.distinct_copy(c_double)
+		_ : type = std.types.always_comptime(ct_double)
+		export ct_ldouble : type = std.types.distinct_copy(c_ldouble)
+		_ : type = std.types.always_comptime(ct_ldouble)
 	}
 
 	export ops : namespace = {
@@ -103,6 +138,338 @@ creek : namespace = {
 		_ : type = std.functions.always_inline(ptr_add_t)
 		export ptr_add : ptr_add_t = {
 			out : Tptr = std.pointers.element_pointer(ptr, delta)
+			_ : _ = std.return(out)
+		}
+
+		poly_bin_t : type = (T: deduced type, a: T, b: T) -> T
+		_ : type = std.functions.always_inline(poly_bin_t)
+		export poly_add : poly_bin_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : T = std.float.add(a, b)
+				_ : _ = std.block_result(r)
+			}
+			i_b : block = {
+				r : T = std.integer.add(a, b)
+				_ : _ = std.block_result(r)
+			}
+			out : T = std.if(is_f, f_b, i_b)
+			_ : _ = std.return(out)
+		}
+		export poly_sub : poly_bin_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : T = std.float.subtract(a, b)
+				_ : _ = std.block_result(r)
+			}
+			i_b : block = {
+				r : T = std.integer.subtract(a, b)
+				_ : _ = std.block_result(r)
+			}
+			out : T = std.if(is_f, f_b, i_b)
+			_ : _ = std.return(out)
+		}
+		export poly_mul : poly_bin_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : T = std.float.multiply(a, b)
+				_ : _ = std.block_result(r)
+			}
+			i_b : block = {
+				r : T = std.integer.multiply(a, b)
+				_ : _ = std.block_result(r)
+			}
+			out : T = std.if(is_f, f_b, i_b)
+			_ : _ = std.return(out)
+		}
+		export poly_div : poly_bin_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : T = std.float.divide(a, b)
+				_ : _ = std.block_result(r)
+			}
+			i_b : block = {
+				r : T = std.integer.divide(a, b)
+				_ : _ = std.block_result(r)
+			}
+			out : T = std.if(is_f, f_b, i_b)
+			_ : _ = std.return(out)
+		}
+		export poly_rem : poly_bin_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : T = std.float.remainder(a, b)
+				_ : _ = std.block_result(r)
+			}
+			i_b : block = {
+				r : T = std.integer.remainder(a, b)
+				_ : _ = std.block_result(r)
+			}
+			out : T = std.if(is_f, f_b, i_b)
+			_ : _ = std.return(out)
+		}
+		export poly_bit_and : poly_bin_t = {
+			out : T = std.bitwise_and(a, b)
+			_ : _ = std.return(out)
+		}
+		export poly_bit_or : poly_bin_t = {
+			out : T = std.bitwise_or(a, b)
+			_ : _ = std.return(out)
+		}
+		export poly_bit_xor : poly_bin_t = {
+			out : T = std.bitwise_xor(a, b)
+			_ : _ = std.return(out)
+		}
+		export poly_shl : poly_bin_t = {
+			out : T = std.shift_left(a, b)
+			_ : _ = std.return(out)
+		}
+		export poly_shr : poly_bin_t = {
+			out : T = std.shift_right(a, b)
+			_ : _ = std.return(out)
+		}
+
+		poly_un_t : type = (T: deduced type, a: T) -> T
+		_ : type = std.functions.always_inline(poly_un_t)
+		export poly_neg : poly_un_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : T = std.float.negate(a)
+				_ : _ = std.block_result(r)
+			}
+			i_b : block = {
+				r : T = std.integer.negate(a)
+				_ : _ = std.block_result(r)
+			}
+			out : T = std.if(is_f, f_b, i_b)
+			_ : _ = std.return(out)
+		}
+		export poly_bit_not : poly_un_t = {
+			out : T = std.bitwise_not(a)
+			_ : _ = std.return(out)
+		}
+
+		poly_cmp_t : type = (T: deduced type, a: T, b: T) -> creek.types.c_int
+		_ : type = std.functions.always_inline(poly_cmp_t)
+		export poly_eq : poly_cmp_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : std.numbers.u1 = std.float.is_equal(a, b)
+				_ : _ = std.block_result(r)
+			}
+			nf_b : block = {
+				is_p : std.numbers.u1 = std.types.is_pointer(T)
+				p_b : block = {
+					ab : std.pointer_sized = std.reinterpret_bits(a)
+					bb : std.pointer_sized = std.reinterpret_bits(b)
+					r : std.numbers.u1 = std.integer.is_equal(ab, bb)
+					_ : _ = std.block_result(r)
+				}
+				i_b : block = {
+					r : std.numbers.u1 = std.integer.is_equal(a, b)
+					_ : _ = std.block_result(r)
+				}
+				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
+				_ : _ = std.block_result(r)
+			}
+			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			out : creek.types.c_int = bool_to_int(flag)
+			_ : _ = std.return(out)
+		}
+		export poly_ne : poly_cmp_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : std.numbers.u1 = std.float.is_not_equal(a, b)
+				_ : _ = std.block_result(r)
+			}
+			nf_b : block = {
+				is_p : std.numbers.u1 = std.types.is_pointer(T)
+				p_b : block = {
+					ab : std.pointer_sized = std.reinterpret_bits(a)
+					bb : std.pointer_sized = std.reinterpret_bits(b)
+					r : std.numbers.u1 = std.integer.is_not_equal(ab, bb)
+					_ : _ = std.block_result(r)
+				}
+				i_b : block = {
+					r : std.numbers.u1 = std.integer.is_not_equal(a, b)
+					_ : _ = std.block_result(r)
+				}
+				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
+				_ : _ = std.block_result(r)
+			}
+			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			out : creek.types.c_int = bool_to_int(flag)
+			_ : _ = std.return(out)
+		}
+		export poly_lt : poly_cmp_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : std.numbers.u1 = std.float.is_less(a, b)
+				_ : _ = std.block_result(r)
+			}
+			nf_b : block = {
+				is_p : std.numbers.u1 = std.types.is_pointer(T)
+				p_b : block = {
+					ab : std.pointer_sized = std.reinterpret_bits(a)
+					bb : std.pointer_sized = std.reinterpret_bits(b)
+					r : std.numbers.u1 = std.integer.is_less(ab, bb)
+					_ : _ = std.block_result(r)
+				}
+				i_b : block = {
+					r : std.numbers.u1 = std.integer.is_less(a, b)
+					_ : _ = std.block_result(r)
+				}
+				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
+				_ : _ = std.block_result(r)
+			}
+			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			out : creek.types.c_int = bool_to_int(flag)
+			_ : _ = std.return(out)
+		}
+		export poly_le : poly_cmp_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : std.numbers.u1 = std.float.is_less_equal(a, b)
+				_ : _ = std.block_result(r)
+			}
+			nf_b : block = {
+				is_p : std.numbers.u1 = std.types.is_pointer(T)
+				p_b : block = {
+					ab : std.pointer_sized = std.reinterpret_bits(a)
+					bb : std.pointer_sized = std.reinterpret_bits(b)
+					r : std.numbers.u1 = std.integer.is_less_equal(ab, bb)
+					_ : _ = std.block_result(r)
+				}
+				i_b : block = {
+					r : std.numbers.u1 = std.integer.is_less_equal(a, b)
+					_ : _ = std.block_result(r)
+				}
+				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
+				_ : _ = std.block_result(r)
+			}
+			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			out : creek.types.c_int = bool_to_int(flag)
+			_ : _ = std.return(out)
+		}
+		export poly_gt : poly_cmp_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : std.numbers.u1 = std.float.is_greater(a, b)
+				_ : _ = std.block_result(r)
+			}
+			nf_b : block = {
+				is_p : std.numbers.u1 = std.types.is_pointer(T)
+				p_b : block = {
+					ab : std.pointer_sized = std.reinterpret_bits(a)
+					bb : std.pointer_sized = std.reinterpret_bits(b)
+					r : std.numbers.u1 = std.integer.is_greater(ab, bb)
+					_ : _ = std.block_result(r)
+				}
+				i_b : block = {
+					r : std.numbers.u1 = std.integer.is_greater(a, b)
+					_ : _ = std.block_result(r)
+				}
+				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
+				_ : _ = std.block_result(r)
+			}
+			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			out : creek.types.c_int = bool_to_int(flag)
+			_ : _ = std.return(out)
+		}
+		export poly_ge : poly_cmp_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : std.numbers.u1 = std.float.is_greater_equal(a, b)
+				_ : _ = std.block_result(r)
+			}
+			nf_b : block = {
+				is_p : std.numbers.u1 = std.types.is_pointer(T)
+				p_b : block = {
+					ab : std.pointer_sized = std.reinterpret_bits(a)
+					bb : std.pointer_sized = std.reinterpret_bits(b)
+					r : std.numbers.u1 = std.integer.is_greater_equal(ab, bb)
+					_ : _ = std.block_result(r)
+				}
+				i_b : block = {
+					r : std.numbers.u1 = std.integer.is_greater_equal(a, b)
+					_ : _ = std.block_result(r)
+				}
+				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
+				_ : _ = std.block_result(r)
+			}
+			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			out : creek.types.c_int = bool_to_int(flag)
+			_ : _ = std.return(out)
+		}
+
+		poly_to_u1_t : type = (T: deduced type, value: T) -> std.numbers.u1
+		_ : type = std.functions.always_inline(poly_to_u1_t)
+		export poly_to_u1 : poly_to_u1_t = {
+			is_f : std.numbers.u1 = std.numbers.is_float(T)
+			f_b : block = {
+				r : std.numbers.u1 = float_to_u1(value)
+				_ : _ = std.block_result(r)
+			}
+			nf_b : block = {
+				is_p : std.numbers.u1 = std.types.is_pointer(T)
+				p_b : block = {
+					r : std.numbers.u1 = ptr_to_u1(value)
+					_ : _ = std.block_result(r)
+				}
+				i_b : block = {
+					r : std.numbers.u1 = int_to_u1(value)
+					_ : _ = std.block_result(r)
+				}
+				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
+				_ : _ = std.block_result(r)
+			}
+			out : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			_ : _ = std.return(out)
+		}
+
+		poly_convert_t : type = (Tdst: deduced type, Tsrc: deduced type, value: Tsrc) -> Tdst
+		_ : type = std.functions.always_inline(poly_convert_t)
+		export poly_convert : poly_convert_t = {
+			same : std.numbers.u1 = std.types.is_same_type(Tdst, Tsrc)
+			same_b : block = {
+				_ : _ = std.block_result(value)
+			}
+			diff_b : block = {
+				dst_f : std.numbers.u1 = std.numbers.is_float(Tdst)
+				src_f : std.numbers.u1 = std.numbers.is_float(Tsrc)
+				any_f : std.numbers.u1 = std.logical_or(dst_f, src_f)
+				fc_b : block = {
+					r : Tdst = std.numbers.float_convert(value)
+					_ : _ = std.block_result(r)
+				}
+				ic_b : block = {
+					dst_bits : std.pointer_sized = std.types.size_bits(Tdst)
+					src_bits : std.pointer_sized = std.types.size_bits(Tsrc)
+					eq_bits : std.numbers.u1 = std.integer.is_equal(dst_bits, src_bits)
+					eq_b : block = {
+						r : Tdst = std.reinterpret_bits(value)
+						_ : _ = std.block_result(r)
+					}
+					neq_b : block = {
+						wider : std.numbers.u1 = std.integer.is_greater(dst_bits, src_bits)
+						w_b : block = {
+							r : Tdst = std.numbers.widen(value)
+							_ : _ = std.block_result(r)
+						}
+						t_b : block = {
+							r : Tdst = std.numbers.truncate(value)
+							_ : _ = std.block_result(r)
+						}
+						r : Tdst = std.if(wider, w_b, t_b)
+						_ : _ = std.block_result(r)
+					}
+					r : Tdst = std.if(eq_bits, eq_b, neq_b)
+					_ : _ = std.block_result(r)
+				}
+				r : Tdst = std.if(any_f, fc_b, ic_b)
+				_ : _ = std.block_result(r)
+			}
+			out : Tdst = std.if(same, same_b, diff_b)
 			_ : _ = std.return(out)
 		}
 

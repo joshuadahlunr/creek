@@ -90,11 +90,14 @@ comptime_top_item <-
 	/ kw_comptime block_expression
 
 comptime_if_top <-
-	kw_if '(' _ expression ')' _ '{' _ external_declaration* '}' _
-	(kw_else (comptime_if_top / '{' _ external_declaration* '}' _))?
+	kw_if '(' _ expression ')' _ comptime_top_block
+	(kw_else (comptime_if_top / comptime_top_block))?
 
 comptime_loop_top <-
 	(kw_for '(' _ for_header ')' _ / kw_while '(' _ expression ')' _)
+	comptime_top_block
+
+comptime_top_block <-
 	'{' _ external_declaration* '}' _
 
 # =============================================================================
@@ -254,8 +257,11 @@ member_declaration <-
 	/ ';' _
 
 comptime_member_item <-
-	kw_comptime kw_if '(' _ expression ')' _ '{' _ member_declaration* '}' _
-	(kw_else (comptime_member_item / '{' _ member_declaration* '}' _))?
+	kw_comptime kw_if '(' _ expression ')' _ comptime_member_block
+	(kw_else (comptime_member_item / comptime_member_block))?
+
+comptime_member_block <-
+	'{' _ member_declaration* '}' _
 
 specifier_qualifier_list <-
 	(
