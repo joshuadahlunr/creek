@@ -3,10 +3,13 @@
 module creek.components.source;
 
 static import creek.driver;
+static import doir.core.components.source;
+static import doir.core.locations;
 static import ecrs.context;
 static import ecrs.registry;
 static import ecrs.relation;
 static import fp.dynarray;
+static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
 static import std.typecons;
@@ -17,7 +20,7 @@ static import std.typecons;
 // --- public types and constants ----------------------------------------------
 
 /// Maximum macro-expansion parent chain depth followed when resolving a diagnostic origin.
-enum size_t maxOriginChainDepth = 128;
+public alias maxOriginChainDepth = doir.core.components.source.maxOriginChainDepth;
 
 /// Origin kind for a loaded Creek or C23 source file entity.
 enum SourceOriginKind : ubyte {
@@ -57,20 +60,14 @@ struct SourceFileOrigin {
 	SourceOriginKind kind = SourceOriginKind.diskFile; /// Where the source bytes originated.
 }
 
+/// One macro or preprocessing expansion site recorded in the shared ECRS store.
+public alias ExpansionSite = doir.core.components.source.ExpansionSite;
+
 /// One half-open byte range `[expandedStart, expandedEnd)` in a preprocessed buffer mapped back to its original file and optional macro call site.
-struct OriginSpan {
-	size_t expandedStart = 0; /// Inclusive start byte offset in the preprocessed output buffer.
-	size_t expandedEnd = 0; /// Exclusive end byte offset in the preprocessed output buffer.
-	size_t sourceStart = 0; /// Inclusive start byte offset in `fileEntity`'s verbatim text.
-	size_t sourceEnd = 0; /// Exclusive end byte offset in `fileEntity`'s verbatim text.
-	ecrs.registry.EntityId fileEntity = ecrs.registry.invalidEntity; /// Source file entity holding the spelling location.
-	ecrs.registry.EntityId macroCallSite = ecrs.registry.invalidEntity; /// Parent macro expansion site entity, or `invalidEntity`.
-}
+public alias OriginSpan = doir.core.components.source.OriginSpan;
 
 /// Sorted non-overlapping provenance map attached to a preprocessed translation-unit entity.
-struct OriginMap {
-	fp.dynarray.DynamicArray!OriginSpan spans; /// Ordered spans sorted by ascending `expandedStart`.
-}
+public alias OriginMap = doir.core.components.source.OriginMap;
 
 /// One C preprocessor macro definition or `#undef` recorded for replay across promoted header modules (`PP-MacroPromote`).
 struct MacroDefinition {
@@ -80,6 +77,7 @@ struct MacroDefinition {
 	MacroKind kind = MacroKind.objectLike; /// Object-like or function-like macro form.
 	MacroVariadic variadic = MacroVariadic.fixed; /// Whether the macro accepts variadic arguments.
 	MacroAction action = MacroAction.define; /// Define or undefine action.
+	bool fromImportedHeader = false; /// True when replayed from an already-promoted child header module (`PP-MacroPromote`).
 }
 
 /// Snapshot of one external macro inspected by a candidate header during opportunistic promotion (`PP-Headers`).
@@ -119,6 +117,82 @@ struct HeaderDoirRoot {
 /// Relation attached to a translation-unit entity listing every promoted header module entity it imported (`E-Remap`-safe).
 struct ImportedHeaders {
 	mixin ecrs.relation.Relates;
+}
+
+/// Persistent ECRS component attached to a promoted header's DOIR root entity inside `.bin.doir` caches (`PP-Headers`).
+/// Carries the compact encoded header metadata, macro table, type subgraph, and exports natively inside Tier 1 without sidecar files.
+struct HeaderCachePayload {
+	fp.dynarray.DynamicArray!ubyte data; /// Encoded Creek header payload bytes; owned.
+
+	/// Encodes `self` into `output` for ECRS `.bin.doir` Tier-1 persistence.
+	///
+	/// Params:
+	///   self = Source payload component.
+	///   output = Destination byte buffer.
+	///
+	/// Returns: True on success, or false on allocation refusal.
+	///
+	/// Examples:
+	/// ---
+	/// static import fp.dynarray;
+	/// HeaderCachePayload payload;
+	/// scope(exit) payload.finalize();
+	/// assert(fp.dynarray.pushBack(payload.data, cast(ubyte) 42));
+	/// fp.dynarray.DynamicArray!ubyte encoded;
+	/// scope(exit) fp.dynarray.free(encoded);
+	/// assert(HeaderCachePayload.serialize(payload, encoded));
+	/// const(ubyte)[] rest = fp.dynarray.slice(encoded);
+	/// HeaderCachePayload decoded;
+	/// scope(exit) decoded.finalize();
+	/// assert(HeaderCachePayload.deserialize(decoded, rest));
+	/// assert(rest.length == 0);
+	/// assert(fp.dynarray.size(decoded.data) == 1);
+	/// assert(decoded.data[0] == 42);
+	/// ---
+	static bool serialize(const ref HeaderCachePayload self, ref fp.dynarray.DynamicArray!ubyte output) @trusted @nogc nothrow {
+		const bytes = fp.dynarray.slice(self.data);
+		immutable ulong count = bytes.length;
+		if (!fp.dynarray.concatenate(output, (cast(const(ubyte)*) &count)[0 .. count.sizeof])) return false;
+		return count == 0 || fp.dynarray.concatenate(output, bytes);
+	}
+
+	/// Decodes `self` from `input`, advancing `input` past the consumed bytes.
+	///
+	/// Params:
+	///   self = Empty payload component to populate.
+	///   input = Input byte slice advanced past the decoded bytes.
+	///
+	/// Returns: True on success, or false if `input` is truncated or allocation fails.
+	///
+	/// Examples:
+	/// ---
+	/// HeaderCachePayload decoded;
+	/// static immutable ubyte[2] bad = [1, 0];
+	/// const(ubyte)[] slice = bad[];
+	/// assert(!HeaderCachePayload.deserialize(decoded, slice));
+	/// ---
+	static bool deserialize(ref HeaderCachePayload self, ref const(ubyte)[] input) @trusted @nogc nothrow {
+		if (input.length < ulong.sizeof) return false;
+		ulong count = 0;
+		fp.lifecycle.copy((cast(ubyte*) &count)[0 .. ulong.sizeof], input[0 .. ulong.sizeof]);
+		auto rest = input[ulong.sizeof .. $];
+		if (rest.length < count) return false;
+		if (count > 0 && !fp.dynarray.concatenate(self.data, rest[0 .. cast(size_t) count])) return false;
+		input = rest[cast(size_t) count .. $];
+		return true;
+	}
+
+	/// Releases heap storage owned by this payload component.
+	///
+	/// Examples:
+	/// ---
+	/// HeaderCachePayload payload;
+	/// payload.finalize();
+	/// assert(payload.data.isNull);
+	/// ---
+	void finalize() @nogc nothrow {
+		fp.dynarray.free(data);
+	}
 }
 
 
@@ -301,6 +375,7 @@ std.typecons.Nullable!MacroDefinition cloneMacro(ref const MacroDefinition sourc
 	copy.kind = source.kind;
 	copy.variadic = source.variadic;
 	copy.action = source.action;
+	copy.fromImportedHeader = source.fromImportedHeader;
 	const nameClone = fp.string.clone(fp.string.slice(source.name));
 	if (nameClone.isNull) {
 		free(copy);
@@ -382,82 +457,11 @@ ecrs.registry.EntityId registerSourceFile(ref ecrs.context.Context store, const(
 	return entity;
 }
 
-/// Appends one monotonic `OriginSpan` to `map`, coalescing adjacent contiguous spans from the same source site.
-/// Returns false on allocation refusal, leaving `map` unchanged.
-///
-/// Params:
-///   map = Target origin map.
-///   span = New span whose `expandedStart` is at least the previous span's `expandedEnd`.
-///
-/// Returns: True on success, or false on allocation refusal.
-///
-/// Examples:
-/// ---
-/// static import ecrs.registry;
-/// OriginMap map;
-/// scope(exit) free(map);
-/// assert(appendOriginSpan(map, OriginSpan(0, 5, 0, 5, ecrs.registry.EntityId(1))));
-/// assert(appendOriginSpan(map, OriginSpan(5, 10, 5, 10, ecrs.registry.EntityId(1))));
-/// assert(lookupOrigin(map, 7).get.sourceStart == 0);
-/// ---
-bool appendOriginSpan(ref OriginMap map, const OriginSpan span) {
-	assert(span.expandedStart <= span.expandedEnd, "expanded span start precedes end");
-	assert(validateInvariants(map), "origin map valid before append");
+/// Appends one monotonic `OriginSpan` to `map`, coalescing adjacent contiguous spans from the same source site (`doir.core.locations.appendOriginSpan`).
+public alias appendOriginSpan = doir.core.locations.appendOriginSpan;
 
-	if (span.expandedStart == span.expandedEnd) return true;
-	immutable count = fp.dynarray.size(map.spans);
-	if (count > 0) {
-		auto previous = &fp.dynarray.slice(map.spans)[count - 1];
-		assert(previous.expandedEnd <= span.expandedStart, "origin spans appended in monotonic order");
-		if (previous.expandedEnd == span.expandedStart
-			&& previous.fileEntity == span.fileEntity
-			&& previous.macroCallSite == span.macroCallSite
-			&& previous.sourceEnd == span.sourceStart) {
-			previous.expandedEnd = span.expandedEnd;
-			previous.sourceEnd = span.sourceEnd;
-			return true;
-		}
-	}
-	immutable pushed = fp.dynarray.pushBack(map.spans, span);
-
-	assert(validateInvariants(map), "origin map valid after append");
-	return pushed;
-}
-
-/// Finds the `OriginSpan` covering `byteOffset` in `map` via binary search.
-///
-/// Params:
-///   map = Origin map to query.
-///   byteOffset = Byte offset in the preprocessed output buffer.
-///
-/// Returns: Matching `OriginSpan`, or empty `Nullable` if `byteOffset` is uncovered.
-///
-/// Examples:
-/// ---
-/// static import ecrs.registry;
-/// OriginMap map;
-/// scope(exit) free(map);
-/// assert(appendOriginSpan(map, OriginSpan(0, 4, 10, 14, ecrs.registry.EntityId(2))));
-/// assert(lookupOrigin(map, 2).get.sourceStart == 10);
-/// assert(lookupOrigin(map, 9).isNull);
-/// ---
-std.typecons.Nullable!OriginSpan lookupOrigin(ref const OriginMap map, size_t byteOffset) {
-	assert(validateInvariants(map), "origin map valid before lookup");
-
-	const spans = fp.dynarray.slice(map.spans);
-	size_t low = 0;
-	size_t high = spans.length;
-	while (low < high) {
-		immutable middle = low + (high - low) / 2;
-		if (byteOffset < spans[middle].expandedStart)
-			high = middle;
-		else if (byteOffset >= spans[middle].expandedEnd)
-			low = middle + 1;
-		else
-			return typeof(return)(spans[middle]);
-	}
-	return typeof(return).init;
-}
+/// Finds the `OriginSpan` covering `byteOffset` in `map` via binary search (`doir.core.locations.lookupOrigin`).
+public alias lookupOrigin = doir.core.locations.lookupOrigin;
 
 /// Computes a deterministic 64-bit FNV-1a fingerprint over `queried`.
 ///
@@ -482,6 +486,7 @@ ulong hashQueriedMacros(const(QueriedMacro)[] queried) {
 	return hash;
 }
 
+// wrapper: OriginMap overload of creek.components.source.validateInvariants
 /// Checks ordering and non-overlap invariants on `map`.
 ///
 /// Params:
@@ -495,14 +500,7 @@ ulong hashQueriedMacros(const(QueriedMacro)[] queried) {
 /// assert(validateInvariants(map));
 /// ---
 bool validateInvariants(ref const OriginMap map) {
-	const spans = fp.dynarray.slice(map.spans);
-	size_t previousEnd = 0;
-	foreach (ref span; spans) {
-		if (span.expandedStart >= span.expandedEnd) return false;
-		if (span.expandedStart < previousEnd) return false;
-		previousEnd = span.expandedEnd;
-	}
-	return true;
+	return doir.core.locations.validateOriginMap(map);
 }
 
 /// Checks structural invariants on `macros`.

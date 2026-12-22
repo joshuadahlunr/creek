@@ -1,5 +1,5 @@
 /// Opportunistic in-memory and on-disk Header-to-DOIR-Module promotion and Tier 1–4 automatic macro promotion (`PP-Headers`, `PP-MacroPromote`).
-/// Guarded top-level `#include`s are parsed once into a `creek_mod_*` DOIR namespace inside the shared `ecrs.context.Context`, keyed by `(canonicalPath, dialect, queriedExternalMacros)`, with optional `.creekhdr` persistence under `--module-root` and transparent textual fallback for fragment headers.
+/// Guarded top-level `#include`s are parsed once into a `creek_mod_*` DOIR namespace inside the shared `ecrs.context.Context`, keyed by `(canonicalPath, dialect, queriedExternalMacros)`, with optional pure-ECRS `.bin.doir` persistence under `--module-root` and transparent textual fallback for fragment headers.
 module creek.headers;
 
 static import creek.components.source;
@@ -8,7 +8,7 @@ static import creek.emit_expr;
 static import creek.emit_state;
 static import creek.emit_stmt;
 static import creek.emit_types;
-static import creek.header_cache;
+static import creek.header_codec;
 static import creek.preprocess;
 static import creek.preprocess_macro;
 static import creek.syntax.grammar;
@@ -33,22 +33,32 @@ static import parse.cst;
 /// Maximum recursive header-module promotion depth permitted (`PP-Limits`).
 enum size_t maxHeaderPromotionDepth = 32;
 
+/// Negative cache record remembering a header that fell back to textual `#include` under a specific external macro environment (`PP-Headers`).
+private struct FailedHeaderEntry {
+	fp.string.String canonicalPath; /// Normalized header path; owned.
+	creek.driver.Dialect dialect = creek.driver.Dialect.strictC23; /// Header dialect attempted.
+	fp.dynarray.DynamicArray!(creek.components.source.QueriedMacro) queriedExternalMacros; /// External macro dependencies consulted before fallback; owned.
+}
+
 /// Session-wide cache of promoted header DOIR modules living inside the shared ECRS store.
 /// Release with `scope(exit) free(cache)`.
 struct HeaderModuleCache {
 	ecrs.context.Context* store = null; /// Shared ECRS context holding CSTs, header metadata, and DOIR IR; borrowed.
 	doir.core.strings.Strings* strings = null; /// Shared DOIR string interner; borrowed.
-	const(creek.syntax.grammar.CreekGrammar)* grammar = null; /// Compiled `libparse` grammar; borrowed.
+	const(creek.syntax.grammar.CreekGrammar)* grammar = null; /// Compiled primary `libparse` grammar; borrowed.
+	const(creek.syntax.grammar.CreekGrammar)* c23Grammar = null; /// Optional strict C23 grammar used for `.h` / `<...>` headers when the caller is `.ck`; borrowed.
 	creek.types.TypeTable* types = null; /// Session-wide canonical C23 type table; borrowed.
 	doir.core.builders.BlockBuilder rootBlock; /// TU DOIR root block where promoted `creek_mod_*` namespaces mount.
 	doir.core.builders.BlockBuilder typesBlock; /// Block receiving canonical `_c_*` type declarations prior to user functions.
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) promotedEntities; /// Cached promoted header entities in `store`; owned.
-	fp.string.String diskCacheDir; /// Optional `<moduleRoot>/_creek_headers` directory for `.creekhdr` files; owned.
+	fp.dynarray.DynamicArray!FailedHeaderEntry failedPromotions; /// Negative cache of headers that fell back to textual `#include`; owned.
+	fp.dynarray.DynamicArray!(fp.string.String) activeCreekModules; /// Canonical paths of `.ck` modules currently being compiled (cycle guard); owned.
+	fp.string.String diskCacheDir; /// Optional `<moduleRoot>/_creek_headers` directory for `.bin.doir` header cache files; owned.
 	creek.emit_state.EmitMode targetMode = creek.emit_state.EmitMode.executable; /// Target compilation mode for header extern bindings.
 	size_t activeDepth = 0; /// Current recursive header promotion nesting depth.
 	uint nextModuleId = 1; /// Monotonic suffix counter ensuring unique DOIR module namespace names.
 	size_t cacheHits = 0; /// Number of `#include`s served directly from cached DOIR header modules.
-	size_t diskCacheHits = 0; /// Number of `#include`s served directly from on-disk `.creekhdr` cache entries.
+	size_t diskCacheHits = 0; /// Number of `#include`s served directly from on-disk `.bin.doir` header cache entries.
 	size_t cacheMisses = 0; /// Number of headers newly promoted into DOIR modules.
 	size_t textualFallbacks = 0; /// Number of guarded headers that fell back to textual `#include`.
 }
@@ -102,7 +112,7 @@ void initializeCache(ref HeaderModuleCache cache, ref ecrs.context.Context store
 	assert(validateInvariants(cache), "initialized header cache satisfies invariants");
 }
 
-/// Configures on-disk `.creekhdr` header caching under `<moduleRoot>/_creek_headers`, or disables it when `moduleRoot` is empty.
+/// Configures on-disk `.bin.doir` header caching under `<moduleRoot>/_creek_headers`, or disables it when `moduleRoot` is empty.
 ///
 /// Params:
 ///   cache = Initialized header cache.
@@ -128,6 +138,135 @@ bool setDiskCacheRoot(ref HeaderModuleCache cache, const(char)[] moduleRoot) {
 	return true;
 }
 
+/// Registers the primary translation unit's canonical path on `cache.activeCreekModules` so circular imports back to the root `.ck` file are detected (`CK-Import`).
+///
+/// Params:
+///   cache = Initialized header module cache.
+///   sourcePath = Path of the active root `.ck` translation unit.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// HeaderModuleCache cache;
+/// scope(exit) free(cache);
+/// assert(registerActiveCreekRoot(cache, "app.ck"));
+/// ---
+bool registerActiveCreekRoot(ref HeaderModuleCache cache, const(char)[] sourcePath) {
+	if (sourcePath.length == 0 || sourcePath[0] == '<') return true;
+	auto normalized = creek.preprocess.normalizeFilePath(sourcePath);
+	if (fp.string.size(normalized) == 0) return false;
+	const normSlice = fp.string.slice(normalized);
+	foreach (ref active; fp.dynarray.slice(cache.activeCreekModules)) {
+		if (fp.string.slice(active) == normSlice) {
+			fp.string.free(normalized);
+			return true;
+		}
+	}
+	if (!fp.dynarray.pushBack(cache.activeCreekModules, normalized)) {
+		fp.string.free(normalized);
+		return false;
+	}
+	return true;
+}
+
+/// Attaches hidden anonymous type namespaces onto `state` for any record or enum types referenced by `exports` that belong to transitively imported `.ck` modules.
+/// This keeps methods callable on returned types from private dependencies without exposing the private dependency's module namespace.
+package bool attachHiddenReferencedTypeNamespaces(ref const HeaderModuleCache cache, ref creek.emit_state.EmitState state, ref const creek.emit_state.HeaderExports exports) @trusted {
+	if (cache.store is null || state.types is null) return true;
+	fp.dynarray.DynamicArray!(creek.types.TypeId) referenced;
+	scope(exit) fp.dynarray.free(referenced);
+	collectExportsReferencedTypes(*state.types, exports, referenced);
+	foreach (typeId; fp.dynarray.slice(referenced)) {
+		if (creek.emit_state.lookupTypeNamespace(state, typeId) != 0) continue;
+		if (!attachTransitiveTypeFromCache(cache, state, typeId)) return false;
+	}
+	return true;
+}
+
+private void collectExportsReferencedTypes(ref const creek.types.TypeTable types, ref const creek.emit_state.HeaderExports exports, ref fp.dynarray.DynamicArray!(creek.types.TypeId) output) {
+	foreach (ref td; fp.dynarray.slice(exports.typedefs))
+		collectTypeIdsRecursive(types, td.typeId, output, 0);
+	foreach (ref tg; fp.dynarray.slice(exports.tags))
+		collectTypeIdsRecursive(types, tg.typeId, output, 0);
+	foreach (ref sy; fp.dynarray.slice(exports.symbols))
+		collectTypeIdsRecursive(types, sy.typeId, output, 0);
+	foreach (ref ov; fp.dynarray.slice(exports.overloadSets))
+		foreach (ref mem; fp.dynarray.slice(ov.members))
+			collectTypeIdsRecursive(types, mem.typeId, output, 0);
+	foreach (ref ns; fp.dynarray.slice(exports.namespaces)) {
+		collectTypeIdsRecursive(types, ns.ownerTypeId, output, 0);
+		foreach (ref td; fp.dynarray.slice(ns.typedefs))
+			collectTypeIdsRecursive(types, td.typeId, output, 0);
+		foreach (ref tg; fp.dynarray.slice(ns.tags))
+			collectTypeIdsRecursive(types, tg.typeId, output, 0);
+		foreach (ref sy; fp.dynarray.slice(ns.symbols))
+			collectTypeIdsRecursive(types, sy.typeId, output, 0);
+	}
+}
+
+// bounded: `16`, collecting canonical record/enum `TypeId`s reachable through exported declarations
+private void collectTypeIdsRecursive(ref const creek.types.TypeTable types, creek.types.TypeId typeId, ref fp.dynarray.DynamicArray!(creek.types.TypeId) output, size_t depth) {
+	if (typeId == creek.types.invalidType || depth >= 16) return;
+	const info = &creek.types.typeOf(types, typeId);
+	if (info.kind == creek.types.TypeKind.pointer || info.kind == creek.types.TypeKind.array || info.kind == creek.types.TypeKind.slice) {
+		collectTypeIdsRecursive(types, info.inner, output, depth + 1);
+		return;
+	}
+	if (info.kind == creek.types.TypeKind.function_) {
+		collectTypeIdsRecursive(types, info.inner, output, depth + 1);
+		foreach (paramType; fp.dynarray.slice(info.parameters))
+			collectTypeIdsRecursive(types, paramType, output, depth + 1);
+		return;
+	}
+	if (info.kind != creek.types.TypeKind.record && !info.isEnumTag && !info.isScopedEnum) return;
+	foreach (existing; fp.dynarray.slice(output))
+		if (existing == typeId) return;
+	if (!fp.dynarray.pushBack(output, typeId)) return;
+	if (info.kind == creek.types.TypeKind.record) {
+		foreach (ref field; fp.dynarray.slice(info.fields))
+			collectTypeIdsRecursive(types, field.fieldType, output, depth + 1);
+		foreach (ref variant; fp.dynarray.slice(info.variants))
+			collectTypeIdsRecursive(types, variant.payloadType, output, depth + 1);
+	}
+}
+
+private bool attachTransitiveTypeFromCache(ref const HeaderModuleCache cache, ref creek.emit_state.EmitState state, creek.types.TypeId typeId) @trusted {
+	foreach (entity; fp.dynarray.slice(cache.promotedEntities)) {
+		const modExports = ecrs.context.findComponent!(creek.emit_state.HeaderExports)(*cache.store, entity);
+		if (modExports is null) continue;
+		foreach (ref nsItem; fp.dynarray.slice(modExports.namespaces)) {
+			if (nsItem.ownerTypeId == typeId)
+				return creek.emit_state.attachHiddenTypeNamespace(state, *modExports, nsItem);
+		}
+	}
+	return true;
+}
+
+private struct SavedTypeNamespaces {
+	fp.dynarray.DynamicArray!size_t indices;
+}
+
+private bool saveTypeNamespaces(ref const creek.types.TypeTable types, ref SavedTypeNamespaces saved) {
+	foreach (ref entry; fp.dynarray.slice(types.entries)) {
+		if (!fp.dynarray.pushBack(saved.indices, entry.typeNamespace)) {
+			fp.dynarray.free(saved.indices);
+			return false;
+		}
+	}
+	return true;
+}
+
+private void restoreTypeNamespaces(ref creek.types.TypeTable types, ref SavedTypeNamespaces saved) {
+	const count = fp.dynarray.size(saved.indices);
+	auto entries = fp.dynarray.slice(types.entries);
+	foreach (index; 0 .. count) {
+		if (index < entries.length)
+			entries[index].typeNamespace = saved.indices[index];
+	}
+	fp.dynarray.free(saved.indices);
+}
+
 /// Releases owned index arrays and disk-cache path inside `cache` (ECRS components in `store` are freed via `freeAllSourceComponents` / `freeAllHeaderExports`).
 ///
 /// Params:
@@ -141,6 +280,16 @@ bool setDiskCacheRoot(ref HeaderModuleCache cache, const(char)[] moduleRoot) {
 /// ---
 void free(ref HeaderModuleCache cache) {
 	fp.dynarray.free(cache.promotedEntities);
+	foreach (ref failed; fp.dynarray.slice(cache.failedPromotions)) {
+		fp.string.free(failed.canonicalPath);
+		foreach (ref queried; fp.dynarray.slice(failed.queriedExternalMacros))
+			creek.components.source.free(queried);
+		fp.dynarray.free(failed.queriedExternalMacros);
+	}
+	fp.dynarray.free(cache.failedPromotions);
+	foreach (ref modPath; fp.dynarray.slice(cache.activeCreekModules))
+		fp.string.free(modPath);
+	fp.dynarray.free(cache.activeCreekModules);
 	fp.string.free(cache.diskCacheDir);
 	cache = HeaderModuleCache.init;
 
@@ -195,15 +344,19 @@ ecrs.registry.EntityId promoteHeaderForImport(ref HeaderModuleCache cache, const
 		return ecrs.registry.invalidEntity;
 
 	const canonical = fp.string.slice(resolved.canonicalPath);
+	immutable headerDialect = dialectForPromotedHeader(canonical, dialect);
+	const headerGrammar = (headerDialect == creek.driver.Dialect.strictC23 && cache.c23Grammar !is null)
+		? cache.c23Grammar
+		: cache.grammar;
 	creek.preprocess_macro.MacroTable emptyMacros;
 	scope(exit) creek.preprocess_macro.free(emptyMacros);
-	immutable existing = findMatchingCachedHeader(cache, canonical, dialect, emptyMacros);
+	immutable existing = findMatchingCachedHeader(cache, canonical, headerDialect, emptyMacros);
 	if (existing != ecrs.registry.invalidEntity) {
 		++cache.cacheHits;
 		return existing;
 	}
 	if (fp.string.size(cache.diskCacheDir) > 0) {
-		immutable fromDisk = tryLoadDiskCachedHeader(cache, canonical, resolved.textSlice, dialect, emptyMacros);
+		immutable fromDisk = tryLoadDiskCachedHeader(cache, canonical, resolved.textSlice, headerDialect, emptyMacros);
 		if (fromDisk != ecrs.registry.invalidEntity) return fromDisk;
 	}
 
@@ -211,7 +364,7 @@ ecrs.registry.EntityId promoteHeaderForImport(ref HeaderModuleCache cache, const
 	scope(exit) --cache.activeDepth;
 	creek.preprocess.PreprocessOptions childOptions;
 	childOptions.includeDirs = includeDirs;
-	childOptions.dialect = dialect;
+	childOptions.dialect = headerDialect;
 	childOptions.promoteHook = makePromoteHook(cache);
 	childOptions.tracking = creek.preprocess_macro.QueryTracking.recordExternal;
 	childOptions.startSearchIndex = resolved.searchIndex;
@@ -220,11 +373,143 @@ ecrs.registry.EntityId promoteHeaderForImport(ref HeaderModuleCache cache, const
 	scope(exit) creek.preprocess.free(pre);
 	if (!pre.ok) return ecrs.registry.invalidEntity;
 
-	const parsed = creek.syntax.grammar.parseInto(*cache.grammar, *cache.store, fp.string.slice(pre.output));
+	const parsed = creek.syntax.grammar.parseInto(*headerGrammar, *cache.store, fp.string.slice(pre.output));
 	if (!parsed.ok) return ecrs.registry.invalidEntity;
 
-	immutable built = buildPromotedHeaderModule(cache, canonical, resolved.textSlice, dialect, pre, parsed.root);
+	immutable built = buildPromotedHeaderModule(cache, canonical, resolved.textSlice, headerDialect, headerGrammar, pre, parsed.root, StaticInlinePolicy.skipForImport);
 	return built.outcome == creek.preprocess.HeaderPromoteOutcome.promoted ? built.headerEntity : ecrs.registry.invalidEntity;
+}
+
+/// Compiles a first-class `.ck` module once per canonical path into `cache.rootBlock` and returns its cached `HeaderExports` entity (`CK-Import`, `CK-Export`).
+/// Only `export`-marked declarations are exposed in the module's `HeaderExports`.
+///
+/// Params:
+///   cache = Active session module cache.
+///   canonicalPath = Canonical path of the `.ck` module file.
+///   rawText = UTF-8 source text of the `.ck` module.
+///   includeDirs = User `-I` include directories for nested imports/includes.
+///   errorOut = Receives diagnostic message on compile or cycle error; owned by caller.
+///
+/// Returns: Cached module entity carrying `HeaderExports`, or `ecrs.registry.invalidEntity` on failure.
+///
+/// Examples:
+/// ---
+/// static import ecrs.registry;
+/// static import fp.string;
+/// HeaderModuleCache cache;
+/// fp.string.String errorText;
+/// scope(exit) fp.string.free(errorText);
+/// assert(promoteCreekModuleForImport(cache, "", "", null, errorText) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId promoteCreekModuleForImport(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] rawText, const(char[])[] includeDirs, ref fp.string.String errorOut) @trusted {
+	if (cache.store is null || canonicalPath.length == 0 || cache.activeDepth >= maxHeaderPromotionDepth)
+		return ecrs.registry.invalidEntity;
+
+	creek.preprocess_macro.MacroTable emptyMacros;
+	scope(exit) creek.preprocess_macro.free(emptyMacros);
+	immutable existing = findMatchingCachedHeader(cache, canonicalPath, creek.driver.Dialect.creek, emptyMacros);
+	if (existing != ecrs.registry.invalidEntity) {
+		++cache.cacheHits;
+		return existing;
+	}
+	foreach (ref active; fp.dynarray.slice(cache.activeCreekModules)) {
+		if (fp.string.slice(active) == canonicalPath) {
+			cast(void) fp.string.concatenate(errorOut, "circular `.ck` module import detected");
+			return ecrs.registry.invalidEntity;
+		}
+	}
+	const activeCopy = fp.string.clone(canonicalPath);
+	if (activeCopy.isNull || !fp.dynarray.pushBack(cache.activeCreekModules, cast(fp.string.String) activeCopy.get)) {
+		if (!activeCopy.isNull) { auto owned = cast(fp.string.String) activeCopy.get; fp.string.free(owned); }
+		return ecrs.registry.invalidEntity;
+	}
+	++cache.activeDepth;
+	scope(exit) {
+		--cache.activeDepth;
+		immutable lastIdx = fp.dynarray.size(cache.activeCreekModules) - 1;
+		fp.string.free(cache.activeCreekModules[lastIdx]);
+		fp.dynarray.removeAt(cache.activeCreekModules, lastIdx);
+	}
+
+	creek.preprocess.PreprocessOptions childOptions;
+	childOptions.includeDirs = includeDirs;
+	childOptions.dialect = creek.driver.Dialect.creek;
+	childOptions.promoteHook = makePromoteHook(cache);
+	childOptions.tracking = creek.preprocess_macro.QueryTracking.recordExternal;
+	auto pre = creek.preprocess.preprocessSource(*cache.store, canonicalPath, rawText, childOptions, null);
+	scope(exit) creek.preprocess.free(pre);
+	if (!pre.ok) {
+		cast(void) fp.string.concatenate(errorOut, fp.string.size(pre.errorMessage) > 0 ? fp.string.slice(pre.errorMessage) : "preprocessing imported `.ck` module failed");
+		return ecrs.registry.invalidEntity;
+	}
+	const parsed = creek.syntax.grammar.parseInto(*cache.grammar, *cache.store, fp.string.slice(pre.output));
+	if (!parsed.ok) {
+		cast(void) fp.string.concatenate(errorOut, "syntax error parsing imported `.ck` module");
+		return ecrs.registry.invalidEntity;
+	}
+	return buildCreekModuleEntity(cache, canonicalPath, includeDirs, pre, parsed.root, errorOut);
+}
+
+private ecrs.registry.EntityId buildCreekModuleEntity(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char[])[] includeDirs, ref creek.preprocess.PreprocessResult pre, ecrs.registry.EntityId cstRoot, ref fp.string.String errorOut) @trusted {
+	SavedTypeNamespaces savedTypeNs;
+	if (!saveTypeNamespaces(*cache.types, savedTypeNs)) return ecrs.registry.invalidEntity;
+	scope(exit) restoreTypeNamespaces(*cache.types, savedTypeNs);
+
+	auto modName = makeModuleNamespaceName(canonicalPath, cache.nextModuleId++);
+	if (fp.string.size(modName) == 0) return ecrs.registry.invalidEntity;
+	scope(exit) fp.string.free(modName);
+
+	creek.emit_state.EmitState childState;
+	scope(exit) creek.emit_state.free(childState);
+	if (!creek.emit_state.initializeEmitState(childState, *cache.store, *cache.strings, *cache.grammar, *cache.types, cache.rootBlock, cache.targetMode))
+		return ecrs.registry.invalidEntity;
+	childState.typesBlock = cache.typesBlock;
+	childState.headerCachePtr = &cache;
+	childState.includeDirs = includeDirs;
+	childState.currentSourcePath = canonicalPath;
+	childState.isCreekModule = true;
+	childState.bindHeaderExternsToLibc = cache.targetMode == creek.emit_state.EmitMode.executable;
+	childState.hasLibcHandle = blockDeclaresLibcHandle(*cache.store, *cache.strings, cache.rootBlock.block);
+	const prefixCopy = fp.string.clone(fp.string.slice(modName));
+	if (prefixCopy.isNull) return ecrs.registry.invalidEntity;
+	childState.modulePrefix = cast(fp.string.String) prefixCopy.get;
+
+	if (!importPromotedHeadersForUnit(childState, pre.unitEntity) || !creek.emit_stmt.emitTranslationUnit(childState, cstRoot)) {
+		cast(void) fp.string.concatenate(errorOut, fp.string.size(childState.errorMessage) > 0 ? fp.string.slice(childState.errorMessage) : "lowering imported `.ck` module failed");
+		return ecrs.registry.invalidEntity;
+	}
+
+	creek.components.source.PromotedHeader meta;
+	scope(exit) creek.components.source.free(meta);
+	if (!populatePromotedHeaderMeta(meta, canonicalPath, fp.string.slice(modName), creek.driver.Dialect.creek, 0, pre))
+		return ecrs.registry.invalidEntity;
+	creek.emit_state.HeaderExports exports;
+	scope(exit) creek.emit_state.freeHeaderExports(exports);
+	if (!creek.emit_state.captureFileExports(childState, exports, creek.emit_state.ExportFilter.exportedOnly))
+		return ecrs.registry.invalidEntity;
+	immutable entity = ecrs.context.addEntity(*cache.store);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (!ecrs.context.setComponent!(creek.components.source.PromotedHeader)(*cache.store, entity, meta))
+		return ecrs.registry.invalidEntity;
+	meta = creek.components.source.PromotedHeader.init;
+	if (!ecrs.context.setComponent!(creek.emit_state.HeaderExports)(*cache.store, entity, exports))
+		return ecrs.registry.invalidEntity;
+	exports = creek.emit_state.HeaderExports.init;
+	if (!fp.dynarray.pushBack(cache.promotedEntities, entity))
+		return ecrs.registry.invalidEntity;
+	++cache.cacheMisses;
+	return entity;
+}
+
+private bool blockDeclaresLibcHandle(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId rootEnt) @trusted {
+	const blk = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, rootEnt);
+	if (blk is null) return false;
+	foreach (child; fp.dynarray.slice(blk.related)) {
+		const nameComp = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, child);
+		if (nameComp !is null && doir.core.strings.text(strings, nameComp.value) == "_creek_libc")
+			return true;
+	}
+	return false;
 }
 
 /// Promotes eligible Tier 1–4 macros from `macros` directly into `rootBlock` when emitting a standalone `.doir` module (`--emit-doir-module`).
@@ -251,7 +536,7 @@ size_t promoteStandaloneModuleMacros(ref creek.emit_state.EmitState state, ref c
 	if (state.store is null) return 0;
 	fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList;
 	scope(exit) freePromotedList(promotedList);
-	return promoteHeaderMacros(state, macros, rootBlock, sourcePath, promotedList);
+	return promoteHeaderMacros(state, macros, rootBlock, sourcePath, promotedList, MacroPromoteScope.includeImported);
 }
 
 /// Imports every promoted header recorded on `unitEntity`'s `ImportedHeaders` component into `state`.
@@ -323,65 +608,147 @@ bool validateInvariants(ref const HeaderModuleCache cache) {
 
 // --- promotion entry & disk cache replay -------------------------------------
 
-private creek.preprocess.HeaderPromoteResult tryPromoteHeaderCallback(void* userData, ref const creek.preprocess.HeaderPromoteCandidate candidate, ref const creek.preprocess_macro.MacroTable callerMacros, const creek.preprocess.PreprocessOptions callerOptions, ref ecrs.context.Context store) @trusted {
-	auto cache = cast(HeaderModuleCache*) userData;
+private creek.preprocess.HeaderPromoteResult promoteUncachedHeader(ref HeaderModuleCache cache, ref const creek.preprocess.HeaderPromoteCandidate candidate, creek.driver.Dialect headerDialect, const(creek.syntax.grammar.CreekGrammar)* headerGrammar, ref const creek.preprocess_macro.MacroTable effectiveMacros, const creek.preprocess.PreprocessOptions callerOptions, ref ecrs.context.Context store) @trusted {
 	creek.preprocess.HeaderPromoteResult fallback;
-	if (cache is null || cache.activeDepth >= maxHeaderPromotionDepth) return fallback;
-
-	// Honor top-level guard suppression while letting nested headers re-import shared dependencies.
-	creek.preprocess_macro.MacroTable maskedMacros;
-	scope(exit) creek.preprocess_macro.free(maskedMacros);
-	const(creek.preprocess_macro.MacroTable)* effectiveMacros = &callerMacros;
-	if (candidate.guardMacro.length > 0 && creek.preprocess_macro.isDefined(callerMacros, candidate.guardMacro)) {
-		if (cache.activeDepth == 0) return fallback;
-		if (!creek.preprocess_macro.cloneDefinitions(callerMacros, maskedMacros)
-			|| !creek.preprocess_macro.undefineMacro(maskedMacros, candidate.guardMacro))
-			return fallback;
-		effectiveMacros = &maskedMacros;
-	}
-
-	// 1. Check the in-memory cache for a matching `(canonicalPath, dialect, queriedExternalMacros)` module.
-	immutable existing = findMatchingCachedHeader(*cache, candidate.canonicalPath, callerOptions.dialect, *effectiveMacros);
-	if (existing != ecrs.registry.invalidEntity) {
-		++cache.cacheHits;
-		return creek.preprocess.HeaderPromoteResult(creek.preprocess.HeaderPromoteOutcome.promoted, existing);
-	}
-
-	// 2. Check the on-disk `.creekhdr` cache under `--module-root` when configured.
-	if (fp.string.size(cache.diskCacheDir) > 0) {
-		immutable fromDisk = tryLoadDiskCachedHeader(*cache, candidate.canonicalPath, candidate.rawText, callerOptions.dialect, *effectiveMacros);
-		if (fromDisk != ecrs.registry.invalidEntity)
-			return creek.preprocess.HeaderPromoteResult(creek.preprocess.HeaderPromoteOutcome.promoted, fromDisk);
-	}
-
-	// 3. Preprocess candidate standalone with demand-tracked external macro recording.
 	++cache.activeDepth;
 	scope(exit) --cache.activeDepth;
 
 	creek.preprocess.PreprocessOptions childOptions;
 	childOptions.includeDirs = callerOptions.includeDirs;
-	childOptions.dialect = callerOptions.dialect;
-	childOptions.promoteHook = makePromoteHook(*cache);
+	childOptions.systemIncludeDirs = callerOptions.systemIncludeDirs;
+	childOptions.dialect = headerDialect;
+	childOptions.freestanding = callerOptions.freestanding;
+	childOptions.pthread = callerOptions.pthread;
+	childOptions.promoteHook = makePromoteHook(cache);
 	childOptions.tracking = creek.preprocess_macro.QueryTracking.recordExternal;
 	childOptions.startSearchIndex = candidate.searchIndex;
 	childOptions.ignoreGuardMacro = candidate.guardMacro;
 
-	auto pre = creek.preprocess.preprocessSource(store, candidate.canonicalPath, candidate.rawText, childOptions, effectiveMacros);
+	auto pre = creek.preprocess.preprocessSource(store, candidate.canonicalPath, candidate.rawText, childOptions, &effectiveMacros);
 	scope(exit) creek.preprocess.free(pre);
 	if (!pre.ok) {
+		recordFailedHeader(cache, candidate.canonicalPath, headerDialect, fp.dynarray.slice(pre.macros.queriedExternal));
 		++cache.textualFallbacks;
 		return fallback;
 	}
 
-	// 4. Parse standalone header into the shared ECRS store via `libparse`.
-	const parsed = creek.syntax.grammar.parseInto(*cache.grammar, store, fp.string.slice(pre.output));
+	const parsed = creek.syntax.grammar.parseInto(*headerGrammar, store, fp.string.slice(pre.output));
 	if (!parsed.ok) {
+		recordFailedHeader(cache, candidate.canonicalPath, headerDialect, fp.dynarray.slice(pre.macros.queriedExternal));
 		++cache.textualFallbacks;
 		return fallback;
 	}
 
-	// 5. Lower standalone header into a fresh `creek_mod_*` DOIR namespace block.
-	return buildPromotedHeaderModule(*cache, candidate.canonicalPath, candidate.rawText, callerOptions.dialect, pre, parsed.root);
+	immutable built = buildPromotedHeaderModule(cache, candidate.canonicalPath, candidate.rawText, headerDialect, headerGrammar, pre, parsed.root);
+	if (built.outcome != creek.preprocess.HeaderPromoteOutcome.promoted)
+		recordFailedHeader(cache, candidate.canonicalPath, headerDialect, fp.dynarray.slice(pre.macros.queriedExternal));
+	return built;
+}
+
+private ecrs.registry.EntityId findAlreadyPromotedByPath(ref const HeaderModuleCache cache, const(char)[] canonicalPath, creek.driver.Dialect dialect) @trusted {
+	foreach_reverse (entity; fp.dynarray.slice(cache.promotedEntities)) {
+		const meta = ecrs.context.findComponent!(creek.components.source.PromotedHeader)(*cache.store, entity);
+		if (meta is null) continue;
+		if (meta.dialect == dialect && fp.string.slice(meta.canonicalPath) == canonicalPath)
+			return entity;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+private creek.preprocess.HeaderPromoteResult tryPromoteHeaderCallback(void* userData, ref const creek.preprocess.HeaderPromoteCandidate candidate, ref const creek.preprocess_macro.MacroTable callerMacros, const creek.preprocess.PreprocessOptions callerOptions, ref ecrs.context.Context store) @trusted {
+	auto cache = cast(HeaderModuleCache*) userData;
+	creek.preprocess.HeaderPromoteResult fallback;
+	if (cache is null || cache.activeDepth >= maxHeaderPromotionDepth) return fallback;
+
+	immutable headerDialect = dialectForPromotedHeader(candidate.canonicalPath, callerOptions.dialect);
+	const headerGrammar = (headerDialect == creek.driver.Dialect.strictC23 && cache.c23Grammar !is null)
+		? cache.c23Grammar
+		: cache.grammar;
+
+	// Honor guard suppression without ripping off a header's include guard while its side-effect macros stay defined.
+	if (candidate.guardMacro.length > 0 && creek.preprocess_macro.isDefined(callerMacros, candidate.guardMacro)) {
+		if (cache.activeDepth == 0) return fallback;
+		immutable alreadyPromoted = findAlreadyPromotedByPath(*cache, candidate.canonicalPath, headerDialect);
+		if (alreadyPromoted != ecrs.registry.invalidEntity) {
+			++cache.cacheHits;
+			return creek.preprocess.HeaderPromoteResult(creek.preprocess.HeaderPromoteOutcome.promoted, alreadyPromoted);
+		}
+		return fallback;
+	}
+
+	immutable existing = findMatchingCachedHeader(*cache, candidate.canonicalPath, headerDialect, callerMacros);
+	if (existing != ecrs.registry.invalidEntity) {
+		++cache.cacheHits;
+		return creek.preprocess.HeaderPromoteResult(creek.preprocess.HeaderPromoteOutcome.promoted, existing);
+	}
+	if (isNegativelyCachedHeader(*cache, candidate.canonicalPath, headerDialect, callerMacros)) {
+		++cache.textualFallbacks;
+		return fallback;
+	}
+	if (fp.string.size(cache.diskCacheDir) > 0) {
+		immutable fromDisk = tryLoadDiskCachedHeader(*cache, candidate.canonicalPath, candidate.rawText, headerDialect, callerMacros);
+		if (fromDisk != ecrs.registry.invalidEntity)
+			return creek.preprocess.HeaderPromoteResult(creek.preprocess.HeaderPromoteOutcome.promoted, fromDisk);
+	}
+	return promoteUncachedHeader(*cache, candidate, headerDialect, headerGrammar, callerMacros, callerOptions, store);
+}
+
+private bool isNegativelyCachedHeader(ref const HeaderModuleCache cache, const(char)[] canonicalPath, creek.driver.Dialect dialect, ref const creek.preprocess_macro.MacroTable callerMacros) {
+	foreach (ref item; fp.dynarray.slice(cache.failedPromotions)) {
+		if (item.dialect != dialect) continue;
+		if (fp.string.slice(item.canonicalPath) != canonicalPath) continue;
+		if (creek.preprocess_macro.matchesQueriedMacros(callerMacros, fp.dynarray.slice(item.queriedExternalMacros)))
+			return true;
+	}
+	return false;
+}
+
+private bool cloneQueriedMacroEntry(ref const creek.components.source.QueriedMacro source, ref creek.components.source.QueriedMacro destination) {
+	const nameCopy = fp.string.clone(fp.string.slice(source.name));
+	if (nameCopy.isNull) return false;
+	const bodyCopy = fp.string.clone(fp.string.slice(source.body));
+	if (bodyCopy.isNull) {
+		auto ownedName = cast(fp.string.String) nameCopy.get;
+		fp.string.free(ownedName);
+		return false;
+	}
+	destination.name = cast(fp.string.String) nameCopy.get;
+	destination.body = cast(fp.string.String) bodyCopy.get;
+	destination.presence = source.presence;
+	return true;
+}
+
+private void freeFailedHeaderEntry(ref FailedHeaderEntry entry) {
+	fp.string.free(entry.canonicalPath);
+	foreach (ref stored; fp.dynarray.slice(entry.queriedExternalMacros))
+		creek.components.source.free(stored);
+	fp.dynarray.free(entry.queriedExternalMacros);
+}
+
+private void recordFailedHeader(ref HeaderModuleCache cache, const(char)[] canonicalPath, creek.driver.Dialect dialect, const(creek.components.source.QueriedMacro)[] queried) {
+	FailedHeaderEntry entry;
+	const pathCopy = fp.string.clone(canonicalPath);
+	if (pathCopy.isNull) return;
+	entry.canonicalPath = cast(fp.string.String) pathCopy.get;
+	entry.dialect = dialect;
+	foreach (ref item; queried) {
+		creek.components.source.QueriedMacro cloned;
+		if (!cloneQueriedMacroEntry(item, cloned) || !fp.dynarray.pushBack(entry.queriedExternalMacros, cloned)) {
+			creek.components.source.free(cloned);
+			freeFailedHeaderEntry(entry);
+			return;
+		}
+	}
+	if (!fp.dynarray.pushBack(cache.failedPromotions, entry))
+		freeFailedHeaderEntry(entry);
+}
+
+private creek.driver.Dialect dialectForPromotedHeader(const(char)[] canonicalPath, creek.driver.Dialect callerDialect) @safe {
+	if (fp.string.endsWith(canonicalPath, ".hk") || fp.string.endsWith(canonicalPath, ".ck"))
+		return creek.driver.Dialect.creek;
+	if (fp.string.startsWith(canonicalPath, "<builtin>/") || fp.string.endsWith(canonicalPath, ".h"))
+		return creek.driver.Dialect.strictC23;
+	return callerDialect;
 }
 
 private ecrs.registry.EntityId findMatchingCachedHeader(ref const HeaderModuleCache cache, const(char)[] canonicalPath, creek.driver.Dialect dialect, ref const creek.preprocess_macro.MacroTable callerMacros) @trusted {
@@ -397,9 +764,9 @@ private ecrs.registry.EntityId findMatchingCachedHeader(ref const HeaderModuleCa
 }
 
 private ecrs.registry.EntityId tryLoadDiskCachedHeader(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] rawText, creek.driver.Dialect dialect, ref const creek.preprocess_macro.MacroTable callerMacros) @trusted {
-	creek.header_cache.LoadedDiskHeader loaded;
-	scope(exit) creek.header_cache.free(loaded);
-	if (!creek.header_cache.tryReadDiskHeaderCache(fp.string.slice(cache.diskCacheDir), canonicalPath, rawText, dialect, callerMacros, *cache.types, loaded))
+	creek.header_codec.LoadedDiskHeader loaded;
+	scope(exit) creek.header_codec.free(loaded);
+	if (!creek.header_codec.tryReadDiskHeaderModule(fp.string.slice(cache.diskCacheDir), canonicalPath, rawText, dialect, callerMacros, *cache.types, loaded))
 		return ecrs.registry.invalidEntity;
 
 	auto modName = makeModuleNamespaceName(canonicalPath, cache.nextModuleId++);
@@ -424,18 +791,11 @@ private ecrs.registry.EntityId tryLoadDiskCachedHeader(ref HeaderModuleCache cac
 		return ecrs.registry.invalidEntity;
 	}
 
-	immutable entity = ecrs.context.addEntity(*cache.store);
-	if (entity == ecrs.registry.invalidEntity
-		|| !ecrs.context.setComponent!(creek.components.source.PromotedHeader)(*cache.store, entity, loaded.meta)
-		|| !ecrs.context.setComponent!(creek.components.source.HeaderDoirRoot)(*cache.store, entity, creek.components.source.HeaderDoirRoot([modBlock.block]))
-		|| !ecrs.context.setComponent!(creek.components.source.HeaderMacros)(*cache.store, entity, loaded.macros)
-		|| !ecrs.context.setComponent!(creek.emit_state.HeaderExports)(*cache.store, entity, loaded.exports)
-		|| !fp.dynarray.pushBack(cache.promotedEntities, entity)) {
+	immutable entity = attachPromotedHeaderComponents(cache, modBlock.block, loaded.meta, loaded.macros, loaded.exports);
+	if (entity == ecrs.registry.invalidEntity) {
 		discardNamespaceBlock(*cache.store, cache.rootBlock.block, modBlock.block);
 		return ecrs.registry.invalidEntity;
 	}
-	// Ownership of `loaded` components transferred into the ECRS store.
-	loaded = creek.header_cache.LoadedDiskHeader.init;
 	++cache.cacheHits;
 	++cache.diskCacheHits;
 	return entity;
@@ -459,6 +819,10 @@ private bool patchLoadedSymbols(ref creek.emit_state.HeaderExports exports, cons
 
 private bool replayPromotedExportsIntoModule(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] modName, ref doir.core.builders.BlockBuilder modBlock, ref creek.emit_state.HeaderExports exports) @trusted {
 	if (fp.dynarray.size(exports.promotedExports) == 0) return true;
+	SavedTypeNamespaces savedTypeNs;
+	if (!saveTypeNamespaces(*cache.types, savedTypeNs)) return false;
+	scope(exit) restoreTypeNamespaces(*cache.types, savedTypeNs);
+
 	creek.emit_state.EmitState replayState;
 	scope(exit) creek.emit_state.free(replayState);
 	if (!creek.emit_state.initializeEmitState(replayState, *cache.store, *cache.strings, *cache.grammar, *cache.types, modBlock, creek.emit_state.EmitMode.headerModule))
@@ -515,8 +879,17 @@ private bool emitOnePromotedExport(ref creek.emit_state.EmitState state, ref doi
 
 // --- cold promotion & Tier 1-4 macro promotion -------------------------------
 
-private creek.preprocess.HeaderPromoteResult buildPromotedHeaderModule(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] rawText, creek.driver.Dialect dialect, ref creek.preprocess.PreprocessResult pre, ecrs.registry.EntityId cstRoot) @trusted {
+private enum StaticInlinePolicy : ubyte {
+	textualFallback,
+	skipForImport,
+}
+
+private creek.preprocess.HeaderPromoteResult buildPromotedHeaderModule(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] rawText, creek.driver.Dialect dialect, const(creek.syntax.grammar.CreekGrammar)* headerGrammar, ref creek.preprocess.PreprocessResult pre, ecrs.registry.EntityId cstRoot, StaticInlinePolicy staticInlinePolicy = StaticInlinePolicy.textualFallback) @trusted {
 	creek.preprocess.HeaderPromoteResult fallback;
+	SavedTypeNamespaces savedTypeNs;
+	if (!saveTypeNamespaces(*cache.types, savedTypeNs)) return fallback;
+	scope(exit) restoreTypeNamespaces(*cache.types, savedTypeNs);
+
 	auto modName = makeModuleNamespaceName(canonicalPath, cache.nextModuleId++);
 	if (fp.string.size(modName) == 0) return fallback;
 	scope(exit) fp.string.free(modName);
@@ -527,11 +900,12 @@ private creek.preprocess.HeaderPromoteResult buildPromotedHeaderModule(ref Heade
 
 	creek.emit_state.EmitState childState;
 	scope(exit) creek.emit_state.free(childState);
-	if (!creek.emit_state.initializeEmitState(childState, *cache.store, *cache.strings, *cache.grammar, *cache.types, modBlock, creek.emit_state.EmitMode.headerModule)) {
+	if (!creek.emit_state.initializeEmitState(childState, *cache.store, *cache.strings, *headerGrammar, *cache.types, modBlock, creek.emit_state.EmitMode.headerModule)) {
 		discardNamespaceBlock(*cache.store, cache.rootBlock.block, modBlock.block);
 		return fallback;
 	}
 	childState.typesBlock = cache.typesBlock;
+	childState.allowHeaderStaticInlineSkip = staticInlinePolicy == StaticInlinePolicy.skipForImport;
 	childState.bindHeaderExternsToLibc = cache.targetMode == creek.emit_state.EmitMode.executable;
 	childState.hasLibcHandle = childState.bindHeaderExternsToLibc;
 	const prefixCopy = fp.string.clone(fp.string.slice(modName));
@@ -549,10 +923,11 @@ private creek.preprocess.HeaderPromoteResult buildPromotedHeaderModule(ref Heade
 
 	// Promote eligible public macros (Tier 1 constants, Tier 2 aliases, Tier 3 pure functions, Tier 4 accessors & type queries).
 	fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList;
-	immutable promotedCount = promoteHeaderMacros(childState, pre.macros, modBlock, canonicalPath, promotedList);
+	immutable promotedCount = promoteHeaderMacros(childState, pre.macros, modBlock, canonicalPath, promotedList, MacroPromoteScope.ownOnly);
 
-	// Persist ECRS components (`PromotedHeader`, `HeaderDoirRoot`, `HeaderMacros`, `HeaderExports`) and write `.creekhdr`.
-	immutable headerEntity = persistPromotedHeaderEntity(cache, canonicalPath, rawText, fp.string.slice(modName), dialect, pre, childState, modBlock.block, promotedCount, promotedList);
+	// Persist ECRS components (`PromotedHeader`, `HeaderDoirRoot`, `HeaderMacros`, `HeaderExports`) and write `.bin.doir`.
+	const bundle = PromotedHeaderBundle(canonicalPath, rawText, fp.string.slice(modName), dialect, modBlock.block, promotedCount);
+	immutable headerEntity = persistPromotedHeaderEntity(cache, bundle, pre, childState, promotedList);
 	if (headerEntity == ecrs.registry.invalidEntity) {
 		freePromotedList(promotedList);
 		discardNamespaceBlock(*cache.store, cache.rootBlock.block, modBlock.block);
@@ -575,11 +950,17 @@ private void discardNamespaceBlock(ref ecrs.context.Context store, ecrs.registry
 	cast(void) ecrs.context.removeEntity(store, modEntity);
 }
 
-private size_t promoteHeaderMacros(ref creek.emit_state.EmitState childState, ref creek.preprocess_macro.MacroTable headerMacros, ref doir.core.builders.BlockBuilder modBlock, const(char)[] canonicalPath, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
+private enum MacroPromoteScope : ubyte {
+	ownOnly,
+	includeImported,
+}
+
+private size_t promoteHeaderMacros(ref creek.emit_state.EmitState childState, ref creek.preprocess_macro.MacroTable headerMacros, ref doir.core.builders.BlockBuilder modBlock, const(char)[] canonicalPath, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList, MacroPromoteScope scopeKind) @trusted {
 	size_t promoted = 0;
 	immutable allowExterns = isSystemHeaderPath(canonicalPath);
 	foreach (ref entry; fp.dynarray.slice(headerMacros.exportedDelta)) {
 		if (entry.action != creek.components.source.MacroAction.define) continue;
+		if (scopeKind == MacroPromoteScope.ownOnly && entry.fromImportedHeader) continue;
 		const name = fp.string.slice(entry.name);
 		if (name.length == 0 || name[0] == '_' || isDoirReservedName(name)) continue;
 		// Respect `WF-Unique`: keep existing C declarations when a macro shadows the same name (e.g., `stderr`, `getc`).
@@ -702,7 +1083,7 @@ private bool emitFloatExport(ref creek.emit_state.EmitState state, ref doir.core
 
 private bool emitStringExport(ref creek.emit_state.EmitState state, ref doir.core.builders.BlockBuilder modBlock, const(char)[] name, const(char)[] bytesText) {
 	immutable nameId = doir.core.strings.intern(*state.strings, name);
-	immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
 	immutable bytesId = doir.core.strings.intern(*state.strings, bytesText);
 	immutable emitted = doir.core.builders.pushConstant(modBlock, nameId, cstrType, doir.core.components.ast.bytesConstant(bytesId));
 	return emitted != ecrs.registry.invalidEntity && doir.core.builders.addFlags(*state.store, emitted, doir.core.components.ast.Flags.Export);
@@ -900,7 +1281,8 @@ private bool emitExprMacroFunction(ref creek.emit_state.EmitState state, ref doi
 		return false;
 	}
 	immutable lowered = creek.emit_expr.emitRvalue(state, parsed.root);
-	if (!lowered.valid || lowered.isVoid || lowered.typeId == creek.types.invalidType || state.failed) {
+	if (!lowered.valid || lowered.isVoid || lowered.typeId == creek.types.invalidType
+		|| creek.types.typeOf(*state.types, lowered.typeId).kind == creek.types.TypeKind.function_ || state.failed) {
 		discardSpeculativeWork(*state.store, modBlock.block, savedRootCount, tempBody.block);
 		return false;
 	}
@@ -936,7 +1318,8 @@ private bool emitRuntimeAccessorFunction(ref creek.emit_state.EmitState state, r
 	scope(exit) restoreSpeculativeState(state, savedState);
 
 	immutable lowered = creek.emit_expr.emitExpression(state, parsed.root);
-	if (!lowered.valid || lowered.isVoid || lowered.typeId == creek.types.invalidType || lowered.isBitfield || state.failed) {
+	if (!lowered.valid || lowered.isVoid || lowered.typeId == creek.types.invalidType || lowered.isBitfield
+		|| creek.types.typeOf(*state.types, lowered.typeId).kind == creek.types.TypeKind.function_ || state.failed) {
 		restoreMaterializedFlags(state, fp.dynarray.slice(savedMaterialized));
 		discardSpeculativeWork(*state.store, modBlock.block, savedRootCount, tempBody.block);
 		return false;
@@ -1293,14 +1676,13 @@ private void freePromotedList(ref fp.dynarray.DynamicArray!(creek.emit_state.Pro
 	fp.dynarray.free(list);
 }
 
-private ecrs.registry.EntityId persistPromotedHeaderEntity(ref HeaderModuleCache cache, const(char)[] canonicalPath, const(char)[] rawText, const(char)[] modName, creek.driver.Dialect dialect, ref const creek.preprocess.PreprocessResult pre, ref const creek.emit_state.EmitState childState, ecrs.registry.EntityId modBlockEntity, size_t promotedCount, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
-	creek.components.source.PromotedHeader meta;
+private bool populatePromotedHeaderMeta(ref creek.components.source.PromotedHeader meta, const(char)[] canonicalPath, const(char)[] modName, creek.driver.Dialect dialect, size_t promotedCount, ref const creek.preprocess.PreprocessResult pre) {
 	const pathCopy = fp.string.clone(canonicalPath);
 	const modCopy = fp.string.clone(modName);
 	if (pathCopy.isNull || modCopy.isNull) {
 		if (!pathCopy.isNull) { auto owned = cast(fp.string.String) pathCopy.get; fp.string.free(owned); }
 		if (!modCopy.isNull) { auto owned = cast(fp.string.String) modCopy.get; fp.string.free(owned); }
-		return ecrs.registry.invalidEntity;
+		return false;
 	}
 	meta.canonicalPath = cast(fp.string.String) pathCopy.get;
 	meta.moduleName = cast(fp.string.String) modCopy.get;
@@ -1312,8 +1694,7 @@ private ecrs.registry.EntityId persistPromotedHeaderEntity(ref HeaderModuleCache
 		if (qName.isNull || qBody.isNull || !fp.dynarray.pushBack(meta.queriedExternalMacros, creek.components.source.QueriedMacro(cast(fp.string.String) qName.get, cast(fp.string.String) qBody.get, item.presence))) {
 			if (!qName.isNull) { auto owned = cast(fp.string.String) qName.get; fp.string.free(owned); }
 			if (!qBody.isNull) { auto owned = cast(fp.string.String) qBody.get; fp.string.free(owned); }
-			creek.components.source.free(meta);
-			return ecrs.registry.invalidEntity;
+			return false;
 		}
 	}
 	meta.queriedMacrosHash = creek.components.source.hashQueriedMacros(fp.dynarray.slice(meta.queriedExternalMacros));
@@ -1321,9 +1702,26 @@ private ecrs.registry.EntityId persistPromotedHeaderEntity(ref HeaderModuleCache
 		const depCopy = fp.string.clone(fp.string.slice(dep.path));
 		if (depCopy.isNull || !fp.dynarray.pushBack(meta.includedDeps, creek.components.source.HeaderDependency(cast(fp.string.String) depCopy.get, dep.contentHash))) {
 			if (!depCopy.isNull) { auto owned = cast(fp.string.String) depCopy.get; fp.string.free(owned); }
-			creek.components.source.free(meta);
-			return ecrs.registry.invalidEntity;
+			return false;
 		}
+	}
+	return true;
+}
+
+private struct PromotedHeaderBundle {
+	const(char)[] canonicalPath;
+	const(char)[] rawText;
+	const(char)[] modName;
+	creek.driver.Dialect dialect;
+	ecrs.registry.EntityId modBlockEntity;
+	size_t promotedCount;
+}
+
+private ecrs.registry.EntityId persistPromotedHeaderEntity(ref HeaderModuleCache cache, ref const PromotedHeaderBundle bundle, ref const creek.preprocess.PreprocessResult pre, ref const creek.emit_state.EmitState childState, ref fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport) promotedList) @trusted {
+	creek.components.source.PromotedHeader meta;
+	if (!populatePromotedHeaderMeta(meta, bundle.canonicalPath, bundle.modName, bundle.dialect, bundle.promotedCount, pre)) {
+		creek.components.source.free(meta);
+		return ecrs.registry.invalidEntity;
 	}
 
 	creek.components.source.HeaderMacros headerMacros;
@@ -1348,21 +1746,35 @@ private ecrs.registry.EntityId persistPromotedHeaderEntity(ref HeaderModuleCache
 	promotedList = fp.dynarray.DynamicArray!(creek.emit_state.PromotedExport).init;
 
 	if (fp.string.size(cache.diskCacheDir) > 0) {
-		cast(void) creek.header_cache.writeDiskHeaderCache(fp.string.slice(cache.diskCacheDir), meta, creek.header_cache.hashBytes(rawText), fp.dynarray.slice(pre.includedDeps), headerMacros, exports, *cache.types);
+		cast(void) creek.header_codec.writeDiskHeaderModule(fp.string.slice(cache.diskCacheDir), meta, creek.header_codec.hashBytes(bundle.rawText), fp.dynarray.slice(pre.includedDeps), headerMacros, exports, *cache.types);
 	}
 
-	immutable entity = ecrs.context.addEntity(*cache.store);
-	if (entity == ecrs.registry.invalidEntity
-		|| !ecrs.context.setComponent!(creek.components.source.PromotedHeader)(*cache.store, entity, meta)
-		|| !ecrs.context.setComponent!(creek.components.source.HeaderDoirRoot)(*cache.store, entity, creek.components.source.HeaderDoirRoot([modBlockEntity]))
-		|| !ecrs.context.setComponent!(creek.components.source.HeaderMacros)(*cache.store, entity, headerMacros)
-		|| !ecrs.context.setComponent!(creek.emit_state.HeaderExports)(*cache.store, entity, exports)
-		|| !fp.dynarray.pushBack(cache.promotedEntities, entity)) {
+	immutable entity = attachPromotedHeaderComponents(cache, bundle.modBlockEntity, meta, headerMacros, exports);
+	if (entity == ecrs.registry.invalidEntity) {
 		creek.emit_state.freeHeaderExports(exports);
 		creek.components.source.free(headerMacros);
 		creek.components.source.free(meta);
 		return ecrs.registry.invalidEntity;
 	}
+	return entity;
+}
+
+private ecrs.registry.EntityId attachPromotedHeaderComponents(ref HeaderModuleCache cache, ecrs.registry.EntityId modBlockEntity, ref creek.components.source.PromotedHeader meta, ref creek.components.source.HeaderMacros headerMacros, ref creek.emit_state.HeaderExports exports) @trusted {
+	immutable entity = ecrs.context.addEntity(*cache.store);
+	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	if (!ecrs.context.setComponent!(creek.components.source.PromotedHeader)(*cache.store, entity, meta))
+		return ecrs.registry.invalidEntity;
+	meta = creek.components.source.PromotedHeader.init;
+	if (!ecrs.context.setComponent!(creek.components.source.HeaderDoirRoot)(*cache.store, entity, creek.components.source.HeaderDoirRoot([modBlockEntity])))
+		return ecrs.registry.invalidEntity;
+	if (!ecrs.context.setComponent!(creek.components.source.HeaderMacros)(*cache.store, entity, headerMacros))
+		return ecrs.registry.invalidEntity;
+	headerMacros = creek.components.source.HeaderMacros.init;
+	if (!ecrs.context.setComponent!(creek.emit_state.HeaderExports)(*cache.store, entity, exports))
+		return ecrs.registry.invalidEntity;
+	exports = creek.emit_state.HeaderExports.init;
+	if (!fp.dynarray.pushBack(cache.promotedEntities, entity))
+		return ecrs.registry.invalidEntity;
 	return entity;
 }
 

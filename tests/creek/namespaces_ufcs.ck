@@ -7,59 +7,59 @@
 int global_bias = 10;
 
 namespace math {
-	int add(int a, int b) { a + b }
+	int add(int a, int b) { return a + b; }
 
 	namespace inner {
-		int sub(int a, int b) { a - b }
+		int sub(int a, int b) { return a - b; }
 	}
 }
 
-// Re-open `math` (`R-Merge`) and define `struct Vec2` + `[[creek::method]]` + `static` helper.
+// Re-open `math` (`R-Merge`) and define `struct Vec2` + `[[creek::cxx::method]]` + `static` helper.
 namespace math {
-	static int secret_offset(void) { 100 }
+	static int secret_offset(void) { return 100; }
 
 	struct Vec2 {
 		int x;
 		int y;
-	}
+	};
 
-	[[creek::method(Vec2)]]
+	[[creek::cxx::method(Vec2)]]
 	int norm2(const struct Vec2 *self) {
-		self->x * self->x + self->y * self->y
+		return self->x * self->x + self->y * self->y;
 	}
 
-	[[creek::method(Vec2)]]
+	[[creek::cxx::method(Vec2)]]
 	void scale(struct Vec2 *self, int factor) {
 		self->x = self->x * factor;
 		self->y = self->y * factor;
 	}
 
-	int get_secret(void) { secret_offset() }
+	int get_secret(void) { return secret_offset(); }
 
-	int with_global(int x) { x + ::global_bias }
+	int with_global(int x) { return x + ::global_bias; }
 }
 
 // Distinct namespace with its own `static secret_offset` (no DOIR collision).
 namespace other {
-	static int secret_offset(void) { 99 }
-	int get_secret(void) { secret_offset() }
+	static int secret_offset(void) { return 99; }
+	int get_secret(void) { return secret_offset(); }
 }
 
 // Real struct field shadows UFCS function of the same name.
 struct CallbackHolder {
 	int (*run)(int);
-}
+};
 
-int run(struct CallbackHolder *h) { (void) h; 0 }
-static int real_callback(int x) { x * 2 }
+int run(struct CallbackHolder *h) { (void) h; return 0; }
+static int real_callback(int x) { return x * 2; }
 
-// General UFCS on a scalar receiver + parameterized UFCS.
-int add_pair(int a, int b) { a + b }
-T pick_max(auto type T, T a, T b) { if (a > b) a else b }
+// General UFCS on a scalar receiver + deduced-type parameterized UFCS.
+int add_pair(int a, int b) { return a + b; }
+T pick_max(constexpr type T, T a, T b) { return a > b ? a : b; }
 
 namespace m = math::inner;
 using math::add;
-using IntPairAlias = struct math::Vec2;
+constexpr type IntPairAlias = struct math::Vec2;
 
 int main(void) {
 	int r1 = add(4, 6);
@@ -83,12 +83,12 @@ int main(void) {
 	int r10 = 12 .pick_max(5);
 
 	{
-		using namespace math::inner;
+		using math::inner::sub;
 		int scoped = sub(20, 8);
 		if (scoped != 12) return 1;
 	}
 	if (scaled != 100) return 2;
 
 	printf("%d %d %d %d %d %d %d %d %d %d\n", r1, r2, r3, r4, r5, r6, r7, r8, r9, r10);
-	0
+	return 0;
 }

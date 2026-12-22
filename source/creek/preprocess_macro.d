@@ -2,10 +2,13 @@
 module creek.preprocess_macro;
 
 static import creek.components.source;
+static import fp.algorithms;
 static import fp.dynarray;
+static import fp.hashtable;
 static import fp.pointer;
 static import fp.string;
 static import fp.string.ascii;
+static import fp.string.numbers;
 
 @nogc nothrow:
 
@@ -24,6 +27,12 @@ enum QueryTracking : ubyte {
 	recordExternal, /// Record external macros queried that were not defined inside the current header.
 }
 
+/// Controls whether DOIR multi-quote raw strings (`"""..."""`) are scanned as single quoted tokens during preprocessing.
+enum RawStringScanning : ubyte {
+	disabled, /// Strict ISO C23 string scanning only.
+	enabled, /// Creek dialect: recognize `"""..."""` / `""""...""""` raw strings verbatim.
+}
+
 /// Active macro table supporting lookup, mutation, hide sets, and external query tracking.
 /// Release with `scope(exit) free(table)`.
 struct MacroTable {
@@ -31,7 +40,15 @@ struct MacroTable {
 	fp.dynarray.DynamicArray!(fp.string.String) localDefinedNames; /// Macro names defined inside the current candidate header; owned.
 	fp.dynarray.DynamicArray!(creek.components.source.QueriedMacro) queriedExternal; /// External macros queried while tracking; owned.
 	fp.dynarray.DynamicArray!(creek.components.source.MacroDefinition) exportedDelta; /// Net definitions/undefines produced while tracking; owned.
+	fp.hashtable.HashTable!uint nameIndex; /// Handle index into `definitions` by macro name; owned.
+	fp.hashtable.HashTable!uint localNameIndex; /// Handle index into `localDefinedNames`; owned.
+	fp.hashtable.HashTable!uint queriedIndex; /// Handle index into `queriedExternal`; owned.
+	fp.hashtable.HashTable!uint deltaIndex; /// Handle index into `exportedDelta`; owned.
 	QueryTracking tracking = QueryTracking.disabled; /// Whether external queries and delta exports are tracked.
+	RawStringScanning rawStrings = RawStringScanning.disabled; /// Whether DOIR raw strings are scanned as atomic tokens.
+	const(char)[] currentFile; /// Borrowed path of the file currently being preprocessed (for `__FILE__`).
+	size_t currentLine = 1; /// 1-based line number of the line currently being preprocessed (for `__LINE__`).
+	uint counter = 0; /// Monotonic per-preprocessing-session counter (for `__COUNTER__`).
 }
 
 
@@ -61,6 +78,10 @@ void free(ref MacroTable table) {
 	foreach (ref delta; fp.dynarray.slice(table.exportedDelta))
 		creek.components.source.free(delta);
 	fp.dynarray.free(table.exportedDelta);
+	fp.hashtable.free(table.nameIndex);
+	fp.hashtable.free(table.localNameIndex);
+	fp.hashtable.free(table.queriedIndex);
+	fp.hashtable.free(table.deltaIndex);
 	table = MacroTable.init;
 
 	assert(validateInvariants(table), "freed macro table satisfies invariants");
@@ -88,6 +109,7 @@ bool cloneDefinitions(ref const MacroTable source, ref MacroTable destination) {
 	free(destination);
 	foreach (ref item; fp.dynarray.slice(source.definitions)) {
 		auto cloned = creek.components.source.cloneMacro(item);
+		immutable newIdx = fp.dynarray.size(destination.definitions);
 		if (cloned.isNull || !fp.dynarray.pushBack(destination.definitions, cloned.get)) {
 			if (!cloned.isNull) {
 				auto owned = cloned.get;
@@ -96,7 +118,12 @@ bool cloneDefinitions(ref const MacroTable source, ref MacroTable destination) {
 			free(destination);
 			return false;
 		}
+		if (!indexMacroSlot(destination.nameIndex, fp.dynarray.slice(destination.definitions), cast(uint) newIdx)) {
+			free(destination);
+			return false;
+		}
 	}
+	destination.rawStrings = source.rawStrings;
 	return true;
 }
 
@@ -176,10 +203,8 @@ bool applyDefinition(ref MacroTable table, ref creek.components.source.MacroDefi
 	}
 	immutable existing = findIndex(table, nameSlice);
 	if (entry.action == creek.components.source.MacroAction.undefine) {
-		if (existing != fp.pointer.notFound) {
-			creek.components.source.free(table.definitions[existing]);
-			fp.dynarray.removeAt(table.definitions, existing);
-		}
+		if (existing != fp.pointer.notFound)
+			removeDefinitionAt(table, existing, nameSlice);
 		creek.components.source.free(entry);
 		return true;
 	}
@@ -189,8 +214,14 @@ bool applyDefinition(ref MacroTable table, ref creek.components.source.MacroDefi
 		entry = creek.components.source.MacroDefinition.init;
 		return true;
 	}
+	immutable newIdx = fp.dynarray.size(table.definitions);
 	if (!fp.dynarray.pushBack(table.definitions, entry)) {
 		creek.components.source.free(entry);
+		return false;
+	}
+	if (!indexMacroSlot(table.nameIndex, fp.dynarray.slice(table.definitions), cast(uint) newIdx)) {
+		creek.components.source.free(table.definitions[newIdx]);
+		fp.dynarray.removeAt(table.definitions, newIdx);
 		return false;
 	}
 	entry = creek.components.source.MacroDefinition.init;
@@ -245,6 +276,7 @@ bool replayHeaderMacros(ref MacroTable table, ref const creek.components.source.
 		const copy = creek.components.source.cloneMacro(item);
 		if (copy.isNull) return false;
 		auto owned = cast(creek.components.source.MacroDefinition) copy.get;
+		owned.fromImportedHeader = true;
 		if (!applyDefinition(table, owned)) return false;
 	}
 	return true;
@@ -265,7 +297,28 @@ bool replayHeaderMacros(ref MacroTable table, ref const creek.components.source.
 /// assert(!isDefined(table, "MISSING"));
 /// ---
 bool isDefined(ref const MacroTable table, const(char)[] name) {
+	if (isDynamicBuiltinMacro(name)) return true;
 	return findIndex(table, name) != fp.pointer.notFound;
+}
+
+/// Returns true if `name` is currently defined as a function-like macro in `table`.
+///
+/// Params:
+///   table = Macro table to query.
+///   name = Macro identifier to test.
+///
+/// Returns: True when `name` is an active function-like macro.
+///
+/// Examples:
+/// ---
+/// MacroTable table;
+/// scope(exit) free(table);
+/// assert(!isFunctionLikeMacro(table, "F"));
+/// ---
+bool isFunctionLikeMacro(ref const MacroTable table, const(char)[] name) {
+	immutable index = findIndex(table, name);
+	return index != fp.pointer.notFound
+		&& table.definitions[index].kind == creek.components.source.MacroKind.functionLike;
 }
 
 /// Marks `name` as locally owned by the current candidate header so querying it does not record an external macro dependency.
@@ -305,6 +358,7 @@ bool markLocalMacro(ref MacroTable table, const(char)[] name) {
 /// assert(queryDefined(table, "FLAG"));
 /// ---
 bool queryDefined(ref MacroTable table, const(char)[] name) {
+	if (isDynamicBuiltinMacro(name)) return true;
 	immutable index = findIndex(table, name);
 	if (table.tracking == QueryTracking.recordExternal)
 		cast(void) recordExternalQuery(table, name, index);
@@ -447,13 +501,79 @@ bool isIdentContinue(char character) {
 
 // --- helpers -----------------------------------------------------------------
 
+private struct MacroDefByName {
+	alias Slot = uint;
+	alias Key = const(char)[];
+	const(creek.components.source.MacroDefinition)[] items;
+
+	const(char)[] keyOf(ref const uint slot) const @nogc nothrow { return fp.string.slice(items[slot].name); }
+	size_t hash(const(char)[] key) const @nogc nothrow { return cast(size_t) fp.algorithms.hashBytes(cast(const(ubyte)[]) key); }
+	bool equal(const(char)[] first, const(char)[] second) const @nogc nothrow { return first == second; }
+}
+
+private struct StringListByValue {
+	alias Slot = uint;
+	alias Key = const(char)[];
+	const(fp.string.String)[] items;
+
+	const(char)[] keyOf(ref const uint slot) const @nogc nothrow { return fp.string.slice(items[slot]); }
+	size_t hash(const(char)[] key) const @nogc nothrow { return cast(size_t) fp.algorithms.hashBytes(cast(const(ubyte)[]) key); }
+	bool equal(const(char)[] first, const(char)[] second) const @nogc nothrow { return first == second; }
+}
+
+private struct QueriedByName {
+	alias Slot = uint;
+	alias Key = const(char)[];
+	const(creek.components.source.QueriedMacro)[] items;
+
+	const(char)[] keyOf(ref const uint slot) const @nogc nothrow { return fp.string.slice(items[slot].name); }
+	size_t hash(const(char)[] key) const @nogc nothrow { return cast(size_t) fp.algorithms.hashBytes(cast(const(ubyte)[]) key); }
+	bool equal(const(char)[] first, const(char)[] second) const @nogc nothrow { return first == second; }
+}
+
+private bool indexMacroSlot(ref fp.hashtable.HashTable!uint index, const(creek.components.source.MacroDefinition)[] items, uint slot) {
+	if (index.isNull) {
+		index = fp.hashtable.create!uint();
+		if (index.isNull) return false;
+	}
+	return fp.hashtable.insert(MacroDefByName(items), index, slot) !is null;
+}
+
+private void removeDefinitionAt(ref MacroTable table, size_t existing, const(char)[] nameSlice) {
+	immutable count = fp.dynarray.size(table.definitions);
+	immutable lastIdx = count - 1;
+	if (!table.nameIndex.isNull) {
+		const view = MacroDefByName(fp.dynarray.slice(table.definitions));
+		fp.hashtable.remove(view, table.nameIndex, nameSlice);
+		if (existing < lastIdx) {
+			if (auto lastSlot = fp.hashtable.find(view, table.nameIndex, fp.string.slice(table.definitions[lastIdx].name)))
+				*lastSlot = cast(uint) existing;
+		}
+	}
+	creek.components.source.free(table.definitions[existing]);
+	if (existing < lastIdx) {
+		table.definitions[existing] = table.definitions[lastIdx];
+		table.definitions[lastIdx] = creek.components.source.MacroDefinition.init;
+	}
+	fp.dynarray.removeAt(table.definitions, lastIdx);
+}
+
 private size_t findIndex(ref const MacroTable table, const(char)[] name) {
+	if (fp.dynarray.size(table.definitions) == 0) return fp.pointer.notFound;
+	if (!table.nameIndex.isNull) {
+		if (const found = fp.hashtable.find(MacroDefByName(fp.dynarray.slice(table.definitions)), table.nameIndex, name))
+			return *found;
+		return fp.pointer.notFound;
+	}
 	foreach (index, ref item; fp.dynarray.slice(table.definitions))
 		if (fp.string.slice(item.name) == name) return index;
 	return fp.pointer.notFound;
 }
 
 private bool isLocallyDefined(ref const MacroTable table, const(char)[] name) {
+	if (fp.dynarray.size(table.localDefinedNames) == 0) return false;
+	if (!table.localNameIndex.isNull)
+		return fp.hashtable.find(StringListByValue(fp.dynarray.slice(table.localDefinedNames)), table.localNameIndex, name) !is null;
 	foreach (ref item; fp.dynarray.slice(table.localDefinedNames))
 		if (fp.string.slice(item) == name) return true;
 	return false;
@@ -463,9 +583,23 @@ private bool recordLocalName(ref MacroTable table, const(char)[] name) {
 	if (isLocallyDefined(table, name)) return true;
 	const copy = fp.string.clone(name);
 	if (copy.isNull) return false;
+	immutable newIdx = fp.dynarray.size(table.localDefinedNames);
 	if (!fp.dynarray.pushBack(table.localDefinedNames, cast(fp.string.String) copy.get)) {
 		auto owned = cast(fp.string.String) copy.get;
 		fp.string.free(owned);
+		return false;
+	}
+	if (table.localNameIndex.isNull) {
+		table.localNameIndex = fp.hashtable.create!uint();
+		if (table.localNameIndex.isNull) {
+			fp.string.free(table.localDefinedNames[newIdx]);
+			fp.dynarray.removeAt(table.localDefinedNames, newIdx);
+			return false;
+		}
+	}
+	if (fp.hashtable.insert(StringListByValue(fp.dynarray.slice(table.localDefinedNames)), table.localNameIndex, cast(uint) newIdx) is null) {
+		fp.string.free(table.localDefinedNames[newIdx]);
+		fp.dynarray.removeAt(table.localDefinedNames, newIdx);
 		return false;
 	}
 	return true;
@@ -476,15 +610,21 @@ private bool recordDelta(ref MacroTable table, ref const creek.components.source
 	const cloned = creek.components.source.cloneMacro(entry);
 	if (cloned.isNull) return false;
 	auto owned = cast(creek.components.source.MacroDefinition) cloned.get;
-	foreach (ref existing; fp.dynarray.slice(table.exportedDelta)) {
-		if (fp.string.slice(existing.name) == nameSlice) {
-			creek.components.source.free(existing);
-			existing = owned;
+	if (!table.deltaIndex.isNull) {
+		if (const found = fp.hashtable.find(MacroDefByName(fp.dynarray.slice(table.exportedDelta)), table.deltaIndex, nameSlice)) {
+			creek.components.source.free(table.exportedDelta[*found]);
+			table.exportedDelta[*found] = owned;
 			return true;
 		}
 	}
+	immutable newIdx = fp.dynarray.size(table.exportedDelta);
 	if (!fp.dynarray.pushBack(table.exportedDelta, owned)) {
 		creek.components.source.free(owned);
+		return false;
+	}
+	if (!indexMacroSlot(table.deltaIndex, fp.dynarray.slice(table.exportedDelta), cast(uint) newIdx)) {
+		creek.components.source.free(table.exportedDelta[newIdx]);
+		fp.dynarray.removeAt(table.exportedDelta, newIdx);
 		return false;
 	}
 	return true;
@@ -492,8 +632,9 @@ private bool recordDelta(ref MacroTable table, ref const creek.components.source
 
 private bool recordExternalQuery(ref MacroTable table, const(char)[] name, size_t index) {
 	if (isLocallyDefined(table, name)) return true;
-	foreach (ref item; fp.dynarray.slice(table.queriedExternal))
-		if (fp.string.slice(item.name) == name) return true;
+	if (!table.queriedIndex.isNull
+		&& fp.hashtable.find(QueriedByName(fp.dynarray.slice(table.queriedExternal)), table.queriedIndex, name) !is null)
+		return true;
 	creek.components.source.QueriedMacro snapshot;
 	const nameCopy = fp.string.clone(name);
 	if (nameCopy.isNull) return false;
@@ -509,8 +650,22 @@ private bool recordExternalQuery(ref MacroTable table, const(char)[] name, size_
 		}
 		snapshot.body = cast(fp.string.String) bodyCopy.get;
 	}
+	immutable newIdx = fp.dynarray.size(table.queriedExternal);
 	if (!fp.dynarray.pushBack(table.queriedExternal, snapshot)) {
 		creek.components.source.free(snapshot);
+		return false;
+	}
+	if (table.queriedIndex.isNull) {
+		table.queriedIndex = fp.hashtable.create!uint();
+		if (table.queriedIndex.isNull) {
+			creek.components.source.free(table.queriedExternal[newIdx]);
+			fp.dynarray.removeAt(table.queriedExternal, newIdx);
+			return false;
+		}
+	}
+	if (fp.hashtable.insert(QueriedByName(fp.dynarray.slice(table.queriedExternal)), table.queriedIndex, cast(uint) newIdx) is null) {
+		creek.components.source.free(table.queriedExternal[newIdx]);
+		fp.dynarray.removeAt(table.queriedExternal, newIdx);
 		return false;
 	}
 	return true;
@@ -522,8 +677,37 @@ private bool isHidden(const(char[])[] hidden, const(char)[] name) @safe {
 	return false;
 }
 
-private size_t scanQuoted(const(char)[] input, size_t start) @safe {
+/// Scans a DOIR multi-quote raw string (`"""..."""`, `""""...""""`, ...) starting at `start` in `input`.
+/// Matches DOIR's lexer rule: `n >= 3` opening quotes closed by the first run of `>= n` quotes.
+/// Returns `fp.pointer.notFound` when no balanced raw string starts at `start`.
+package size_t scanRawStringTokenEnd(const(char)[] input, size_t start) @safe {
+	if (start + 6 > input.length) return fp.pointer.notFound;
+	if (start > 0 && input[start - 1] == '"') return fp.pointer.notFound;
+	size_t openQuotes = 0;
+	while (start + openQuotes < input.length && input[start + openQuotes] == '"')
+		++openQuotes;
+	if (openQuotes < 3) return fp.pointer.notFound;
+	size_t cursor = start + openQuotes;
+	while (cursor < input.length) {
+		if (input[cursor] != '"') {
+			++cursor;
+			continue;
+		}
+		size_t run = 0;
+		while (cursor + run < input.length && input[cursor + run] == '"')
+			++run;
+		if (run >= openQuotes) return cursor + run;
+		cursor += run;
+	}
+	return fp.pointer.notFound;
+}
+
+private size_t scanQuoted(const(char)[] input, size_t start, RawStringScanning rawStrings = RawStringScanning.disabled) @safe {
 	immutable quote = input[start];
+	if (rawStrings == RawStringScanning.enabled && quote == '"') {
+		immutable rawEnd = scanRawStringTokenEnd(input, start);
+		if (rawEnd != fp.pointer.notFound) return rawEnd;
+	}
 	size_t cursor = start + 1;
 	while (cursor < input.length) {
 		if (input[cursor] == '\\' && cursor + 1 < input.length) {
@@ -554,6 +738,32 @@ private size_t scanNumberToken(const(char)[] input, size_t start) {
 	return cursor;
 }
 
+private bool isDynamicBuiltinMacro(const(char)[] name) @safe {
+	return name == "__FILE__" || name == "__LINE__" || name == "__COUNTER__";
+}
+
+private enum DynamicExpandStatus : ubyte { notDynamic, expanded, refused }
+
+private DynamicExpandStatus tryExpandDynamicMacro(ref MacroTable table, const(char)[] ident, ref fp.string.String output) {
+	if (ident == "__FILE__") {
+		if (!appendByte(output, '"')) return DynamicExpandStatus.refused;
+		foreach (byteChar; table.currentFile) {
+			if (byteChar == '"' || byteChar == '\\') {
+				if (!appendByte(output, '\\')) return DynamicExpandStatus.refused;
+			}
+			if (!appendByte(output, byteChar)) return DynamicExpandStatus.refused;
+		}
+		return appendByte(output, '"') ? DynamicExpandStatus.expanded : DynamicExpandStatus.refused;
+	}
+	if (ident == "__LINE__")
+		return fp.string.numbers.appendUnsigned(output, table.currentLine) ? DynamicExpandStatus.expanded : DynamicExpandStatus.refused;
+	if (ident == "__COUNTER__") {
+		immutable value = table.counter++;
+		return fp.string.numbers.appendUnsigned(output, value) ? DynamicExpandStatus.expanded : DynamicExpandStatus.refused;
+	}
+	return DynamicExpandStatus.notDynamic;
+}
+
 // bounded: `maxMacroExpansionDepth`, recursive macro rescanning
 private bool expandWithHidden(ref MacroTable table, const(char)[] input, ref fp.string.String output, const(char[])[] hidden, size_t depth) {
 	if (depth >= maxMacroExpansionDepth)
@@ -564,7 +774,7 @@ private bool expandWithHidden(ref MacroTable table, const(char)[] input, ref fp.
 		if (fp.string.size(output) > maxExpansionBytes) return false;
 		immutable byteChar = input[cursor];
 		if (byteChar == '"' || byteChar == '\'') {
-			immutable end = scanQuoted(input, cursor);
+			immutable end = scanQuoted(input, cursor, table.rawStrings);
 			if (!fp.string.concatenate(output, input[cursor .. end])) return false;
 			cursor = end;
 			continue;
@@ -587,6 +797,9 @@ private bool expandWithHidden(ref MacroTable table, const(char)[] input, ref fp.
 			if (!fp.string.concatenate(output, ident)) return false;
 			continue;
 		}
+		immutable dynStatus = tryExpandDynamicMacro(table, ident, output);
+		if (dynStatus == DynamicExpandStatus.refused) return false;
+		if (dynStatus == DynamicExpandStatus.expanded) continue;
 		const found = queryLookup(table, ident);
 		if (found is null) {
 			if (!fp.string.concatenate(output, ident)) return false;
@@ -605,7 +818,7 @@ private bool expandWithHidden(ref MacroTable table, const(char)[] input, ref fp.
 private bool expandObjectMacro(ref MacroTable table, const(creek.components.source.MacroDefinition)* macroDef, ref fp.string.String output, const(char[])[] hidden, size_t depth) {
 	fp.string.String pasted;
 	scope(exit) fp.string.free(pasted);
-	if (!applyTokenPaste(fp.string.slice(macroDef.body), pasted)) return false;
+	if (!applyTokenPaste(fp.string.slice(macroDef.body), pasted, table.rawStrings)) return false;
 
 	fp.dynarray.DynamicArray!(const(char)[]) nextHidden;
 	scope(exit) fp.dynarray.free(nextHidden);
@@ -626,7 +839,7 @@ private bool tryExpandFunctionMacro(ref MacroTable table, const(creek.components
 	fp.dynarray.DynamicArray!(const(char)[]) rawArgs;
 	scope(exit) fp.dynarray.free(rawArgs);
 	size_t closeCursor = probe + 1;
-	if (!parseMacroCallArguments(input, closeCursor, rawArgs))
+	if (!parseMacroCallArguments(input, closeCursor, rawArgs, table.rawStrings))
 		return fp.string.concatenate(output, ident);
 
 	cursor = closeCursor;
@@ -643,13 +856,13 @@ private bool tryExpandFunctionMacro(ref MacroTable table, const(creek.components
 	return expandWithHidden(table, fp.string.slice(substituted), output, fp.dynarray.slice(nextHidden), depth + 1);
 }
 
-private bool parseMacroCallArguments(const(char)[] input, ref size_t cursor, ref fp.dynarray.DynamicArray!(const(char)[]) args) {
+private bool parseMacroCallArguments(const(char)[] input, ref size_t cursor, ref fp.dynarray.DynamicArray!(const(char)[]) args, RawStringScanning rawStrings) {
 	size_t depth = 1;
 	size_t argStart = cursor;
 	while (cursor < input.length) {
 		immutable byteChar = input[cursor];
 		if (byteChar == '"' || byteChar == '\'') {
-			cursor = scanQuoted(input, cursor);
+			cursor = scanQuoted(input, cursor, rawStrings);
 			continue;
 		}
 		if (byteChar == '(') {
@@ -707,7 +920,7 @@ private bool substituteMacroBody(ref MacroTable table, const(creek.components.so
 	scope(exit) fp.string.free(stageOne);
 	if (!substituteTokens(table, macroDef, rawArgs, fp.string.slice(varArgsRaw), stageOne, hidden, depth))
 		return false;
-	return applyTokenPaste(fp.string.slice(stageOne), output);
+	return applyTokenPaste(fp.string.slice(stageOne), output, table.rawStrings);
 }
 
 // bounded: `maxMacroExpansionDepth`, parameter substitution
@@ -717,7 +930,7 @@ private bool substituteTokens(ref MacroTable table, const(creek.components.sourc
 	while (cursor < bodyText.length) {
 		immutable byteChar = bodyText[cursor];
 		if (byteChar == '"' || byteChar == '\'') {
-			immutable end = scanQuoted(bodyText, cursor);
+			immutable end = scanQuoted(bodyText, cursor, table.rawStrings);
 			if (!fp.string.concatenate(output, bodyText[cursor .. end])) return false;
 			cursor = end;
 			continue;
@@ -832,12 +1045,12 @@ private bool handleVaOpt(const(char)[] bodyText, ref size_t cursor, const(char)[
 	return true;
 }
 
-private bool applyTokenPaste(const(char)[] text, ref fp.string.String output) {
+private bool applyTokenPaste(const(char)[] text, ref fp.string.String output, RawStringScanning rawStrings) {
 	size_t cursor = 0;
 	while (cursor < text.length) {
 		immutable byteChar = text[cursor];
 		if (byteChar == '"' || byteChar == '\'') {
-			immutable end = scanQuoted(text, cursor);
+			immutable end = scanQuoted(text, cursor, rawStrings);
 			if (!fp.string.concatenate(output, text[cursor .. end])) return false;
 			cursor = end;
 			continue;
@@ -925,4 +1138,14 @@ private void trimTrailingHorizontalSpace(ref fp.string.String text) {
 	assert(fp.string.slice(out3) == "printf(\"hi\"  )", "empty __VA_OPT__ omits comma");
 	assert(expandText(table, "LOG(\"%d\", 1)", out4), "expands non-empty __VA_OPT__");
 	assert(fp.string.slice(out4) == "printf(\"%d\" , 1)", "non-empty __VA_OPT__ emits comma");
+
+	// Hash-indexed swap-remove on `#undef` keeps remaining entries intact and lookupable.
+	assert(undefineMacro(table, "SELF"), "undefines first macro");
+	assert(!isDefined(table, "SELF"), "removed macro is absent");
+	assert(isDefined(table, "LOG"), "swapped tail macro remains intact");
+	assert(isDefined(table, "NUM"), "untouched macro remains intact");
+	assert(undefineMacro(table, "NUM"), "undefines middle macro");
+	assert(isDefined(table, "ADD"), "surviving ADD macro stays valid");
+	assert(isDefined(table, "GLUE"), "surviving GLUE macro stays valid");
+	assert(isDefined(table, "LOG"), "surviving LOG macro stays valid");
 }

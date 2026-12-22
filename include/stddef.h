@@ -45,11 +45,13 @@ typedef __WINT_TYPE__ wint_t;
 #endif
 
 #if defined(_CREEK_STDDEF_ALL)
+#define __STDC_VERSION_STDDEF_H__ 202311L
 typedef typeof(nullptr) nullptr_t;
 typedef struct {
 	long long __max_align_ll;
 	long double __max_align_ld;
 } max_align_t;
 #define offsetof(type, member) __builtin_offsetof(type, member)
+#define unreachable() __builtin_unreachable()
 #undef _CREEK_STDDEF_ALL
 #endif

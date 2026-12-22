@@ -3,7 +3,7 @@
 #include <stdio.h>
 
 namespace meta = doir::std::meta;
-using namespace doir::std::types;
+using doir::std::types::size_bits;
 
 int add3(int a, int b, int c) {
 	return a + b + c;

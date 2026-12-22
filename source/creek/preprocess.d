@@ -5,6 +5,7 @@ static import creek.components.source;
 static import creek.driver;
 static import creek.preprocess_expr;
 static import creek.preprocess_macro;
+static import creek.types;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
@@ -44,6 +45,12 @@ enum string builtinStdalign = import("stdalign.h");
 enum string builtinStdatomic = import("stdatomic.h");
 /// Embedded `<complex.h>` builtin wrapper ensuring C23 `CMPLX`/`CMPLXF`/`CMPLXL`.
 enum string builtinComplex = import("complex.h");
+/// Embedded `<iso646.h>` builtin header (C23 §7.9 alternative operator macros; no-op in Creek dialect where tokens are lexical).
+enum string builtinIso646 = import("iso646.h");
+/// Embedded `<stdbit.h>` builtin header (ISO C23 §7.18 bit and byte utilities).
+enum string builtinStdbit = import("stdbit.h");
+/// Embedded `<stdckdint.h>` builtin header (ISO C23 §7.20 checked integer arithmetic).
+enum string builtinStdckdint = import("stdckdint.h");
 
 /// Classification of a header file's top-level include guard for opportunistic module promotion (`PP-Headers`).
 enum IncludeGuardKind : ubyte {
@@ -86,13 +93,18 @@ struct HeaderPromoteHook {
 /// Command-line style preprocessor configuration (`-I`, `-D`, `-U`, dialect, and header promotion hook).
 struct PreprocessOptions {
 	const(char[])[] includeDirs; /// User `-I` search directories checked before system include paths.
+	const(char[])[] systemIncludeDirs; /// Extra `-isystem` search directories checked after `-I` and before default system paths.
+	const(char[])[] forceIncludes; /// Files force-included via `-include` before the primary source text.
 	const(char[])[] defines; /// Command-line `-D` specs (`NAME` or `NAME=VALUE`).
 	const(char[])[] undefines; /// Command-line `-U` macro names removed after predefined macros.
 	creek.driver.Dialect dialect = creek.driver.Dialect.strictC23; /// Active language dialect.
+	creek.types.TargetDataModel targetModel = creek.types.TargetDataModel.lp64; /// Active target C data model (`machine.c_abi`).
 	HeaderPromoteHook promoteHook; /// Optional top-level header-to-DOIR-module promotion hook.
 	creek.preprocess_macro.QueryTracking tracking = creek.preprocess_macro.QueryTracking.disabled; /// External macro tracking mode.
 	size_t startSearchIndex = 0; /// Starting search index for `#include_next` inside a promoted header.
 	const(char)[] ignoreGuardMacro; /// Candidate header's own include guard excluded from `queriedExternalMacros`.
+	bool freestanding = false; /// True under `-ffreestanding` (sets `__STDC_HOSTED__` to `0`).
+	bool pthread = false; /// True under `-pthread` (defines `_REENTRANT` to `1`).
 }
 
 /// One disk file read transitively while preprocessing a candidate header (for on-disk cache staleness verification).
@@ -106,6 +118,7 @@ struct IncludedDep {
 struct PreprocessResult {
 	fp.string.String output; /// Preprocessed UTF-8 C23/Creek source text ready for `libparse`; owned.
 	fp.string.String errorMessage; /// First error diagnostic message when `ok` is false; owned.
+	fp.string.String warningText; /// Accumulated `#warning` lines emitted during preprocessing; owned.
 	creek.preprocess_macro.MacroTable macros; /// Final active macro state (plus tracked external queries & exported delta); owned.
 	fp.dynarray.DynamicArray!IncludedDep includedDeps; /// Transitive disk headers read during preprocessing; owned.
 	ecrs.registry.EntityId unitEntity = ecrs.registry.invalidEntity; /// Entity in `store` carrying `OriginMap` and `ImportedHeaders`.
@@ -130,6 +143,7 @@ struct PreprocessResult {
 void free(ref PreprocessResult result) {
 	fp.string.free(result.output);
 	fp.string.free(result.errorMessage);
+	fp.string.free(result.warningText);
 	creek.preprocess_macro.free(result.macros);
 	foreach (ref dep; fp.dynarray.slice(result.includedDeps))
 		fp.string.free(dep.path);
@@ -185,6 +199,9 @@ PreprocessResult preprocessSource(ref ecrs.context.Context store, const(char)[] 
 			return failPreprocess(result, 0, "out of memory initializing predefined macros");
 	}
 	result.macros.tracking = options.tracking;
+	result.macros.rawStrings = options.dialect == creek.driver.Dialect.creek
+		? creek.preprocess_macro.RawStringScanning.enabled
+		: creek.preprocess_macro.RawStringScanning.disabled;
 	if (options.ignoreGuardMacro.length > 0 && !creek.preprocess_macro.markLocalMacro(result.macros, options.ignoreGuardMacro))
 		return failPreprocess(result, 0, "out of memory recording include guard name");
 
@@ -195,6 +212,12 @@ PreprocessResult preprocessSource(ref ecrs.context.Context store, const(char)[] 
 	immutable fileEntity = creek.components.source.registerSourceFile(store, filePath, source, creek.components.source.SourceOriginKind.syntheticBuffer);
 	if (fileEntity == ecrs.registry.invalidEntity)
 		return failPreprocess(result, 0, "out of memory registering source file");
+
+	if (!processForceIncludes(context, filePath, options.forceIncludes)) {
+		if (fp.string.size(result.errorMessage) == 0)
+			cast(void) setError(result, 0, "processing `-include` file failed");
+		return result;
+	}
 
 	if (!processFile(context, filePath, source, fileEntity, options.startSearchIndex, 0)) {
 		if (fp.string.size(result.errorMessage) == 0)
@@ -235,6 +258,77 @@ void freeResolvedHeaderFile(ref ResolvedHeaderFile resolved) {
 	fp.string.free(resolved.canonicalPath);
 	fp.string.free(resolved.ownedText);
 	resolved = ResolvedHeaderFile.init;
+}
+
+/// Lexically normalizes a POSIX file path by collapsing duplicate slashes, `.` segments, and `..` parent traversals (`PP-Headers`, `CK-Import`).
+/// Virtual paths starting with `<` (such as `<builtin>/stddef.h` or `<stdin>`) are preserved verbatim.
+///
+/// Params:
+///   rawPath = Input file path to normalize.
+///
+/// Returns: Owned normalized path string, or an empty `String` on empty input or allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import fp.string;
+/// auto cleanAbs = normalizeFilePath("/a/b/.././c.ck");
+/// scope(exit) fp.string.free(cleanAbs);
+/// assert(fp.string.slice(cleanAbs) == "/a/c.ck");
+/// auto cleanRel = normalizeFilePath("./sub/../common.ck");
+/// scope(exit) fp.string.free(cleanRel);
+/// assert(fp.string.slice(cleanRel) == "common.ck");
+/// ---
+fp.string.String normalizeFilePath(const(char)[] rawPath) {
+	if (rawPath.length == 0) return fp.string.String.init;
+	if (rawPath[0] == '<') {
+		const copy = fp.string.clone(rawPath);
+		return copy.isNull ? fp.string.String.init : cast(fp.string.String) copy.get;
+	}
+	immutable isAbsolute = rawPath[0] == '/';
+	fp.dynarray.DynamicArray!(const(char)[]) segments;
+	scope(exit) fp.dynarray.free(segments);
+	size_t cursor = 0;
+	while (cursor < rawPath.length) {
+		while (cursor < rawPath.length && rawPath[cursor] == '/') ++cursor;
+		immutable start = cursor;
+		while (cursor < rawPath.length && rawPath[cursor] != '/') ++cursor;
+		const segment = rawPath[start .. cursor];
+		if (segment.length == 0 || segment == ".") continue;
+		if (segment == "..") {
+			immutable count = fp.dynarray.size(segments);
+			if (count > 0 && segments[count - 1] != "..")
+				cast(void) fp.dynarray.removeLast(segments, 1);
+			else if (!isAbsolute && !fp.dynarray.pushBack(segments, segment))
+				return fp.string.String.init;
+			continue;
+		}
+		if (!fp.dynarray.pushBack(segments, segment))
+			return fp.string.String.init;
+	}
+	return joinNormalizedSegments(isAbsolute, fp.dynarray.slice(segments));
+}
+
+private fp.string.String joinNormalizedSegments(bool isAbsolute, const(const(char)[])[] segments) {
+	fp.string.String output;
+	if (isAbsolute && !fp.string.concatenate(output, "/")) {
+		fp.string.free(output);
+		return fp.string.String.init;
+	}
+	foreach (index, segment; segments) {
+		if (index > 0 && !fp.string.concatenate(output, "/")) {
+			fp.string.free(output);
+			return fp.string.String.init;
+		}
+		if (!fp.string.concatenate(output, segment)) {
+			fp.string.free(output);
+			return fp.string.String.init;
+		}
+	}
+	if (!isAbsolute && segments.length == 0 && !fp.string.concatenate(output, ".")) {
+		fp.string.free(output);
+		return fp.string.String.init;
+	}
+	return output;
 }
 
 /// Locates and reads a header specified as `<name.h>` or `"name.h"` using `currentFile`, embedded freestanding headers, `includeDirs`, and standard system paths.
@@ -295,6 +389,7 @@ IncludeGuardKind detectIncludeGuard(const(char)[] source) {
 /// Params:
 ///   input = Raw UTF-8 source text.
 ///   output = Destination string buffer receiving normalized text.
+///   rawStrings = Whether DOIR multi-quote raw strings (`"""..."""`) are preserved verbatim without line splicing or comment stripping.
 ///
 /// Returns: True on success, or false on allocation refusal.
 ///
@@ -306,11 +401,11 @@ IncludeGuardKind detectIncludeGuard(const(char)[] source) {
 /// assert(normalizeSource("int /* c */ x = 1; // tail\n", clean));
 /// assert(fp.string.slice(clean) == "int   x = 1;  \n");
 /// ---
-bool normalizeSource(const(char)[] input, ref fp.string.String output) {
+bool normalizeSource(const(char)[] input, ref fp.string.String output, creek.preprocess_macro.RawStringScanning rawStrings = creek.preprocess_macro.RawStringScanning.disabled) {
 	fp.string.String spliced;
 	scope(exit) fp.string.free(spliced);
-	if (!splicePhysicalLines(input, spliced)) return false;
-	return stripComments(fp.string.slice(spliced), output);
+	if (!splicePhysicalLines(input, spliced, rawStrings)) return false;
+	return stripComments(fp.string.slice(spliced), output, rawStrings);
 }
 
 /// Resolves an embedded compiler-builtin freestanding header by angle-bracket name, or returns null when not a builtin header.
@@ -334,6 +429,9 @@ const(char)[] lookupBuiltinHeader(const(char)[] headerName) @safe {
 	if (headerName == "stdalign.h") return builtinStdalign;
 	if (headerName == "stdatomic.h") return builtinStdatomic;
 	if (headerName == "complex.h") return builtinComplex;
+	if (headerName == "iso646.h") return builtinIso646;
+	if (headerName == "stdbit.h") return builtinStdbit;
+	if (headerName == "stdckdint.h") return builtinStdckdint;
 	return null;
 }
 
@@ -353,6 +451,8 @@ private struct PreprocessContext {
 	PreprocessResult* result = null;
 	creek.components.source.OriginMap originMap;
 	fp.dynarray.DynamicArray!(fp.string.String) onceFiles;
+	fp.dynarray.DynamicArray!size_t packStack;
+	size_t currentPackAlign = 0;
 	size_t braceDepth = 0;
 	size_t parenDepth = 0;
 }
@@ -362,6 +462,7 @@ private void freeContext(ref PreprocessContext context) {
 	foreach (ref item; fp.dynarray.slice(context.onceFiles))
 		fp.string.free(item);
 	fp.dynarray.free(context.onceFiles);
+	fp.dynarray.free(context.packStack);
 }
 
 private PreprocessResult failPreprocess(ref PreprocessResult result, size_t line, const(char)[] message) {
@@ -383,9 +484,31 @@ private bool appendByte(ref fp.string.String text, char byteChar) {
 	return fp.string.concatenate(text, single[]);
 }
 
-private bool splicePhysicalLines(const(char)[] input, ref fp.string.String output) {
+private bool appendRawStringNormalizedNewlines(const(char)[] slice, ref fp.string.String output) {
+	size_t cursor = 0;
+	while (cursor < slice.length) {
+		if (slice[cursor] == '\r') {
+			if (!appendByte(output, '\n')) return false;
+			cursor += (cursor + 1 < slice.length && slice[cursor + 1] == '\n') ? 2 : 1;
+			continue;
+		}
+		if (!appendByte(output, slice[cursor])) return false;
+		++cursor;
+	}
+	return true;
+}
+
+private bool splicePhysicalLines(const(char)[] input, ref fp.string.String output, creek.preprocess_macro.RawStringScanning rawStrings) {
 	size_t cursor = 0;
 	while (cursor < input.length) {
+		if (rawStrings == creek.preprocess_macro.RawStringScanning.enabled && input[cursor] == '"') {
+			immutable rawEnd = creek.preprocess_macro.scanRawStringTokenEnd(input, cursor);
+			if (rawEnd != fp.pointer.notFound) {
+				if (!appendRawStringNormalizedNewlines(input[cursor .. rawEnd], output)) return false;
+				cursor = rawEnd;
+				continue;
+			}
+		}
 		if (input[cursor] == '\\') {
 			if (cursor + 1 < input.length && input[cursor + 1] == '\n') {
 				cursor += 2;
@@ -407,11 +530,19 @@ private bool splicePhysicalLines(const(char)[] input, ref fp.string.String outpu
 	return true;
 }
 
-private bool stripComments(const(char)[] input, ref fp.string.String output) {
+private bool stripComments(const(char)[] input, ref fp.string.String output, creek.preprocess_macro.RawStringScanning rawStrings) {
 	size_t cursor = 0;
 	while (cursor < input.length) {
 		immutable byteChar = input[cursor];
 		if (byteChar == '"' || byteChar == '\'') {
+			if (rawStrings == creek.preprocess_macro.RawStringScanning.enabled && byteChar == '"') {
+				immutable rawEnd = creek.preprocess_macro.scanRawStringTokenEnd(input, cursor);
+				if (rawEnd != fp.pointer.notFound) {
+					if (!fp.string.concatenate(output, input[cursor .. rawEnd])) return false;
+					cursor = rawEnd;
+					continue;
+				}
+			}
 			immutable start = cursor;
 			++cursor;
 			while (cursor < input.length) {
@@ -450,10 +581,12 @@ private bool stripComments(const(char)[] input, ref fp.string.String output) {
 }
 
 private bool populatePredefinedMacros(ref creek.preprocess_macro.MacroTable macros, ref const PreprocessOptions options) {
-	static immutable string[2][41] builtins = [
+	static immutable string[2][43] builtins = [
 		["__STDC__", "1"],
 		["__STDC_HOSTED__", "1"],
 		["__STDC_VERSION__", "202311L"],
+		["__DATE__", "\"Jan  1 1970\""],
+		["__TIME__", "\"00:00:00\""],
 		["__CREEK__", "1"],
 		["__CREEK_EXTENSIONS__", "1"],
 		["__STDC_EMBED_NOT_FOUND__", "0"],
@@ -495,13 +628,45 @@ private bool populatePredefinedMacros(ref creek.preprocess_macro.MacroTable macr
 	];
 	foreach (pair; builtins)
 		if (!creek.preprocess_macro.defineObject(macros, pair[0], pair[1])) return false;
+	if (options.freestanding && !creek.preprocess_macro.defineObject(macros, "__STDC_HOSTED__", "0")) return false;
+	if (options.pthread && !creek.preprocess_macro.defineObject(macros, "_REENTRANT", "1")) return false;
 	if (!defineBuiltinNumericLimits(macros)) return false;
+	if (!applyTargetModelMacros(macros, options.targetModel)) return false;
 	if (options.dialect == creek.driver.Dialect.creek)
 		if (!creek.preprocess_macro.defineObject(macros, "__CREEK_DIALECT__", "1")) return false;
 	foreach (spec; options.defines)
 		if (!applyCommandLineDefine(macros, spec)) return false;
 	foreach (name; options.undefines)
 		if (name.length > 0 && !creek.preprocess_macro.undefineMacro(macros, name)) return false;
+	return true;
+}
+
+private bool applyTargetModelMacros(ref creek.preprocess_macro.MacroTable macros, creek.types.TargetDataModel model) {
+	if (model == creek.types.TargetDataModel.lp64) return true;
+	if (model == creek.types.TargetDataModel.lp64DoubleLdouble)
+		return creek.preprocess_macro.defineObject(macros, "__SIZEOF_LONG_DOUBLE__", "8");
+	// ILP32 overrides (`x86_32_linux`): 32-bit `long`, pointers, `size_t`, and 8-byte `long double`.
+	cast(void) creek.preprocess_macro.undefineMacro(macros, "__x86_64__");
+	cast(void) creek.preprocess_macro.undefineMacro(macros, "__amd64__");
+	cast(void) creek.preprocess_macro.undefineMacro(macros, "__LP64__");
+	cast(void) creek.preprocess_macro.undefineMacro(macros, "_LP64");
+	static immutable string[2][13] ilp32Defs = [
+		["__i386__", "1"],
+		["__ILP32__", "1"],
+		["_ILP32", "1"],
+		["__WORDSIZE", "32"],
+		["__SIZEOF_POINTER__", "4"],
+		["__SIZEOF_LONG__", "4"],
+		["__SIZEOF_SIZE_T__", "4"],
+		["__SIZEOF_LONG_DOUBLE__", "8"],
+		["__LONG_MAX__", "2147483647L"],
+		["__SIZE_MAX__", "4294967295UL"],
+		["__INT64_TYPE__", "long long"],
+		["__UINT64_TYPE__", "unsigned long long"],
+		["__INT64_MAX__", "9223372036854775807LL"],
+	];
+	foreach (pair; ilp32Defs)
+		if (!creek.preprocess_macro.defineObject(macros, pair[0], pair[1])) return false;
 	return true;
 }
 
@@ -599,26 +764,80 @@ private bool markOnceFile(ref PreprocessContext context, const(char)[] canonical
 	return true;
 }
 
+private creek.preprocess_macro.RawStringScanning rawStringModeForFile(ref const PreprocessContext context, const(char)[] filePath, size_t includeDepth) @safe {
+	if (context.options.dialect != creek.driver.Dialect.creek)
+		return creek.preprocess_macro.RawStringScanning.disabled;
+	if (includeDepth == 0 || fp.string.endsWith(filePath, ".ck") || fp.string.endsWith(filePath, ".hk"))
+		return creek.preprocess_macro.RawStringScanning.enabled;
+	return creek.preprocess_macro.RawStringScanning.disabled;
+}
+
+private void extendLinePastRawStrings(const(char)[] text, size_t lineStart, ref size_t lineEnd, ref size_t lineNumber) @safe {
+	size_t scan = lineStart;
+	while (scan < lineEnd) {
+		immutable byteChar = text[scan];
+		if (byteChar == '"') {
+			immutable rawEnd = creek.preprocess_macro.scanRawStringTokenEnd(text, scan);
+			if (rawEnd != fp.pointer.notFound) {
+				if (rawEnd > lineEnd) {
+					foreach (byteVal; text[lineEnd .. rawEnd])
+						if (byteVal == '\n') ++lineNumber;
+					lineEnd = rawEnd;
+					while (lineEnd < text.length && text[lineEnd] != '\n') ++lineEnd;
+				}
+				scan = rawEnd;
+				continue;
+			}
+		}
+		if (byteChar == '"' || byteChar == '\'') {
+			++scan;
+			while (scan < lineEnd && text[scan] != byteChar) {
+				if (text[scan] == '\\' && scan + 1 < lineEnd) scan += 2;
+				else ++scan;
+			}
+			if (scan < lineEnd) ++scan;
+			continue;
+		}
+		++scan;
+	}
+}
+
 // bounded: `maxIncludeDepth`, recursive `#include` file processing
 private bool processFile(ref PreprocessContext context, const(char)[] filePath, const(char)[] rawText, ecrs.registry.EntityId fileEntity, size_t searchIndex, size_t includeDepth) {
 	if (includeDepth >= maxIncludeDepth)
 		return setError(*context.result, 0, "PP-Limits: include nesting depth exceeded");
 	if (isOnceMarked(context, filePath)) return true;
 
+	immutable fileRawMode = rawStringModeForFile(context, filePath, includeDepth);
+	immutable savedRawMode = context.result.macros.rawStrings;
+	context.result.macros.rawStrings = fileRawMode;
+	scope(exit) context.result.macros.rawStrings = savedRawMode;
+
 	fp.string.String clean;
 	scope(exit) fp.string.free(clean);
-	if (!normalizeSource(rawText, clean))
+	if (!normalizeSource(rawText, clean, fileRawMode))
 		return setError(*context.result, 0, "out of memory normalizing source");
 	const text = fp.string.slice(clean);
 
 	fp.dynarray.DynamicArray!ConditionalFrame stack;
 	scope(exit) fp.dynarray.free(stack);
 
+	const savedFile = context.result.macros.currentFile;
+	immutable savedLine = context.result.macros.currentLine;
+	context.result.macros.currentFile = filePath;
+	scope(exit) {
+		context.result.macros.currentFile = savedFile;
+		context.result.macros.currentLine = savedLine;
+	}
 	size_t cursor = 0;
 	size_t lineNumber = 1;
 	while (cursor < text.length) {
+		context.result.macros.currentLine = lineNumber;
 		immutable lineStart = cursor;
 		while (cursor < text.length && text[cursor] != '\n') ++cursor;
+		const firstTrimmed = trimHorizontal(text[lineStart .. cursor]);
+		if (fileRawMode == creek.preprocess_macro.RawStringScanning.enabled && !(firstTrimmed.length > 0 && firstTrimmed[0] == '#'))
+			extendLinePastRawStrings(text, lineStart, cursor, lineNumber);
 		const line = text[lineStart .. cursor];
 		if (cursor < text.length && text[cursor] == '\n') ++cursor;
 
@@ -627,7 +846,7 @@ private bool processFile(ref PreprocessContext context, const(char)[] filePath, 
 			if (!handleDirective(context, trimmed[1 .. $], filePath, searchIndex, includeDepth, lineNumber, stack))
 				return false;
 		} else if (isActive(stack)) {
-			if (!emitExpandedLogicalLine(context, line, text, cursor, lineNumber, fileEntity, lineStart))
+			if (!emitExpandedLogicalLine(context, line, text, cursor, lineNumber, fileEntity, lineStart, filePath))
 				return false;
 		}
 		++lineNumber;
@@ -644,14 +863,14 @@ private bool isActive(ref const fp.dynarray.DynamicArray!ConditionalFrame stack)
 	return top.parentActive && top.branchActive;
 }
 
-private bool emitExpandedLogicalLine(ref PreprocessContext context, const(char)[] firstLine, const(char)[] fullText, ref size_t cursor, ref size_t lineNumber, ecrs.registry.EntityId fileEntity, size_t sourceStart) {
+private bool emitExpandedLogicalLine(ref PreprocessContext context, const(char)[] firstLine, const(char)[] fullText, ref size_t cursor, ref size_t lineNumber, ecrs.registry.EntityId fileEntity, size_t sourceStart, const(char)[] currentFile) {
 	fp.string.String joined;
 	scope(exit) fp.string.free(joined);
 	const(char)[] logicalLine = firstLine;
 
-	if (hasUnclosedFunctionMacroCall(context.result.macros, firstLine)) {
+	if (needsNextLineForMacroCall(context.result.macros, firstLine, fullText, cursor)) {
 		if (!fp.string.concatenate(joined, firstLine)) return false;
-		while (cursor < fullText.length && hasUnclosedFunctionMacroCall(context.result.macros, fp.string.slice(joined))) {
+		while (cursor < fullText.length && needsNextLineForMacroCall(context.result.macros, fp.string.slice(joined), fullText, cursor)) {
 			immutable nextStart = cursor;
 			while (cursor < fullText.length && fullText[cursor] != '\n') ++cursor;
 			const nextLine = fullText[nextStart .. cursor];
@@ -663,8 +882,17 @@ private bool emitExpandedLogicalLine(ref PreprocessContext context, const(char)[
 	}
 
 	immutable outStart = fp.string.size(context.result.output);
-	if (!creek.preprocess_macro.expandText(context.result.macros, logicalLine, context.result.output))
+	fp.string.String expandedLine;
+	scope(exit) fp.string.free(expandedLine);
+	if (!creek.preprocess_macro.expandText(context.result.macros, logicalLine, expandedLine))
 		return setError(*context.result, lineNumber, "PP-Limits: macro expansion failed or exceeded limit");
+	const expandedSlice = fp.string.slice(expandedLine);
+	if (fp.string.contains(expandedSlice, "_Pragma")) {
+		if (!emitLineHandlingPragmaOperators(context, expandedSlice, currentFile))
+			return setError(*context.result, lineNumber, "out of memory processing `_Pragma`");
+	} else if (!fp.string.concatenate(context.result.output, expandedSlice)) {
+		return setError(*context.result, lineNumber, "out of memory appending output line");
+	}
 	if (!appendByte(context.result.output, '\n'))
 		return setError(*context.result, lineNumber, "out of memory appending output line");
 	immutable outEnd = fp.string.size(context.result.output);
@@ -675,6 +903,96 @@ private bool emitExpandedLogicalLine(ref PreprocessContext context, const(char)[
 	return creek.components.source.appendOriginSpan(context.originMap, creek.components.source.OriginSpan(outStart, outEnd, sourceStart, sourceStart + firstLine.length, fileEntity));
 }
 
+private bool needsNextLineForMacroCall(ref const creek.preprocess_macro.MacroTable macros, const(char)[] line, const(char)[] fullText, size_t cursor) {
+	if (hasUnclosedFunctionMacroCall(macros, line)) return true;
+	return hasTrailingFunctionMacroIdent(macros, line) && nextNonEmptyLineStartsWithParen(fullText, cursor);
+}
+
+private bool hasTrailingFunctionMacroIdent(ref const creek.preprocess_macro.MacroTable macros, const(char)[] line) {
+	size_t end = line.length;
+	while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == '\r')) --end;
+	if (end == 0 || !creek.preprocess_macro.isIdentContinue(line[end - 1])) return false;
+	size_t start = end;
+	while (start > 0 && creek.preprocess_macro.isIdentContinue(line[start - 1])) --start;
+	if (!creek.preprocess_macro.isIdentStart(line[start])) return false;
+	return creek.preprocess_macro.isFunctionLikeMacro(macros, line[start .. end]);
+}
+
+private bool nextNonEmptyLineStartsWithParen(const(char)[] fullText, size_t cursor) @safe {
+	size_t scan = cursor;
+	while (scan < fullText.length) {
+		while (scan < fullText.length && (fullText[scan] == ' ' || fullText[scan] == '\t' || fullText[scan] == '\r')) ++scan;
+		if (scan >= fullText.length) return false;
+		if (fullText[scan] == '\n') { ++scan; continue; }
+		return fullText[scan] == '(';
+	}
+	return false;
+}
+
+private bool emitLineHandlingPragmaOperators(ref PreprocessContext context, const(char)[] line, const(char)[] currentFile) {
+	size_t cursor = 0;
+	while (cursor < line.length) {
+		immutable byteChar = line[cursor];
+		if (byteChar == '"' || byteChar == '\'') {
+			size_t end = cursor + 1;
+			while (end < line.length && line[end] != byteChar) {
+				if (line[end] == '\\' && end + 1 < line.length) end += 2;
+				else ++end;
+			}
+			if (end < line.length) ++end;
+			if (!fp.string.concatenate(context.result.output, line[cursor .. end])) return false;
+			cursor = end;
+			continue;
+		}
+		if (creek.preprocess_macro.isIdentStart(byteChar)) {
+			immutable start = cursor;
+			while (cursor < line.length && creek.preprocess_macro.isIdentContinue(line[cursor])) ++cursor;
+			const ident = line[start .. cursor];
+			if (ident == "_Pragma") {
+				size_t afterPragma = cursor;
+				fp.string.String destringized;
+				scope(exit) fp.string.free(destringized);
+				if (parsePragmaOperatorCall(line, afterPragma, destringized)) {
+					if (!handlePragma(context, trimHorizontal(fp.string.slice(destringized)), currentFile)) return false;
+					cursor = afterPragma;
+					continue;
+				}
+			}
+			if (!fp.string.concatenate(context.result.output, ident)) return false;
+			continue;
+		}
+		if (!appendByte(context.result.output, byteChar)) return false;
+		++cursor;
+	}
+	return true;
+}
+
+private bool parsePragmaOperatorCall(const(char)[] line, ref size_t cursor, ref fp.string.String output) {
+	size_t scan = cursor;
+	while (scan < line.length && (line[scan] == ' ' || line[scan] == '\t')) ++scan;
+	if (scan >= line.length || line[scan] != '(') return false;
+	++scan;
+	while (scan < line.length && (line[scan] == ' ' || line[scan] == '\t')) ++scan;
+	if (scan < line.length && (line[scan] == 'L' || line[scan] == 'u' || line[scan] == 'U')) ++scan;
+	if (scan >= line.length || line[scan] != '"') return false;
+	++scan;
+	while (scan < line.length && line[scan] != '"') {
+		if (line[scan] == '\\' && scan + 1 < line.length && (line[scan + 1] == '"' || line[scan + 1] == '\\')) {
+			if (!appendByte(output, line[scan + 1])) return false;
+			scan += 2;
+		} else {
+			if (!appendByte(output, line[scan])) return false;
+			++scan;
+		}
+	}
+	if (scan >= line.length || line[scan] != '"') return false;
+	++scan;
+	while (scan < line.length && (line[scan] == ' ' || line[scan] == '\t')) ++scan;
+	if (scan >= line.length || line[scan] != ')') return false;
+	cursor = scan + 1;
+	return true;
+}
+
 private bool hasUnclosedFunctionMacroCall(ref const creek.preprocess_macro.MacroTable macros, const(char)[] line) {
 	long openParens = 0;
 	bool sawFunctionMacro = false;
@@ -682,6 +1000,10 @@ private bool hasUnclosedFunctionMacroCall(ref const creek.preprocess_macro.Macro
 	while (cursor < line.length) {
 		immutable byteChar = line[cursor];
 		if (byteChar == '"' || byteChar == '\'') {
+			if (macros.rawStrings == creek.preprocess_macro.RawStringScanning.enabled && byteChar == '"') {
+				immutable rawEnd = creek.preprocess_macro.scanRawStringTokenEnd(line, cursor);
+				if (rawEnd != fp.pointer.notFound) { cursor = rawEnd; continue; }
+			}
 			++cursor;
 			while (cursor < line.length && line[cursor] != byteChar) {
 				if (line[cursor] == '\\' && cursor + 1 < line.length) cursor += 2;
@@ -693,7 +1015,7 @@ private bool hasUnclosedFunctionMacroCall(ref const creek.preprocess_macro.Macro
 		if (creek.preprocess_macro.isIdentStart(byteChar)) {
 			immutable start = cursor;
 			while (cursor < line.length && creek.preprocess_macro.isIdentContinue(line[cursor])) ++cursor;
-			if (openParens == 0 && isFunctionMacro(macros, line[start .. cursor])) {
+			if (openParens == 0 && creek.preprocess_macro.isFunctionLikeMacro(macros, line[start .. cursor])) {
 				size_t probe = cursor;
 				while (probe < line.length && (line[probe] == ' ' || line[probe] == '\t')) ++probe;
 				if (probe < line.length && line[probe] == '(') sawFunctionMacro = true;
@@ -710,18 +1032,15 @@ private bool hasUnclosedFunctionMacroCall(ref const creek.preprocess_macro.Macro
 	return sawFunctionMacro && openParens > 0;
 }
 
-private bool isFunctionMacro(ref const creek.preprocess_macro.MacroTable macros, const(char)[] name) {
-	foreach (ref item; fp.dynarray.slice(macros.definitions))
-		if (fp.string.slice(item.name) == name)
-			return item.kind == creek.components.source.MacroKind.functionLike;
-	return false;
-}
-
 private void updateStructuralDepth(ref PreprocessContext context, const(char)[] slice) @safe {
 	size_t cursor = 0;
 	while (cursor < slice.length) {
 		immutable byteChar = slice[cursor];
 		if (byteChar == '"' || byteChar == '\'') {
+			if (context.result.macros.rawStrings == creek.preprocess_macro.RawStringScanning.enabled && byteChar == '"') {
+				immutable rawEnd = creek.preprocess_macro.scanRawStringTokenEnd(slice, cursor);
+				if (rawEnd != fp.pointer.notFound) { cursor = rawEnd; continue; }
+			}
 			++cursor;
 			while (cursor < slice.length && slice[cursor] != byteChar) {
 				if (slice[cursor] == '\\' && cursor + 1 < slice.length) cursor += 2;
@@ -762,8 +1081,25 @@ private bool handleDirective(ref PreprocessContext context, const(char)[] afterH
 	if (directive == "embed") return handleEmbed(context, rest, currentFile, searchIndex, lineNumber);
 	if (directive == "pragma") return handlePragma(context, rest, currentFile);
 	if (directive == "error") return setError(*context.result, lineNumber, rest.length > 0 ? rest : "#error directive");
-	if (directive == "warning" || directive == "line") return true;
+	if (directive == "warning") return recordWarning(*context.result, currentFile, lineNumber, rest);
+	if (directive == "line") return true;
 	return true;
+}
+
+private bool recordWarning(ref PreprocessResult result, const(char)[] currentFile, size_t lineNumber, const(char)[] rest) {
+	const trimmed = fp.string.trim(rest);
+	const bodyText = trimmed.length > 0 ? trimmed : "#warning directive";
+	if (!fp.string.concatenate(result.warningText, "warning: ")) return false;
+	if (currentFile.length > 0) {
+		if (!fp.string.concatenate(result.warningText, currentFile)
+			|| !fp.string.concatenate(result.warningText, ":")
+			|| !fp.string.numbers.appendUnsigned(result.warningText, lineNumber)
+			|| !fp.string.concatenate(result.warningText, ": "))
+			return false;
+	}
+	return fp.string.concatenate(result.warningText, "#warning ")
+		&& fp.string.concatenate(result.warningText, bodyText)
+		&& fp.string.concatenate(result.warningText, "\n");
 }
 
 private bool handleConditionalOpen(ref PreprocessContext context, const(char)[] directive, const(char)[] rest, const(char)[] currentFile, size_t searchIndex, size_t lineNumber, ref fp.dynarray.DynamicArray!ConditionalFrame stack) {
@@ -896,8 +1232,7 @@ private bool rewriteIfOperators(ref PreprocessContext context, const(char)[] inp
 			continue;
 		}
 		if (ident == "__has_builtin") {
-			if (!skipBalancedCall(input, cursor)) return false;
-			if (!appendByte(output, '0')) return false;
+			if (!rewriteHasBuiltinOperator(input, cursor, output)) return false;
 			continue;
 		}
 		if (!fp.string.concatenate(output, ident)) return false;
@@ -942,6 +1277,23 @@ private bool rewriteHasAttrOperator(bool isC23, const(char)[] input, ref size_t 
 	return fp.string.concatenate(output, valueText);
 }
 
+private bool isSupportedCreekAttrLeaf(const(char)[] leaf) @safe {
+	if (fp.string.startsWith(leaf, "cxx::")) {
+		const sub = leaf["cxx::".length .. $];
+		return sub == "method" || sub == "static_method" || sub == "class"
+			|| sub == "reference" || sub == "rvalue_reference"
+			|| sub == "constructor" || sub == "copy_constructor" || sub == "move_constructor"
+			|| sub == "destructor" || sub == "non_trivial" || sub == "template"
+			|| sub == "virtual" || sub == "vtable" || sub == "noexcept";
+	}
+	return leaf == "attribute" || leaf == "ecrs"
+		|| leaf == "lvalue" || leaf == "comptime_only"
+		|| leaf == "link_name" || leaf == "unmangled" || leaf == "export_specialization" || leaf == "instantiate"
+		|| leaf == "abi" || leaf == "mangler" || leaf == "section" || leaf == "optimize"
+		|| leaf == "switch_policy" || leaf == "compile_for" || leaf == "move_only"
+		|| leaf == "internal" || leaf == "panic_handler";
+}
+
 private const(char)[] evaluateHasCAttribute(const(char)[] token) @safe {
 	if (token.length == 0) return "0";
 	const clean = fp.string.startsWith(token, "::") ? token[2 .. $] : token;
@@ -952,13 +1304,8 @@ private const(char)[] evaluateHasCAttribute(const(char)[] token) @safe {
 			return "202311L";
 		return "0";
 	}
-	if (fp.string.startsWith(clean, "creek::")) {
-		const leaf = clean["creek::".length .. $];
-		if (leaf == "attribute" || leaf == "ecrs" || leaf == "method" || leaf == "cxx_class"
-			|| leaf == "link_name" || leaf == "unmangled" || leaf == "export_specialization" || leaf == "instantiate")
-			return "1";
-		return "0";
-	}
+	if (fp.string.startsWith(clean, "creek::"))
+		return isSupportedCreekAttrLeaf(clean["creek::".length .. $]) ? "1" : "0";
 	if (fp.string.startsWith(clean, "gnu::"))
 		return isSupportedGnuAttrName(stripAttrUnderscores(clean["gnu::".length .. $])) ? "1" : "0";
 	return "0";
@@ -974,8 +1321,42 @@ private bool isSupportedGnuAttrName(const(char)[] name) @safe {
 	return name == "packed" || name == "aligned" || name == "section" || name == "visibility"
 		|| name == "weak" || name == "always_inline" || name == "noinline" || name == "used"
 		|| name == "constructor" || name == "destructor" || name == "alias"
-		|| name == "noreturn" || name == "deprecated" || name == "unused"
+		|| name == "noreturn" || name == "returns_twice" || name == "deprecated" || name == "unused"
 		|| name == "fallthrough" || name == "warn_unused_result" || name == "pure" || name == "const";
+}
+
+private bool isSupportedBuiltinName(const(char)[] name) @safe {
+	return name == "__builtin_expect" || name == "__builtin_expect_with_probability"
+		|| name == "__builtin_clz" || name == "__builtin_clzl" || name == "__builtin_clzll"
+		|| name == "__builtin_ctz" || name == "__builtin_ctzl" || name == "__builtin_ctzll"
+		|| name == "__builtin_popcount" || name == "__builtin_popcountl" || name == "__builtin_popcountll"
+		|| name == "__builtin_bswap16" || name == "__builtin_bswap32" || name == "__builtin_bswap64"
+		|| name == "__builtin_memcpy" || name == "__builtin_memmove" || name == "__builtin_memset"
+		|| name == "__builtin_constant_p" || name == "__builtin_types_compatible_p"
+		|| name == "__builtin_huge_val" || name == "__builtin_huge_valf" || name == "__builtin_huge_vall"
+		|| name == "__builtin_inf" || name == "__builtin_inff" || name == "__builtin_infl"
+		|| name == "__builtin_nan" || name == "__builtin_nanf" || name == "__builtin_nanl"
+		|| name == "__builtin_add_overflow" || name == "__builtin_sub_overflow" || name == "__builtin_mul_overflow"
+		|| name == "__builtin_trap" || name == "__builtin_unreachable"
+		|| name == "__builtin_offsetof" || name == "__builtin_alloca"
+		|| name == "__builtin_va_start" || name == "__builtin_va_end"
+		|| name == "__builtin_va_copy" || name == "__builtin_va_arg" || name == "__builtin_complex";
+}
+
+private bool rewriteHasBuiltinOperator(const(char)[] input, ref size_t cursor, ref fp.string.String output) {
+	while (cursor < input.length && (input[cursor] == ' ' || input[cursor] == '\t')) ++cursor;
+	if (cursor >= input.length || input[cursor] != '(') return appendByte(output, '0');
+	++cursor;
+	immutable start = cursor;
+	size_t depth = 1;
+	while (cursor < input.length && depth > 0) {
+		if (input[cursor] == '(') ++depth;
+		else if (input[cursor] == ')') --depth;
+		if (depth > 0) ++cursor;
+	}
+	const rawName = trimHorizontal(input[start .. cursor]);
+	if (cursor < input.length && input[cursor] == ')') ++cursor;
+	return appendByte(output, isSupportedBuiltinName(rawName) ? '1' : '0');
 }
 
 private bool rewriteHasIncludeOperator(ref PreprocessContext context, bool isNext, const(char)[] input, ref size_t cursor, const(char)[] currentFile, size_t searchIndex, ref fp.string.String output) {
@@ -1230,6 +1611,65 @@ private bool handleUndef(ref PreprocessContext context, const(char)[] rest) {
 private bool handlePragma(ref PreprocessContext context, const(char)[] rest, const(char)[] currentFile) {
 	if (rest == "once" || fp.string.startsWith(rest, "once "))
 		return markOnceFile(context, currentFile);
+	if (fp.string.startsWith(rest, "pack"))
+		return handlePragmaPack(context, trimHorizontal(rest["pack".length .. $]));
+	return true;
+}
+
+private bool parseSmallPowerOfTwoPack(const(char)[] text, ref size_t valueOut) @safe {
+	const trimmed = trimHorizontal(text);
+	if (trimmed.length == 0) return false;
+	size_t parsed = 0;
+	foreach (digit; trimmed) {
+		if (digit < '0' || digit > '9') return false;
+		parsed = parsed * 10 + cast(size_t) (digit - '0');
+		if (parsed > 64) return false;
+	}
+	if (parsed != 1 && parsed != 2 && parsed != 4 && parsed != 8 && parsed != 16) return false;
+	valueOut = parsed;
+	return true;
+}
+
+private bool emitPragmaPackMarker(ref PreprocessContext context, size_t packAlign) {
+	if (!fp.string.concatenate(context.result.output, "__creek_pragma_pack(")) return false;
+	if (!fp.string.numbers.appendUnsigned(context.result.output, packAlign)) return false;
+	return fp.string.concatenate(context.result.output, ");\n");
+}
+
+private bool handlePragmaPack(ref PreprocessContext context, const(char)[] tail) {
+	if (tail.length < 2 || tail[0] != '(') return true;
+	size_t close = 1;
+	while (close < tail.length && tail[close] != ')') ++close;
+	if (close >= tail.length) return true;
+	const inner = trimHorizontal(tail[1 .. close]);
+	immutable previous = context.currentPackAlign;
+	if (inner.length == 0) {
+		context.currentPackAlign = 0;
+	} else if (fp.string.startsWith(inner, "push")) {
+		if (!fp.dynarray.pushBack(context.packStack, context.currentPackAlign)) return false;
+		const afterPush = trimHorizontal(inner["push".length .. $]);
+		if (afterPush.length > 0 && afterPush[0] == ',') {
+			const argPart = trimHorizontal(afterPush[1 .. $]);
+			size_t comma = 0;
+			while (comma < argPart.length && argPart[comma] != ',') ++comma;
+			const numSlice = comma < argPart.length ? trimHorizontal(argPart[comma + 1 .. $]) : argPart;
+			size_t packVal = 0;
+			if (parseSmallPowerOfTwoPack(numSlice, packVal)) context.currentPackAlign = packVal;
+		}
+	} else if (fp.string.startsWith(inner, "pop")) {
+		immutable stackLen = fp.dynarray.size(context.packStack);
+		if (stackLen > 0) {
+			context.currentPackAlign = context.packStack[stackLen - 1];
+			fp.dynarray.removeAt(context.packStack, stackLen - 1);
+		} else {
+			context.currentPackAlign = 0;
+		}
+	} else {
+		size_t packVal = 0;
+		if (parseSmallPowerOfTwoPack(inner, packVal)) context.currentPackAlign = packVal;
+	}
+	if (context.currentPackAlign != previous)
+		return emitPragmaPackMarker(context, context.currentPackAlign);
 	return true;
 }
 
@@ -1373,19 +1813,51 @@ private bool resolveHeaderTarget(ref PreprocessContext context, const(char)[] sp
 		if (slot < startIndex) continue;
 		if (tryLoadInDirectory(dir, headerName, slot, resolved)) return true;
 	}
+	// Extra `-isystem` directories checked after `-I` and before default system paths.
+	immutable baseIsystemSlot = 2 + context.options.includeDirs.length;
+	foreach (index, dir; context.options.systemIncludeDirs) {
+		immutable slot = baseIsystemSlot + index;
+		if (slot < startIndex) continue;
+		if (tryLoadInDirectory(dir, headerName, slot, resolved)) return true;
+	}
 	// Trailing slots: standard Linux system include directories.
 	static immutable string[3] systemDirs = [
 		"/usr/local/include",
 		"/usr/include/x86_64-linux-gnu",
 		"/usr/include",
 	];
-	immutable baseSystemSlot = 2 + context.options.includeDirs.length;
+	immutable baseSystemSlot = baseIsystemSlot + context.options.systemIncludeDirs.length;
 	foreach (index, dir; systemDirs) {
 		immutable slot = baseSystemSlot + index;
 		if (slot < startIndex) continue;
 		if (tryLoadInDirectory(dir, headerName, slot, resolved)) return true;
 	}
 	return false;
+}
+
+private bool processForceIncludes(ref PreprocessContext context, const(char)[] primaryPath, const(char[])[] forceIncludes) @trusted {
+	foreach (incPath; forceIncludes) {
+		if (incPath.length == 0) continue;
+		ResolvedHeader resolved;
+		scope(exit) freeResolvedHeader(resolved);
+		fp.string.String quotedSpec;
+		scope(exit) fp.string.free(quotedSpec);
+		cast(void) fp.string.append(quotedSpec, "\"", incPath, "\"");
+		if (!tryLoadPath(incPath, 0, resolved) && !resolveHeaderTarget(context, fp.string.slice(quotedSpec), primaryPath, 0, false, resolved)) {
+			fp.string.String message;
+			scope(exit) fp.string.free(message);
+			cast(void) fp.string.append(message, "cannot open `-include` file `", incPath, "`");
+			return setError(*context.result, 0, fp.string.slice(message));
+		}
+		if (resolved.originKind == creek.components.source.SourceOriginKind.diskFile)
+			cast(void) recordIncludedDep(*context.result, fp.string.slice(resolved.canonicalPath), resolved.textSlice);
+		immutable incEntity = creek.components.source.registerSourceFile(*context.store, fp.string.slice(resolved.canonicalPath), resolved.textSlice, resolved.originKind);
+		if (incEntity == ecrs.registry.invalidEntity)
+			return setError(*context.result, 0, "out of memory registering `-include` file");
+		if (!processFile(context, fp.string.slice(resolved.canonicalPath), resolved.textSlice, incEntity, resolved.searchIndex, 1))
+			return false;
+	}
+	return true;
 }
 
 private bool tryLoadRelative(const(char)[] currentFile, const(char)[] headerName, size_t slot, ref ResolvedHeader resolved) {
@@ -1410,13 +1882,13 @@ private bool tryLoadInDirectory(const(char)[] dir, const(char)[] headerName, siz
 private bool tryLoadPath(const(char)[] candidatePath, size_t slot, ref ResolvedHeader resolved) {
 	const read = fp.io.readFile(candidatePath);
 	if (read.isNull) return false;
-	const pathCopy = fp.string.clone(candidatePath);
-	if (pathCopy.isNull) {
+	auto normalized = normalizeFilePath(candidatePath);
+	if (fp.string.size(normalized) == 0) {
 		auto ownedText = cast(fp.string.String) read.get;
 		fp.string.free(ownedText);
 		return false;
 	}
-	resolved.canonicalPath = cast(fp.string.String) pathCopy.get;
+	resolved.canonicalPath = normalized;
 	resolved.ownedDiskText = cast(fp.string.String) read.get;
 	resolved.textSlice = fp.string.slice(resolved.ownedDiskText);
 	resolved.originKind = creek.components.source.SourceOriginKind.diskFile;

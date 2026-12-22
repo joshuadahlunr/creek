@@ -3,27 +3,27 @@
 
 #include <stdio.h>
 
-comptime int USE_FAST = 1;
+constexpr int USE_FAST = 1;
 
-comptime if (USE_FAST) {
+constexpr if (USE_FAST) {
 	int top_val(void) { return 100; }
 } else {
 	int top_val(void) { return nonexistent_dead_symbol(); }
 }
 
-comptime type IntPtr = type(int *);
+constexpr type IntPtr = type(int *);
 
-comptime type Vec(comptime type T) {
+constexpr type Vec(constexpr type T) {
 	return struct {
 		T *data;
 		int len;
-		comptime if (sizeof(T) == 8) {
+		constexpr if (sizeof(T) == 8) {
 			int wide_flag;
 		}
 	};
 }
 
-comptime type Pair(comptime type A, comptime type B) {
+constexpr type Pair(constexpr type A, constexpr type B) {
 	return struct {
 		A first;
 		B second;
@@ -32,10 +32,13 @@ comptime type Pair(comptime type A, comptime type B) {
 
 int main(void) {
 	int sum = 0;
-	comptime for (int i = 1; i <= 4; i++) {
+	constexpr for (int i = 1; i <= 4; i++) {
 		sum += i;
 	}
-	int picked = comptime if (USE_FAST) { 42 } else { nonexistent_dead_expr() };
+	int picked = constexpr switch (USE_FAST) {
+		case 1 => 42;
+		default => nonexistent_dead_expr();
+	};
 
 	long item = 7;
 	Vec(long) v;

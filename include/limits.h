@@ -1,7 +1,21 @@
 #ifndef _CREEK_BUILTIN_LIMITS_H
 #define _CREEK_BUILTIN_LIMITS_H
 
+#define __STDC_VERSION_LIMITS_H__ 202311L
 #define CHAR_BIT 8
+#define BITINT_MAXWIDTH 4096
+#define BOOL_WIDTH 1
+#define CHAR_WIDTH 8
+#define SCHAR_WIDTH 8
+#define UCHAR_WIDTH 8
+#define SHRT_WIDTH 16
+#define USHRT_WIDTH 16
+#define INT_WIDTH 32
+#define UINT_WIDTH 32
+#define LONG_WIDTH 64
+#define ULONG_WIDTH 64
+#define LLONG_WIDTH 64
+#define ULLONG_WIDTH 64
 #define SCHAR_MIN (-128)
 #define SCHAR_MAX 127
 #define UCHAR_MAX 255

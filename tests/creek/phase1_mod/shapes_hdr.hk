@@ -1,0 +1,12 @@
+#ifndef PHASE1_SHAPES_HDR_HK
+#define PHASE1_SHAPES_HDR_HK
+
+enum union HdrToken {
+	Eof;
+	Num(int value);
+	Span { int start; int length; };
+};
+
+typedef const int[] IntSlice;
+
+#endif

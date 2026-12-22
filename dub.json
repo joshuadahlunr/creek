@@ -17,23 +17,23 @@
 	"dependencies": {
 		"bc-fetch": {
 			"repository": "git+https://github.com/doir-lang/bc-fetch",
-			"version": "7e248c0d933443c0ab2abe7edc1886bbc3b68214"
+			"version": "bf7fafff36a86808661e05321f06c2aaf3ca2069"
 		},
 		"bc-threads": {
 			"repository": "git+https://github.com/doir-lang/bc-threads.git",
-			"version": "89a3cdfcf551b3f4d5f61fb2d1e5c976591de3e2"
+			"version": "315d348f5dab4775b6c73b2a1043bfca304842cc"
 		},
 		"libfp": {
 			"repository": "git+https://github.com/doir-lang/libfp.git",
-			"version": "4d686a74f49faade799816f3860a41c93d208933"
+			"version": "c3d48e475ba8df81113eaeb455170a47085e1909"
 		},
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
-			"version": "b2c5f42824d361e570db30e4cea04a71732c4b23"
+			"version": "87eeca6d6acb25b041b3c6cd8a00fe4516cf5592"
 		},
 		"libecrs": {
 			"repository": "git+https://github.com/doir-lang/libECRS.git",
-			"version": "2deda3938833cece514919d7218191ecfaa7dcc2"
+			"version": "2e423ee84ef681b9341f8fe4fee31dc89897f1be"
 		},
 		"libparse": {
 			"repository": "git+https://github.com/doir-lang/libparse.git",
@@ -41,7 +41,7 @@
 		},
 		"doir": {
 			"repository": "git+https://github.com/doir-lang/DOIR.git",
-			"version": "bfd03cc33ec35844536426319c06f85a3a08153e"
+			"version": "7caae0e3a34c8376ff982ce8a0ad5094a115caa6"
 		}
 	},
 	"subConfigurations": {
@@ -71,6 +71,17 @@
 				"debugMode",
 				"debugInfo",
 				"optimize"
+			]
+		},
+		"unittest-asan": {
+			"buildOptions": [
+				"unittests",
+				"debugMode",
+				"debugInfo",
+				"optimize"
+			],
+			"dflags-ldc": [
+				"-fsanitize=address"
 			]
 		}
 	},

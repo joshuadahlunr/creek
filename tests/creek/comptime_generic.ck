@@ -3,28 +3,28 @@
 
 #include <stdio.h>
 
-T max_val(comptime type T, T a, T b) {
-	if (a > b) a else b
+T max_val(constexpr type T, T a, T b) {
+	return a > b ? a : b;
 }
 
-T pick_second(auto type T, T a, T b) {
+T pick_second(constexpr type T, T a, T b) {
 	(void) a;
-	b
+	return b;
 }
 
-T deref_val(auto type T, T *ptr) {
-	*ptr
+T deref_val(constexpr type T, T *ptr) {
+	return *ptr;
 }
 
-void fill_seq(comptime int N, int *out, int base) {
+void fill_seq(constexpr int N, int *out, int base) {
 	for (int i = 0; i < N; i++) {
 		out[i] = base + i;
 	}
 }
 
-int tag_of(comptime type T, T x) {
+int tag_of(constexpr type T, T x) {
 	(void) x;
-	comptime if (sizeof(T) == 8) { 64 } else { 32 }
+	constexpr if (sizeof(T) == 8) { return 64; } else { return 32; }
 }
 
 int main(void) {

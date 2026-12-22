@@ -2,84 +2,171 @@
 // Creek emits thin calls into `creek.*` inside the shared ECRS store,
 // and DOIR's tower lowers `creek` onto `std` and then onto the active target backend.
 
-creek : namespace = {
+internal creek : namespace = {
 	export types : namespace = {
+		pick_type_t : type = () -> type
+		_ : type = std.types.always_comptime(pick_type_t)
+
+		pick_c_long : pick_type_t = {
+			c64 : compiler.u64 = 64
+			c64_ps : std.pointer_sized = 64
+			s1 : std.u1 = 1
+			has_i64 : std.u1 = std.numbers.integer_available(c64_ps, s1)
+			b_has64 : block = {
+				is_64 : std.u1 = std.integer.is_equal(machine.c_abi.c_long_bits, c64)
+				b64 : block = { _ : _ = std.block_result(std.i64) ; }
+				b32_i : block = { _ : _ = std.block_result(std.i32) ; }
+				r : type = std.if(is_64, b64, b32_i)
+				_ : _ = std.block_result(r)
+			}
+			b32 : block = { _ : _ = std.block_result(std.i32) ; }
+			out : type = std.if(has_i64, b_has64, b32)
+			_ : _ = std.return(out)
+		}
+
+		pick_c_ulong : pick_type_t = {
+			c64 : compiler.u64 = 64
+			c64_ps : std.pointer_sized = 64
+			s0 : std.u1 = 0
+			has_u64 : std.u1 = std.numbers.integer_available(c64_ps, s0)
+			b_has64 : block = {
+				is_64 : std.u1 = std.integer.is_equal(machine.c_abi.c_long_bits, c64)
+				b64 : block = { _ : _ = std.block_result(std.u64) ; }
+				b32_i : block = { _ : _ = std.block_result(std.u32) ; }
+				r : type = std.if(is_64, b64, b32_i)
+				_ : _ = std.block_result(r)
+			}
+			b32 : block = { _ : _ = std.block_result(std.u32) ; }
+			out : type = std.if(has_u64, b_has64, b32)
+			_ : _ = std.return(out)
+		}
+
+		pick_c_llong : pick_type_t = {
+			c64 : std.pointer_sized = 64
+			s1 : std.u1 = 1
+			has_i64 : std.u1 = std.numbers.integer_available(c64, s1)
+			b64 : block = { _ : _ = std.block_result(std.i64) ; }
+			b32 : block = { _ : _ = std.block_result(std.i32) ; }
+			out : type = std.if(has_i64, b64, b32)
+			_ : _ = std.return(out)
+		}
+
+		pick_c_ullong : pick_type_t = {
+			c64 : std.pointer_sized = 64
+			s0 : std.u1 = 0
+			has_u64 : std.u1 = std.numbers.integer_available(c64, s0)
+			b64 : block = { _ : _ = std.block_result(std.u64) ; }
+			b32 : block = { _ : _ = std.block_result(std.u32) ; }
+			out : type = std.if(has_u64, b64, b32)
+			_ : _ = std.return(out)
+		}
+
+		pick_c_float16 : pick_type_t = {
+			c16 : std.pointer_sized = 16
+			has_f16 : std.u1 = std.numbers.float_available(c16)
+			b16 : block = { _ : _ = std.block_result(std.f16) ; }
+			b32 : block = { _ : _ = std.block_result(std.f32) ; }
+			out : type = std.if(has_f16, b16, b32)
+			_ : _ = std.return(out)
+		}
+
+		pick_c_double : pick_type_t = {
+			c64 : std.pointer_sized = 64
+			has_f64 : std.u1 = std.numbers.float_available(c64)
+			b64 : block = { _ : _ = std.block_result(std.f64) ; }
+			b32 : block = { _ : _ = std.block_result(std.f32) ; }
+			out : type = std.if(has_f64, b64, b32)
+			_ : _ = std.return(out)
+		}
+
+		pick_c_ldouble : pick_type_t = {
+			c80 : std.pointer_sized = 80
+			has_f80 : std.u1 = std.numbers.float_available(c80)
+			b80 : block = { _ : _ = std.block_result(std.f80) ; }
+			b_fb : block = {
+				fb : type = pick_c_double()
+				_ : _ = std.block_result(fb)
+			}
+			out : type = std.if(has_f80, b80, b_fb)
+			_ : _ = std.return(out)
+		}
+
+		pick_c_i128 : pick_type_t = {
+			c128 : std.pointer_sized = 128
+			s1 : std.u1 = 1
+			has_128 : std.u1 = std.numbers.integer_available(c128, s1)
+			b128 : block = { _ : _ = std.block_result(std.i128) ; }
+			b_fb : block = {
+				fb : type = pick_c_llong()
+				_ : _ = std.block_result(fb)
+			}
+			out : type = std.if(has_128, b128, b_fb)
+			_ : _ = std.return(out)
+		}
+
+		pick_c_u128 : pick_type_t = {
+			c128 : std.pointer_sized = 128
+			s0 : std.u1 = 0
+			has_128 : std.u1 = std.numbers.integer_available(c128, s0)
+			b128 : block = { _ : _ = std.block_result(std.u128) ; }
+			b_fb : block = {
+				fb : type = pick_c_ullong()
+				_ : _ = std.block_result(fb)
+			}
+			out : type = std.if(has_128, b128, b_fb)
+			_ : _ = std.return(out)
+		}
+
+		pick_c_va_list : pick_type_t = {
+			has_va : std.u1 = std.variadic.available()
+			b_va : block = { _ : _ = std.block_result(std.variadic.list) ; }
+			b_bp : block = { _ : _ = std.block_result(std.byte_pointer) ; }
+			out : type = std.if(has_va, b_va, b_bp)
+			_ : _ = std.return(out)
+		}
+
 		export c_void : alias = void
-		export c_bool : alias = std.numbers.u8
-		export c_char : alias = std.numbers.i8
-		export c_schar : alias = std.numbers.i8
-		export c_uchar : alias = std.numbers.u8
-		export c_short : alias = std.numbers.i16
-		export c_ushort : alias = std.numbers.u16
-		export c_int : alias = std.numbers.i32
-		export c_uint : alias = std.numbers.u32
-		export c_long : alias = std.numbers.i64
-		export c_ulong : alias = std.numbers.u64
-		export c_llong : alias = std.numbers.i64
-		export c_ullong : alias = std.numbers.u64
-		export c_float : alias = std.numbers.f32
-		export c_double : alias = std.numbers.f64
-		export c_ldouble : alias = std.numbers.f80
-		export c_i128 : alias = std.numbers.i128
-		export c_u128 : alias = std.numbers.u128
+		export c_bool : alias = std.u8
+		export c_char : alias = std.i8
+		export c_schar : alias = std.i8
+		export c_uchar : alias = std.u8
+		export c_short : alias = std.i16
+		export c_ushort : alias = std.u16
+		export c_int : alias = std.i32
+		export c_uint : alias = std.u32
+		export c_long : type = pick_c_long()
+		export c_ulong : type = pick_c_ulong()
+		export c_llong : type = pick_c_llong()
+		export c_ullong : type = pick_c_ullong()
+		export c_float16 : type = pick_c_float16()
+		export c_float : alias = std.f32
+		export c_double : type = pick_c_double()
+		export c_ldouble : type = pick_c_ldouble()
+		export c_i128 : type = pick_c_i128()
+		export c_u128 : type = pick_c_u128()
 		export c_size : alias = std.pointer_sized
 		export c_ptrdiff : alias = std.pointer_difference
 		export c_void_ptr : alias = std.byte_pointer
 		export c_char_ptr : alias = std.byte_pointer
-		export c_va_list : alias = std.variadic.list
+		export c_va_list : type = pick_c_va_list()
 
 		export c_complex_float : type = {
-			re : std.numbers.f32
-			im : std.numbers.f32
+			re : c_float
+			im : c_float
 		}
 		_ : type = std.types.complex(c_complex_float)
 
 		export c_complex_double : type = {
-			re : std.numbers.f64
-			im : std.numbers.f64
+			re : c_double
+			im : c_double
 		}
 		_ : type = std.types.complex(c_complex_double)
 
 		export c_complex_ldouble : type = {
-			re : std.numbers.f80
-			im : std.numbers.f80
+			re : c_ldouble
+			im : c_ldouble
 		}
 		_ : type = std.types.complex(c_complex_ldouble)
-
-		export ct_bool : type = std.types.distinct_copy(c_bool)
-		_ : type = std.types.always_comptime(ct_bool)
-		export ct_char : type = std.types.distinct_copy(c_char)
-		_ : type = std.types.always_comptime(ct_char)
-		export ct_schar : type = std.types.distinct_copy(c_schar)
-		_ : type = std.types.always_comptime(ct_schar)
-		export ct_uchar : type = std.types.distinct_copy(c_uchar)
-		_ : type = std.types.always_comptime(ct_uchar)
-		export ct_short : type = std.types.distinct_copy(c_short)
-		_ : type = std.types.always_comptime(ct_short)
-		export ct_ushort : type = std.types.distinct_copy(c_ushort)
-		_ : type = std.types.always_comptime(ct_ushort)
-		export ct_int : type = std.types.distinct_copy(c_int)
-		_ : type = std.types.always_comptime(ct_int)
-		export ct_uint : type = std.types.distinct_copy(c_uint)
-		_ : type = std.types.always_comptime(ct_uint)
-		export ct_long : type = std.types.distinct_copy(c_long)
-		_ : type = std.types.always_comptime(ct_long)
-		export ct_ulong : type = std.types.distinct_copy(c_ulong)
-		_ : type = std.types.always_comptime(ct_ulong)
-		export ct_llong : type = std.types.distinct_copy(c_llong)
-		_ : type = std.types.always_comptime(ct_llong)
-		export ct_ullong : type = std.types.distinct_copy(c_ullong)
-		_ : type = std.types.always_comptime(ct_ullong)
-		export ct_i128 : type = std.types.distinct_copy(c_i128)
-		_ : type = std.types.always_comptime(ct_i128)
-		export ct_u128 : type = std.types.distinct_copy(c_u128)
-		_ : type = std.types.always_comptime(ct_u128)
-		export ct_float : type = std.types.distinct_copy(c_float)
-		_ : type = std.types.always_comptime(ct_float)
-		export ct_double : type = std.types.distinct_copy(c_double)
-		_ : type = std.types.always_comptime(ct_double)
-		export ct_ldouble : type = std.types.distinct_copy(c_ldouble)
-		_ : type = std.types.always_comptime(ct_ldouble)
 	}
 
 	export ops : namespace = {
@@ -101,36 +188,36 @@ creek : namespace = {
 			_ : _ = std.return(bytes)
 		}
 
-		bool_to_int_t : type = (flag: std.numbers.u1) -> creek.types.c_int
+		bool_to_int_t : type = (flag: std.u1) -> creek.types.c_int
 		_ : type = std.functions.always_inline(bool_to_int_t)
 		export bool_to_int : bool_to_int_t = {
 			out : creek.types.c_int = std.numbers.widen(flag)
 			_ : _ = std.return(out)
 		}
 
-		int_to_u1_t : type = (T: deduced type, value: T) -> std.numbers.u1
+		int_to_u1_t : type = (T: deduced type, value: T) -> std.u1
 		_ : type = std.functions.always_inline(int_to_u1_t)
 		export int_to_u1 : int_to_u1_t = {
 			zero_c : T = 0
 			zero : T = std.comptime_to_runtime(zero_c)
-			out : std.numbers.u1 = std.integer.is_not_equal(value, zero)
+			out : std.u1 = std.integer.is_not_equal(value, zero)
 			_ : _ = std.return(out)
 		}
 
-		ptr_to_u1_t : type = (Tptr: deduced type, pointer: Tptr) -> std.numbers.u1
+		ptr_to_u1_t : type = (Tptr: deduced type, pointer: Tptr) -> std.u1
 		_ : type = std.functions.always_inline(ptr_to_u1_t)
 		export ptr_to_u1 : ptr_to_u1_t = {
-			is_n : std.numbers.u1 = std.pointers.is_null(pointer)
-			out : std.numbers.u1 = std.logical_not(is_n)
+			is_n : std.u1 = std.pointers.is_null(pointer)
+			out : std.u1 = std.logical_not(is_n)
 			_ : _ = std.return(out)
 		}
 
-		float_to_u1_t : type = (T: deduced type, value: T) -> std.numbers.u1
+		float_to_u1_t : type = (T: deduced type, value: T) -> std.u1
 		_ : type = std.functions.always_inline(float_to_u1_t)
 		export float_to_u1 : float_to_u1_t = {
 			zero_c : T = 0.0
 			zero : T = std.comptime_to_runtime(zero_c)
-			out : std.numbers.u1 = std.float.is_not_equal(value, zero)
+			out : std.u1 = std.float.is_not_equal(value, zero)
 			_ : _ = std.return(out)
 		}
 
@@ -144,68 +231,23 @@ creek : namespace = {
 		poly_bin_t : type = (T: deduced type, a: T, b: T) -> T
 		_ : type = std.functions.always_inline(poly_bin_t)
 		export poly_add : poly_bin_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : T = std.float.add(a, b)
-				_ : _ = std.block_result(r)
-			}
-			i_b : block = {
-				r : T = std.integer.add(a, b)
-				_ : _ = std.block_result(r)
-			}
-			out : T = std.if(is_f, f_b, i_b)
+			out : T = std.add(a, b)
 			_ : _ = std.return(out)
 		}
 		export poly_sub : poly_bin_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : T = std.float.subtract(a, b)
-				_ : _ = std.block_result(r)
-			}
-			i_b : block = {
-				r : T = std.integer.subtract(a, b)
-				_ : _ = std.block_result(r)
-			}
-			out : T = std.if(is_f, f_b, i_b)
+			out : T = std.subtract(a, b)
 			_ : _ = std.return(out)
 		}
 		export poly_mul : poly_bin_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : T = std.float.multiply(a, b)
-				_ : _ = std.block_result(r)
-			}
-			i_b : block = {
-				r : T = std.integer.multiply(a, b)
-				_ : _ = std.block_result(r)
-			}
-			out : T = std.if(is_f, f_b, i_b)
+			out : T = std.multiply(a, b)
 			_ : _ = std.return(out)
 		}
 		export poly_div : poly_bin_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : T = std.float.divide(a, b)
-				_ : _ = std.block_result(r)
-			}
-			i_b : block = {
-				r : T = std.integer.divide(a, b)
-				_ : _ = std.block_result(r)
-			}
-			out : T = std.if(is_f, f_b, i_b)
+			out : T = std.divide(a, b)
 			_ : _ = std.return(out)
 		}
 		export poly_rem : poly_bin_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : T = std.float.remainder(a, b)
-				_ : _ = std.block_result(r)
-			}
-			i_b : block = {
-				r : T = std.integer.remainder(a, b)
-				_ : _ = std.block_result(r)
-			}
-			out : T = std.if(is_f, f_b, i_b)
+			out : T = std.remainder(a, b)
 			_ : _ = std.return(out)
 		}
 		export poly_bit_and : poly_bin_t = {
@@ -232,16 +274,7 @@ creek : namespace = {
 		poly_un_t : type = (T: deduced type, a: T) -> T
 		_ : type = std.functions.always_inline(poly_un_t)
 		export poly_neg : poly_un_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : T = std.float.negate(a)
-				_ : _ = std.block_result(r)
-			}
-			i_b : block = {
-				r : T = std.integer.negate(a)
-				_ : _ = std.block_result(r)
-			}
-			out : T = std.if(is_f, f_b, i_b)
+			out : T = std.negate(a)
 			_ : _ = std.return(out)
 		}
 		export poly_bit_not : poly_un_t = {
@@ -252,490 +285,571 @@ creek : namespace = {
 		poly_cmp_t : type = (T: deduced type, a: T, b: T) -> creek.types.c_int
 		_ : type = std.functions.always_inline(poly_cmp_t)
 		export poly_eq : poly_cmp_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : std.numbers.u1 = std.float.is_equal(a, b)
-				_ : _ = std.block_result(r)
-			}
-			nf_b : block = {
-				is_p : std.numbers.u1 = std.types.is_pointer(T)
-				p_b : block = {
-					ab : std.pointer_sized = std.reinterpret_bits(a)
-					bb : std.pointer_sized = std.reinterpret_bits(b)
-					r : std.numbers.u1 = std.integer.is_equal(ab, bb)
-					_ : _ = std.block_result(r)
-				}
-				i_b : block = {
-					r : std.numbers.u1 = std.integer.is_equal(a, b)
-					_ : _ = std.block_result(r)
-				}
-				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
-				_ : _ = std.block_result(r)
-			}
-			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			flag : std.u1 = std.is_equal(a, b)
 			out : creek.types.c_int = bool_to_int(flag)
 			_ : _ = std.return(out)
 		}
 		export poly_ne : poly_cmp_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : std.numbers.u1 = std.float.is_not_equal(a, b)
-				_ : _ = std.block_result(r)
-			}
-			nf_b : block = {
-				is_p : std.numbers.u1 = std.types.is_pointer(T)
-				p_b : block = {
-					ab : std.pointer_sized = std.reinterpret_bits(a)
-					bb : std.pointer_sized = std.reinterpret_bits(b)
-					r : std.numbers.u1 = std.integer.is_not_equal(ab, bb)
-					_ : _ = std.block_result(r)
-				}
-				i_b : block = {
-					r : std.numbers.u1 = std.integer.is_not_equal(a, b)
-					_ : _ = std.block_result(r)
-				}
-				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
-				_ : _ = std.block_result(r)
-			}
-			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			flag : std.u1 = std.is_not_equal(a, b)
 			out : creek.types.c_int = bool_to_int(flag)
 			_ : _ = std.return(out)
 		}
 		export poly_lt : poly_cmp_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : std.numbers.u1 = std.float.is_less(a, b)
-				_ : _ = std.block_result(r)
-			}
-			nf_b : block = {
-				is_p : std.numbers.u1 = std.types.is_pointer(T)
-				p_b : block = {
-					ab : std.pointer_sized = std.reinterpret_bits(a)
-					bb : std.pointer_sized = std.reinterpret_bits(b)
-					r : std.numbers.u1 = std.integer.is_less(ab, bb)
-					_ : _ = std.block_result(r)
-				}
-				i_b : block = {
-					r : std.numbers.u1 = std.integer.is_less(a, b)
-					_ : _ = std.block_result(r)
-				}
-				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
-				_ : _ = std.block_result(r)
-			}
-			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			flag : std.u1 = std.is_less(a, b)
 			out : creek.types.c_int = bool_to_int(flag)
 			_ : _ = std.return(out)
 		}
 		export poly_le : poly_cmp_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : std.numbers.u1 = std.float.is_less_equal(a, b)
-				_ : _ = std.block_result(r)
-			}
-			nf_b : block = {
-				is_p : std.numbers.u1 = std.types.is_pointer(T)
-				p_b : block = {
-					ab : std.pointer_sized = std.reinterpret_bits(a)
-					bb : std.pointer_sized = std.reinterpret_bits(b)
-					r : std.numbers.u1 = std.integer.is_less_equal(ab, bb)
-					_ : _ = std.block_result(r)
-				}
-				i_b : block = {
-					r : std.numbers.u1 = std.integer.is_less_equal(a, b)
-					_ : _ = std.block_result(r)
-				}
-				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
-				_ : _ = std.block_result(r)
-			}
-			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			flag : std.u1 = std.is_less_equal(a, b)
 			out : creek.types.c_int = bool_to_int(flag)
 			_ : _ = std.return(out)
 		}
 		export poly_gt : poly_cmp_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : std.numbers.u1 = std.float.is_greater(a, b)
-				_ : _ = std.block_result(r)
-			}
-			nf_b : block = {
-				is_p : std.numbers.u1 = std.types.is_pointer(T)
-				p_b : block = {
-					ab : std.pointer_sized = std.reinterpret_bits(a)
-					bb : std.pointer_sized = std.reinterpret_bits(b)
-					r : std.numbers.u1 = std.integer.is_greater(ab, bb)
-					_ : _ = std.block_result(r)
-				}
-				i_b : block = {
-					r : std.numbers.u1 = std.integer.is_greater(a, b)
-					_ : _ = std.block_result(r)
-				}
-				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
-				_ : _ = std.block_result(r)
-			}
-			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			flag : std.u1 = std.is_greater(a, b)
 			out : creek.types.c_int = bool_to_int(flag)
 			_ : _ = std.return(out)
 		}
 		export poly_ge : poly_cmp_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : std.numbers.u1 = std.float.is_greater_equal(a, b)
-				_ : _ = std.block_result(r)
-			}
-			nf_b : block = {
-				is_p : std.numbers.u1 = std.types.is_pointer(T)
-				p_b : block = {
-					ab : std.pointer_sized = std.reinterpret_bits(a)
-					bb : std.pointer_sized = std.reinterpret_bits(b)
-					r : std.numbers.u1 = std.integer.is_greater_equal(ab, bb)
-					_ : _ = std.block_result(r)
-				}
-				i_b : block = {
-					r : std.numbers.u1 = std.integer.is_greater_equal(a, b)
-					_ : _ = std.block_result(r)
-				}
-				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
-				_ : _ = std.block_result(r)
-			}
-			flag : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			flag : std.u1 = std.is_greater_equal(a, b)
 			out : creek.types.c_int = bool_to_int(flag)
 			_ : _ = std.return(out)
 		}
 
-		poly_to_u1_t : type = (T: deduced type, value: T) -> std.numbers.u1
+		poly_to_u1_t : type = (T: deduced type, value: T) -> std.u1
 		_ : type = std.functions.always_inline(poly_to_u1_t)
 		export poly_to_u1 : poly_to_u1_t = {
-			is_f : std.numbers.u1 = std.numbers.is_float(T)
-			f_b : block = {
-				r : std.numbers.u1 = float_to_u1(value)
+			is_asi : std.u1 = std.types.is_arbitrarily_sized_integer(T)
+			asi_b : block = {
+				r : std.u1 = std.arbitrarily_sized_integers.is_nonzero(value)
 				_ : _ = std.block_result(r)
 			}
-			nf_b : block = {
-				is_p : std.numbers.u1 = std.types.is_pointer(T)
-				p_b : block = {
-					r : std.numbers.u1 = ptr_to_u1(value)
+			other_b : block = {
+				is_f : std.u1 = std.numbers.is_float(T)
+				f_b : block = {
+					r : std.u1 = float_to_u1(value)
 					_ : _ = std.block_result(r)
 				}
-				i_b : block = {
-					r : std.numbers.u1 = int_to_u1(value)
+				nf_b : block = {
+					is_p : std.u1 = std.types.is_pointer(T)
+					p_b : block = {
+						r : std.u1 = ptr_to_u1(value)
+						_ : _ = std.block_result(r)
+					}
+					i_b : block = {
+						r : std.u1 = int_to_u1(value)
+						_ : _ = std.block_result(r)
+					}
+					r : std.u1 = std.if(is_p, p_b, i_b)
 					_ : _ = std.block_result(r)
 				}
-				r : std.numbers.u1 = std.if(is_p, p_b, i_b)
+				r : std.u1 = std.if(is_f, f_b, nf_b)
 				_ : _ = std.block_result(r)
 			}
-			out : std.numbers.u1 = std.if(is_f, f_b, nf_b)
+			out : std.u1 = std.if(is_asi, asi_b, other_b)
 			_ : _ = std.return(out)
 		}
 
 		poly_convert_t : type = (Tdst: deduced type, Tsrc: deduced type, value: Tsrc) -> Tdst
 		_ : type = std.functions.always_inline(poly_convert_t)
 		export poly_convert : poly_convert_t = {
-			same : std.numbers.u1 = std.types.is_same_type(Tdst, Tsrc)
+			same : std.u1 = std.types.is_same_type(Tdst, Tsrc)
 			same_b : block = {
 				_ : _ = std.block_result(value)
 			}
 			diff_b : block = {
-				dst_f : std.numbers.u1 = std.numbers.is_float(Tdst)
-				src_f : std.numbers.u1 = std.numbers.is_float(Tsrc)
-				any_f : std.numbers.u1 = std.logical_or(dst_f, src_f)
-				fc_b : block = {
-					r : Tdst = std.numbers.float_convert(value)
+				dst_asi : std.u1 = std.types.is_arbitrarily_sized_integer(Tdst)
+				src_asi : std.u1 = std.types.is_arbitrarily_sized_integer(Tsrc)
+				any_asi : std.u1 = std.logical_or(dst_asi, src_asi)
+				asi_b : block = {
+					r : Tdst = std.arbitrarily_sized_integers.convert(value)
 					_ : _ = std.block_result(r)
 				}
-				ic_b : block = {
-					dst_bits : std.pointer_sized = std.types.size_bits(Tdst)
-					src_bits : std.pointer_sized = std.types.size_bits(Tsrc)
-					eq_bits : std.numbers.u1 = std.integer.is_equal(dst_bits, src_bits)
-					eq_b : block = {
-						r : Tdst = std.reinterpret_bits(value)
+				non_asi_b : block = {
+					dst_f : std.u1 = std.numbers.is_float(Tdst)
+					src_f : std.u1 = std.numbers.is_float(Tsrc)
+					any_f : std.u1 = std.logical_or(dst_f, src_f)
+					fc_b : block = {
+						r : Tdst = std.numbers.float_convert(value)
 						_ : _ = std.block_result(r)
 					}
-					neq_b : block = {
-						wider : std.numbers.u1 = std.integer.is_greater(dst_bits, src_bits)
-						w_b : block = {
-							r : Tdst = std.numbers.widen(value)
+					ic_b : block = {
+						dst_bits : std.pointer_sized = std.types.size_bits(Tdst)
+						src_bits : std.pointer_sized = std.types.size_bits(Tsrc)
+						eq_bits : std.u1 = std.integer.is_equal(dst_bits, src_bits)
+						eq_b : block = {
+							r : Tdst = std.reinterpret_bits(value)
 							_ : _ = std.block_result(r)
 						}
-						t_b : block = {
-							r : Tdst = std.numbers.truncate(value)
+						neq_b : block = {
+							wider : std.u1 = std.integer.is_greater(dst_bits, src_bits)
+							w_b : block = {
+								r : Tdst = std.numbers.widen(value)
+								_ : _ = std.block_result(r)
+							}
+							t_b : block = {
+								r : Tdst = std.numbers.truncate(value)
+								_ : _ = std.block_result(r)
+							}
+							r : Tdst = std.if(wider, w_b, t_b)
 							_ : _ = std.block_result(r)
 						}
-						r : Tdst = std.if(wider, w_b, t_b)
+						r : Tdst = std.if(eq_bits, eq_b, neq_b)
 						_ : _ = std.block_result(r)
 					}
-					r : Tdst = std.if(eq_bits, eq_b, neq_b)
+					r : Tdst = std.if(any_f, fc_b, ic_b)
 					_ : _ = std.block_result(r)
 				}
-				r : Tdst = std.if(any_f, fc_b, ic_b)
+				r : Tdst = std.if(any_asi, asi_b, non_asi_b)
 				_ : _ = std.block_result(r)
 			}
 			out : Tdst = std.if(same, same_b, diff_b)
 			_ : _ = std.return(out)
 		}
 
-		cf_ptr : type = std.types.pointer(creek.types.c_complex_float)
-		cd_ptr : type = std.types.pointer(creek.types.c_complex_double)
-		cl_ptr : type = std.types.pointer(creek.types.c_complex_ldouble)
-		f_cf_re : std.meta.entity = std.meta.entity_of(creek.types.c_complex_float.re)
-		f_cf_im : std.meta.entity = std.meta.entity_of(creek.types.c_complex_float.im)
-		f_cd_re : std.meta.entity = std.meta.entity_of(creek.types.c_complex_double.re)
-		f_cd_im : std.meta.entity = std.meta.entity_of(creek.types.c_complex_double.im)
-		f_cl_re : std.meta.entity = std.meta.entity_of(creek.types.c_complex_ldouble.re)
-		f_cl_im : std.meta.entity = std.meta.entity_of(creek.types.c_complex_ldouble.im)
-
-		complex_make_f_t : type = (r: std.numbers.f32, i: std.numbers.f32) -> creek.types.c_complex_float
+		complex_make_f_t : type = (r: creek.types.c_float, i: creek.types.c_float) -> creek.types.c_complex_float
 		_ : type = std.functions.always_inline(complex_make_f_t)
 		export complex_make_f : complex_make_f_t = {
-			slot : cf_ptr = std.stack.allocate(creek.types.c_complex_float)
-			_ : std.numbers.f32 = std.pointers.store_field(slot, f_cf_re, r)
-			_ : std.numbers.f32 = std.pointers.store_field(slot, f_cf_im, i)
-			out : creek.types.c_complex_float = std.pointers.load(slot)
+			out : creek.types.c_complex_float = std.complex.make(r, i)
 			_ : _ = std.return(out)
 		}
 
-		complex_real_f_t : type = (z: creek.types.c_complex_float) -> std.numbers.f32
+		complex_real_f_t : type = (z: creek.types.c_complex_float) -> creek.types.c_float
 		_ : type = std.functions.always_inline(complex_real_f_t)
 		export complex_real_f : complex_real_f_t = {
-			slot : cf_ptr = std.stack.allocate(creek.types.c_complex_float)
-			_ : creek.types.c_complex_float = std.pointers.store(slot, z)
-			out : std.numbers.f32 = std.pointers.load_field(slot, f_cf_re)
+			out : creek.types.c_float = std.complex.real(z)
 			_ : _ = std.return(out)
 		}
 
 		export complex_imag_f : complex_real_f_t = {
-			slot : cf_ptr = std.stack.allocate(creek.types.c_complex_float)
-			_ : creek.types.c_complex_float = std.pointers.store(slot, z)
-			out : std.numbers.f32 = std.pointers.load_field(slot, f_cf_im)
+			out : creek.types.c_float = std.complex.imag(z)
 			_ : _ = std.return(out)
 		}
 
 		complex_bin_f_t : type = (a: creek.types.c_complex_float, b: creek.types.c_complex_float) -> creek.types.c_complex_float
 		_ : type = std.functions.always_inline(complex_bin_f_t)
 		export complex_add_f : complex_bin_f_t = {
-			ar : std.numbers.f32 = complex_real_f(a)
-			ai : std.numbers.f32 = complex_imag_f(a)
-			br : std.numbers.f32 = complex_real_f(b)
-			bi : std.numbers.f32 = complex_imag_f(b)
-			rr : std.numbers.f32 = std.float.add(ar, br)
-			ri : std.numbers.f32 = std.float.add(ai, bi)
-			out : creek.types.c_complex_float = complex_make_f(rr, ri)
+			out : creek.types.c_complex_float = std.complex.add(a, b)
 			_ : _ = std.return(out)
 		}
 
 		export complex_sub_f : complex_bin_f_t = {
-			ar : std.numbers.f32 = complex_real_f(a)
-			ai : std.numbers.f32 = complex_imag_f(a)
-			br : std.numbers.f32 = complex_real_f(b)
-			bi : std.numbers.f32 = complex_imag_f(b)
-			rr : std.numbers.f32 = std.float.subtract(ar, br)
-			ri : std.numbers.f32 = std.float.subtract(ai, bi)
-			out : creek.types.c_complex_float = complex_make_f(rr, ri)
+			out : creek.types.c_complex_float = std.complex.sub(a, b)
 			_ : _ = std.return(out)
 		}
 
 		export complex_mul_f : complex_bin_f_t = {
-			ar : std.numbers.f32 = complex_real_f(a)
-			ai : std.numbers.f32 = complex_imag_f(a)
-			br : std.numbers.f32 = complex_real_f(b)
-			bi : std.numbers.f32 = complex_imag_f(b)
-			t1 : std.numbers.f32 = std.float.multiply(ar, br)
-			t2 : std.numbers.f32 = std.float.multiply(ai, bi)
-			t3 : std.numbers.f32 = std.float.multiply(ar, bi)
-			t4 : std.numbers.f32 = std.float.multiply(ai, br)
-			rr : std.numbers.f32 = std.float.subtract(t1, t2)
-			ri : std.numbers.f32 = std.float.add(t3, t4)
-			out : creek.types.c_complex_float = complex_make_f(rr, ri)
+			out : creek.types.c_complex_float = std.complex.mul(a, b)
 			_ : _ = std.return(out)
 		}
 
 		export complex_div_f : complex_bin_f_t = {
-			ar : std.numbers.f32 = complex_real_f(a)
-			ai : std.numbers.f32 = complex_imag_f(a)
-			br : std.numbers.f32 = complex_real_f(b)
-			bi : std.numbers.f32 = complex_imag_f(b)
-			d1 : std.numbers.f32 = std.float.multiply(br, br)
-			d2 : std.numbers.f32 = std.float.multiply(bi, bi)
-			den : std.numbers.f32 = std.float.add(d1, d2)
-			n1 : std.numbers.f32 = std.float.multiply(ar, br)
-			n2 : std.numbers.f32 = std.float.multiply(ai, bi)
-			n3 : std.numbers.f32 = std.float.multiply(ai, br)
-			n4 : std.numbers.f32 = std.float.multiply(ar, bi)
-			nr : std.numbers.f32 = std.float.add(n1, n2)
-			ni : std.numbers.f32 = std.float.subtract(n3, n4)
-			rr : std.numbers.f32 = std.float.divide(nr, den)
-			ri : std.numbers.f32 = std.float.divide(ni, den)
-			out : creek.types.c_complex_float = complex_make_f(rr, ri)
+			out : creek.types.c_complex_float = std.complex.div(a, b)
 			_ : _ = std.return(out)
 		}
 
-		complex_make_d_t : type = (r: std.numbers.f64, i: std.numbers.f64) -> creek.types.c_complex_double
+		complex_make_d_t : type = (r: creek.types.c_double, i: creek.types.c_double) -> creek.types.c_complex_double
 		_ : type = std.functions.always_inline(complex_make_d_t)
 		export complex_make_d : complex_make_d_t = {
-			slot : cd_ptr = std.stack.allocate(creek.types.c_complex_double)
-			_ : std.numbers.f64 = std.pointers.store_field(slot, f_cd_re, r)
-			_ : std.numbers.f64 = std.pointers.store_field(slot, f_cd_im, i)
-			out : creek.types.c_complex_double = std.pointers.load(slot)
+			out : creek.types.c_complex_double = std.complex.make(r, i)
 			_ : _ = std.return(out)
 		}
 
-		complex_real_d_t : type = (z: creek.types.c_complex_double) -> std.numbers.f64
+		complex_real_d_t : type = (z: creek.types.c_complex_double) -> creek.types.c_double
 		_ : type = std.functions.always_inline(complex_real_d_t)
 		export complex_real_d : complex_real_d_t = {
-			slot : cd_ptr = std.stack.allocate(creek.types.c_complex_double)
-			_ : creek.types.c_complex_double = std.pointers.store(slot, z)
-			out : std.numbers.f64 = std.pointers.load_field(slot, f_cd_re)
+			out : creek.types.c_double = std.complex.real(z)
 			_ : _ = std.return(out)
 		}
 
 		export complex_imag_d : complex_real_d_t = {
-			slot : cd_ptr = std.stack.allocate(creek.types.c_complex_double)
-			_ : creek.types.c_complex_double = std.pointers.store(slot, z)
-			out : std.numbers.f64 = std.pointers.load_field(slot, f_cd_im)
+			out : creek.types.c_double = std.complex.imag(z)
 			_ : _ = std.return(out)
 		}
 
 		complex_bin_d_t : type = (a: creek.types.c_complex_double, b: creek.types.c_complex_double) -> creek.types.c_complex_double
 		_ : type = std.functions.always_inline(complex_bin_d_t)
 		export complex_add_d : complex_bin_d_t = {
-			ar : std.numbers.f64 = complex_real_d(a)
-			ai : std.numbers.f64 = complex_imag_d(a)
-			br : std.numbers.f64 = complex_real_d(b)
-			bi : std.numbers.f64 = complex_imag_d(b)
-			rr : std.numbers.f64 = std.float.add(ar, br)
-			ri : std.numbers.f64 = std.float.add(ai, bi)
-			out : creek.types.c_complex_double = complex_make_d(rr, ri)
+			out : creek.types.c_complex_double = std.complex.add(a, b)
 			_ : _ = std.return(out)
 		}
 
 		export complex_sub_d : complex_bin_d_t = {
-			ar : std.numbers.f64 = complex_real_d(a)
-			ai : std.numbers.f64 = complex_imag_d(a)
-			br : std.numbers.f64 = complex_real_d(b)
-			bi : std.numbers.f64 = complex_imag_d(b)
-			rr : std.numbers.f64 = std.float.subtract(ar, br)
-			ri : std.numbers.f64 = std.float.subtract(ai, bi)
-			out : creek.types.c_complex_double = complex_make_d(rr, ri)
+			out : creek.types.c_complex_double = std.complex.sub(a, b)
 			_ : _ = std.return(out)
 		}
 
 		export complex_mul_d : complex_bin_d_t = {
-			ar : std.numbers.f64 = complex_real_d(a)
-			ai : std.numbers.f64 = complex_imag_d(a)
-			br : std.numbers.f64 = complex_real_d(b)
-			bi : std.numbers.f64 = complex_imag_d(b)
-			t1 : std.numbers.f64 = std.float.multiply(ar, br)
-			t2 : std.numbers.f64 = std.float.multiply(ai, bi)
-			t3 : std.numbers.f64 = std.float.multiply(ar, bi)
-			t4 : std.numbers.f64 = std.float.multiply(ai, br)
-			rr : std.numbers.f64 = std.float.subtract(t1, t2)
-			ri : std.numbers.f64 = std.float.add(t3, t4)
-			out : creek.types.c_complex_double = complex_make_d(rr, ri)
+			out : creek.types.c_complex_double = std.complex.mul(a, b)
 			_ : _ = std.return(out)
 		}
 
 		export complex_div_d : complex_bin_d_t = {
-			ar : std.numbers.f64 = complex_real_d(a)
-			ai : std.numbers.f64 = complex_imag_d(a)
-			br : std.numbers.f64 = complex_real_d(b)
-			bi : std.numbers.f64 = complex_imag_d(b)
-			d1 : std.numbers.f64 = std.float.multiply(br, br)
-			d2 : std.numbers.f64 = std.float.multiply(bi, bi)
-			den : std.numbers.f64 = std.float.add(d1, d2)
-			n1 : std.numbers.f64 = std.float.multiply(ar, br)
-			n2 : std.numbers.f64 = std.float.multiply(ai, bi)
-			n3 : std.numbers.f64 = std.float.multiply(ai, br)
-			n4 : std.numbers.f64 = std.float.multiply(ar, bi)
-			nr : std.numbers.f64 = std.float.add(n1, n2)
-			ni : std.numbers.f64 = std.float.subtract(n3, n4)
-			rr : std.numbers.f64 = std.float.divide(nr, den)
-			ri : std.numbers.f64 = std.float.divide(ni, den)
-			out : creek.types.c_complex_double = complex_make_d(rr, ri)
+			out : creek.types.c_complex_double = std.complex.div(a, b)
 			_ : _ = std.return(out)
 		}
 
-		complex_make_ld_t : type = (r: std.numbers.f80, i: std.numbers.f80) -> creek.types.c_complex_ldouble
+		complex_make_ld_t : type = (r: creek.types.c_ldouble, i: creek.types.c_ldouble) -> creek.types.c_complex_ldouble
 		_ : type = std.functions.always_inline(complex_make_ld_t)
 		export complex_make_ld : complex_make_ld_t = {
-			slot : cl_ptr = std.stack.allocate(creek.types.c_complex_ldouble)
-			_ : std.numbers.f80 = std.pointers.store_field(slot, f_cl_re, r)
-			_ : std.numbers.f80 = std.pointers.store_field(slot, f_cl_im, i)
-			out : creek.types.c_complex_ldouble = std.pointers.load(slot)
+			out : creek.types.c_complex_ldouble = std.complex.make(r, i)
 			_ : _ = std.return(out)
 		}
 
-		complex_real_ld_t : type = (z: creek.types.c_complex_ldouble) -> std.numbers.f80
+		complex_real_ld_t : type = (z: creek.types.c_complex_ldouble) -> creek.types.c_ldouble
 		_ : type = std.functions.always_inline(complex_real_ld_t)
 		export complex_real_ld : complex_real_ld_t = {
-			slot : cl_ptr = std.stack.allocate(creek.types.c_complex_ldouble)
-			_ : creek.types.c_complex_ldouble = std.pointers.store(slot, z)
-			out : std.numbers.f80 = std.pointers.load_field(slot, f_cl_re)
+			out : creek.types.c_ldouble = std.complex.real(z)
 			_ : _ = std.return(out)
 		}
 
 		export complex_imag_ld : complex_real_ld_t = {
-			slot : cl_ptr = std.stack.allocate(creek.types.c_complex_ldouble)
-			_ : creek.types.c_complex_ldouble = std.pointers.store(slot, z)
-			out : std.numbers.f80 = std.pointers.load_field(slot, f_cl_im)
+			out : creek.types.c_ldouble = std.complex.imag(z)
 			_ : _ = std.return(out)
 		}
 
 		complex_bin_ld_t : type = (a: creek.types.c_complex_ldouble, b: creek.types.c_complex_ldouble) -> creek.types.c_complex_ldouble
 		_ : type = std.functions.always_inline(complex_bin_ld_t)
 		export complex_add_ld : complex_bin_ld_t = {
-			ar : std.numbers.f80 = complex_real_ld(a)
-			ai : std.numbers.f80 = complex_imag_ld(a)
-			br : std.numbers.f80 = complex_real_ld(b)
-			bi : std.numbers.f80 = complex_imag_ld(b)
-			rr : std.numbers.f80 = std.float.add(ar, br)
-			ri : std.numbers.f80 = std.float.add(ai, bi)
-			out : creek.types.c_complex_ldouble = complex_make_ld(rr, ri)
+			out : creek.types.c_complex_ldouble = std.complex.add(a, b)
 			_ : _ = std.return(out)
 		}
 
 		export complex_sub_ld : complex_bin_ld_t = {
-			ar : std.numbers.f80 = complex_real_ld(a)
-			ai : std.numbers.f80 = complex_imag_ld(a)
-			br : std.numbers.f80 = complex_real_ld(b)
-			bi : std.numbers.f80 = complex_imag_ld(b)
-			rr : std.numbers.f80 = std.float.subtract(ar, br)
-			ri : std.numbers.f80 = std.float.subtract(ai, bi)
-			out : creek.types.c_complex_ldouble = complex_make_ld(rr, ri)
+			out : creek.types.c_complex_ldouble = std.complex.sub(a, b)
 			_ : _ = std.return(out)
 		}
 
 		export complex_mul_ld : complex_bin_ld_t = {
-			ar : std.numbers.f80 = complex_real_ld(a)
-			ai : std.numbers.f80 = complex_imag_ld(a)
-			br : std.numbers.f80 = complex_real_ld(b)
-			bi : std.numbers.f80 = complex_imag_ld(b)
-			t1 : std.numbers.f80 = std.float.multiply(ar, br)
-			t2 : std.numbers.f80 = std.float.multiply(ai, bi)
-			t3 : std.numbers.f80 = std.float.multiply(ar, bi)
-			t4 : std.numbers.f80 = std.float.multiply(ai, br)
-			rr : std.numbers.f80 = std.float.subtract(t1, t2)
-			ri : std.numbers.f80 = std.float.add(t3, t4)
-			out : creek.types.c_complex_ldouble = complex_make_ld(rr, ri)
+			out : creek.types.c_complex_ldouble = std.complex.mul(a, b)
 			_ : _ = std.return(out)
 		}
 
 		export complex_div_ld : complex_bin_ld_t = {
-			ar : std.numbers.f80 = complex_real_ld(a)
-			ai : std.numbers.f80 = complex_imag_ld(a)
-			br : std.numbers.f80 = complex_real_ld(b)
-			bi : std.numbers.f80 = complex_imag_ld(b)
-			d1 : std.numbers.f80 = std.float.multiply(br, br)
-			d2 : std.numbers.f80 = std.float.multiply(bi, bi)
-			den : std.numbers.f80 = std.float.add(d1, d2)
-			n1 : std.numbers.f80 = std.float.multiply(ar, br)
-			n2 : std.numbers.f80 = std.float.multiply(ai, bi)
-			n3 : std.numbers.f80 = std.float.multiply(ai, br)
-			n4 : std.numbers.f80 = std.float.multiply(ar, bi)
-			nr : std.numbers.f80 = std.float.add(n1, n2)
-			ni : std.numbers.f80 = std.float.subtract(n3, n4)
-			rr : std.numbers.f80 = std.float.divide(nr, den)
-			ri : std.numbers.f80 = std.float.divide(ni, den)
-			out : creek.types.c_complex_ldouble = complex_make_ld(rr, ri)
+			out : creek.types.c_complex_ldouble = std.complex.div(a, b)
 			_ : _ = std.return(out)
+		}
+
+		bp_ptr_t : type = std.types.pointer(std.byte_pointer)
+		u8_ptr_t : type = std.types.pointer(std.u8)
+		size_ptr_t : type = std.types.pointer(std.pointer_sized)
+		u1_ptr_t : type = std.types.pointer(std.u1)
+
+		get_argc_t : type = () -> creek.types.c_int
+		_ : type = std.types.never_comptime(get_argc_t)
+		_ : type = std.functions.always_inline(get_argc_t)
+		export get_argc : get_argc_t = {
+			count : std.pointer_sized = std.os.process.argument_count()
+			ptr_bits : std.pointer_sized = std.types.size_bits(std.pointer_sized)
+			c32 : std.pointer_sized = 32
+			is_wide : std.u1 = std.integer.is_greater(ptr_bits, c32)
+			wide_b : block = {
+				t : creek.types.c_int = std.numbers.truncate(count)
+				_ : _ = std.block_result(t)
+			}
+			same_b : block = {
+				r : creek.types.c_int = std.reinterpret_bits(count)
+				_ : _ = std.block_result(r)
+			}
+			out : creek.types.c_int = std.if(is_wide, wide_b, same_b)
+			_ : _ = std.return(out)
+		}
+
+		copy_one_arg_t : type = (index: std.pointer_sized) -> std.byte_pointer
+		_ : type = std.types.never_comptime(copy_one_arg_t)
+		_ : type = std.functions.always_inline(copy_one_arg_t)
+		copy_one_arg : copy_one_arg_t = {
+			zero_c : std.pointer_sized = 0 ; zero_r : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one_c : std.pointer_sized = 1 ; one_r : std.pointer_sized = std.comptime_to_runtime(one_c)
+			zpd_c : std.pointer_difference = 0 ; zpd_r : std.pointer_difference = std.comptime_to_runtime(zpd_c)
+			nul_c : std.u8 = 0 ; nul_r : std.u8 = std.comptime_to_runtime(nul_c)
+			null_c : std.byte_pointer = std.pointers.null() ; null_r : std.byte_pointer = std.comptime_to_runtime(null_c)
+			len_res : std.os.result = std.os.process.argument(index, null_r, zero_r)
+			ok_len : std.u1 = std.integer.is_greater_equal(len_res, zpd_r)
+			alloc_b : block = {
+				len_u : std.pointer_sized = std.reinterpret_bits(len_res)
+				cap : std.pointer_sized = std.integer.add(len_u, one_r)
+				buf : std.byte_pointer = std.os.heap.allocate(cap, one_r)
+				is_n : std.u1 = std.pointers.is_null(buf)
+				has_b : std.u1 = std.logical_not(is_n)
+				fill_b : block = {
+					_ : std.os.result = std.os.process.argument(index, buf, cap)
+					end_p : std.byte_pointer = std.pointers.offset(buf, len_res)
+					end_u8 : u8_ptr_t = std.reinterpret_bits(end_p)
+					_ : std.u8 = std.pointers.store(end_u8, nul_r)
+					_ : _ = std.block_result(std.nothing)
+				}
+				skip_b : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(has_b, fill_b, skip_b)
+				_ : _ = std.block_result(buf)
+			}
+			fail_b : block = { _ : _ = std.block_result(null_r) ; }
+			out : std.byte_pointer = std.if(ok_len, alloc_b, fail_b)
+			_ : _ = std.return(out)
+		}
+
+		build_argv_t : type = (argc: creek.types.c_int) -> std.byte_pointer
+		_ : type = std.types.never_comptime(build_argv_t)
+		_ : type = std.functions.always_inline(build_argv_t)
+		export build_argv : build_argv_t = {
+			zero_c : std.pointer_sized = 0 ; zero_r : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one_c : std.pointer_sized = 1 ; one_r : std.pointer_sized = std.comptime_to_runtime(one_c)
+			ptr_sz_c : std.pointer_sized = sizeof_bytes(std.byte_pointer)
+			ptr_sz_r : std.pointer_sized = std.comptime_to_runtime(ptr_sz_c)
+			null_c : std.byte_pointer = std.pointers.null() ; null_r : std.byte_pointer = std.comptime_to_runtime(null_c)
+			ptr_bits : std.pointer_sized = std.types.size_bits(std.pointer_sized)
+			c32 : std.pointer_sized = 32
+			is_wide : std.u1 = std.integer.is_greater(ptr_bits, c32)
+			argc_u32 : std.u32 = std.reinterpret_bits(argc)
+			w_b : block = {
+				w : std.pointer_sized = std.numbers.widen(argc_u32)
+				_ : _ = std.block_result(w)
+			}
+			s_b : block = {
+				s : std.pointer_sized = std.reinterpret_bits(argc_u32)
+				_ : _ = std.block_result(s)
+			}
+			count : std.pointer_sized = std.if(is_wide, w_b, s_b)
+			slots : std.pointer_sized = std.integer.add(count, one_r)
+			table_bytes : std.pointer_sized = std.integer.multiply(slots, ptr_sz_r)
+			table_raw : std.byte_pointer = std.os.heap.allocate(table_bytes, ptr_sz_r)
+			is_n : std.u1 = std.pointers.is_null(table_raw)
+			ok_tbl : std.u1 = std.logical_not(is_n)
+			fill_tbl : block = {
+				table : bp_ptr_t = std.reinterpret_bits(table_raw)
+				idx_slot : size_ptr_t = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(idx_slot, zero_r)
+				cond_b : block = {
+					cur : std.pointer_sized = std.pointers.load(idx_slot)
+					more : std.u1 = std.integer.is_less(cur, count)
+					_ : _ = std.block_result(more)
+				}
+				step_b : block = {
+					cur : std.pointer_sized = std.pointers.load(idx_slot)
+					arg_str : std.byte_pointer = copy_one_arg(cur)
+					slot_p : bp_ptr_t = std.pointers.element_pointer(table, cur)
+					_ : std.byte_pointer = std.pointers.store(slot_p, arg_str)
+					nxt : std.pointer_sized = std.integer.add(cur, one_r)
+					_ : std.pointer_sized = std.pointers.store(idx_slot, nxt)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_b, step_b)
+				end_slot : bp_ptr_t = std.pointers.element_pointer(table, count)
+				_ : std.byte_pointer = std.pointers.store(end_slot, null_r)
+				_ : _ = std.block_result(std.nothing)
+			}
+			skip_tbl : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(ok_tbl, fill_tbl, skip_tbl)
+			_ : _ = std.return(table_raw)
+		}
+
+		read_environ_buf_t : type = (out_len: size_ptr_t) -> std.byte_pointer
+		_ : type = std.types.never_comptime(read_environ_buf_t)
+		_ : type = std.functions.always_inline(read_environ_buf_t)
+		read_environ_buf : read_environ_buf_t = {
+			zero_c : std.pointer_sized = 0 ; zero_r : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one_c : std.pointer_sized = 1 ; one_r : std.pointer_sized = std.comptime_to_runtime(one_c)
+			two_c : std.pointer_sized = 2 ; two_r : std.pointer_sized = std.comptime_to_runtime(two_c)
+			init_c : std.pointer_sized = 4096 ; init_r : std.pointer_sized = std.comptime_to_runtime(init_c)
+			zpd_c : std.pointer_difference = 0 ; zpd_r : std.pointer_difference = std.comptime_to_runtime(zpd_c)
+			nul_c : std.u8 = 0 ; nul_r : std.u8 = std.comptime_to_runtime(nul_c)
+			yes_c : std.u1 = 1 ; yes_r : std.u1 = std.comptime_to_runtime(yes_c)
+			no_c : std.u1 = 0 ; no_r : std.u1 = std.comptime_to_runtime(no_c)
+			null_c : std.byte_pointer = std.pointers.null() ; null_r : std.byte_pointer = std.comptime_to_runtime(null_c)
+			_ : std.pointer_sized = std.pointers.store(out_len, zero_r)
+			path_lit : std.null_terminated_string = "/proc/self/environ"
+			path_ro : std.null_terminated_string = std.static.allocate_read_only(path_lit)
+			path_rt : std.null_terminated_string = std.comptime_to_runtime(path_ro)
+			flags_c : std.pointer_sized = std.os.files.flags.read
+			flags_r : std.pointer_sized = std.comptime_to_runtime(flags_c)
+			fd : std.os.result = std.os.files.open(path_rt, flags_r, zero_r)
+			ok_fd : std.u1 = std.integer.is_greater_equal(fd, zpd_r)
+			read_b : block = {
+				buf_slot : bp_ptr_t = std.stack.allocate(std.byte_pointer)
+				cap_slot : size_ptr_t = std.stack.allocate(std.pointer_sized)
+				used_slot : size_ptr_t = std.stack.allocate(std.pointer_sized)
+				go_slot : u1_ptr_t = std.stack.allocate(std.u1)
+				init_buf : std.byte_pointer = std.os.heap.allocate(init_r, one_r)
+				_ : std.byte_pointer = std.pointers.store(buf_slot, init_buf)
+				_ : std.pointer_sized = std.pointers.store(cap_slot, init_r)
+				_ : std.pointer_sized = std.pointers.store(used_slot, zero_r)
+				init_n : std.u1 = std.pointers.is_null(init_buf)
+				init_ok : std.u1 = std.logical_not(init_n)
+				_ : std.u1 = std.pointers.store(go_slot, init_ok)
+				cond_b : block = {
+					g : std.u1 = std.pointers.load(go_slot)
+					_ : _ = std.block_result(g)
+				}
+				step_b : block = {
+					buf : std.byte_pointer = std.pointers.load(buf_slot)
+					cap : std.pointer_sized = std.pointers.load(cap_slot)
+					used : std.pointer_sized = std.pointers.load(used_slot)
+					rem : std.pointer_sized = std.integer.subtract(cap, used)
+					avail : std.pointer_sized = std.integer.subtract(rem, one_r)
+					used_off : std.pointer_difference = std.reinterpret_bits(used)
+					dst : std.byte_pointer = std.pointers.offset(buf, used_off)
+					got : std.os.result = std.os.files.read(fd, dst, avail)
+					has_got : std.u1 = std.integer.is_greater(got, zpd_r)
+					more_b : block = {
+						got_u : std.pointer_sized = std.reinterpret_bits(got)
+						nused : std.pointer_sized = std.integer.add(used, got_u)
+						_ : std.pointer_sized = std.pointers.store(used_slot, nused)
+						need : std.pointer_sized = std.integer.add(nused, one_r)
+						full : std.u1 = std.integer.is_greater_equal(need, cap)
+						grow_b : block = {
+							ncap : std.pointer_sized = std.integer.multiply(cap, two_r)
+							nbuf : std.byte_pointer = std.os.heap.reallocate(buf, ncap, one_r)
+							gn : std.u1 = std.pointers.is_null(nbuf)
+							gok : std.u1 = std.logical_not(gn)
+							set_b : block = {
+								_ : std.byte_pointer = std.pointers.store(buf_slot, nbuf)
+								_ : std.pointer_sized = std.pointers.store(cap_slot, ncap)
+								_ : _ = std.block_result(std.nothing)
+							}
+							stop_b : block = {
+								_ : std.u1 = std.pointers.store(go_slot, no_r)
+								_ : _ = std.block_result(std.nothing)
+							}
+							_ : void = std.if(gok, set_b, stop_b)
+							_ : _ = std.block_result(std.nothing)
+						}
+						ok_b : block = { _ : _ = std.block_result(std.nothing) ; }
+						_ : void = std.if(full, grow_b, ok_b)
+						_ : _ = std.block_result(std.nothing)
+					}
+					eof_b : block = {
+						_ : std.u1 = std.pointers.store(go_slot, no_r)
+						_ : _ = std.block_result(std.nothing)
+					}
+					_ : void = std.if(has_got, more_b, eof_b)
+					_ : _ = std.block_result(std.nothing)
+				}
+				_ : void = std.while(cond_b, step_b)
+				_ : std.os.result = std.os.files.close(fd)
+				fin_buf : std.byte_pointer = std.pointers.load(buf_slot)
+				fin_used : std.pointer_sized = std.pointers.load(used_slot)
+				fin_n : std.u1 = std.pointers.is_null(fin_buf)
+				fin_ok : std.u1 = std.logical_not(fin_n)
+				term_b : block = {
+					end_off : std.pointer_difference = std.reinterpret_bits(fin_used)
+					end_p : std.byte_pointer = std.pointers.offset(fin_buf, end_off)
+					end_u8 : u8_ptr_t = std.reinterpret_bits(end_p)
+					_ : std.u8 = std.pointers.store(end_u8, nul_r)
+					_ : std.pointer_sized = std.pointers.store(out_len, fin_used)
+					_ : _ = std.block_result(std.nothing)
+				}
+				skip_term : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(fin_ok, term_b, skip_term)
+				_ : _ = std.block_result(fin_buf)
+			}
+			fail_b : block = { _ : _ = std.block_result(null_r) ; }
+			out : std.byte_pointer = std.if(ok_fd, read_b, fail_b)
+			_ : _ = std.return(out)
+		}
+
+		scan_environ_entries_t : type = (buf: std.byte_pointer, total: std.pointer_sized, table: bp_ptr_t, fill: std.u1) -> std.pointer_sized
+		_ : type = std.types.never_comptime(scan_environ_entries_t)
+		_ : type = std.functions.always_inline(scan_environ_entries_t)
+		scan_environ_entries : scan_environ_entries_t = {
+			zero_c : std.pointer_sized = 0 ; zero_r : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one_c : std.pointer_sized = 1 ; one_r : std.pointer_sized = std.comptime_to_runtime(one_c)
+			nul_c : std.u8 = 0 ; nul_r : std.u8 = std.comptime_to_runtime(nul_c)
+			i_slot : size_ptr_t = std.stack.allocate(std.pointer_sized)
+			start_slot : size_ptr_t = std.stack.allocate(std.pointer_sized)
+			cnt_slot : size_ptr_t = std.stack.allocate(std.pointer_sized)
+			_ : std.pointer_sized = std.pointers.store(i_slot, zero_r)
+			_ : std.pointer_sized = std.pointers.store(start_slot, zero_r)
+			_ : std.pointer_sized = std.pointers.store(cnt_slot, zero_r)
+			cond_b : block = {
+				i : std.pointer_sized = std.pointers.load(i_slot)
+				more : std.u1 = std.integer.is_less_equal(i, total)
+				_ : _ = std.block_result(more)
+			}
+			step_b : block = {
+				i : std.pointer_sized = std.pointers.load(i_slot)
+				at_end : std.u1 = std.integer.is_equal(i, total)
+				i_off : std.pointer_difference = std.reinterpret_bits(i)
+				p : std.byte_pointer = std.pointers.offset(buf, i_off)
+				u8p : u8_ptr_t = std.reinterpret_bits(p)
+				ch : std.u8 = std.pointers.load(u8p)
+				is_nul : std.u1 = std.integer.is_equal(ch, nul_r)
+				is_sep : std.u1 = std.logical_or(at_end, is_nul)
+				sep_b : block = {
+					st : std.pointer_sized = std.pointers.load(start_slot)
+					non_empty : std.u1 = std.integer.is_greater(i, st)
+					rec_b : block = {
+						cnt : std.pointer_sized = std.pointers.load(cnt_slot)
+						store_b : block = {
+							st_off : std.pointer_difference = std.reinterpret_bits(st)
+							entry_p : std.byte_pointer = std.pointers.offset(buf, st_off)
+							slot_p : bp_ptr_t = std.pointers.element_pointer(table, cnt)
+							_ : std.byte_pointer = std.pointers.store(slot_p, entry_p)
+							_ : _ = std.block_result(std.nothing)
+						}
+						skip_s : block = { _ : _ = std.block_result(std.nothing) ; }
+						_ : void = std.if(fill, store_b, skip_s)
+						ncnt : std.pointer_sized = std.integer.add(cnt, one_r)
+						_ : std.pointer_sized = std.pointers.store(cnt_slot, ncnt)
+						_ : _ = std.block_result(std.nothing)
+					}
+					skip_r : block = { _ : _ = std.block_result(std.nothing) ; }
+					_ : void = std.if(non_empty, rec_b, skip_r)
+					nst : std.pointer_sized = std.integer.add(i, one_r)
+					_ : std.pointer_sized = std.pointers.store(start_slot, nst)
+					_ : _ = std.block_result(std.nothing)
+				}
+				keep_b : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(is_sep, sep_b, keep_b)
+				ni : std.pointer_sized = std.integer.add(i, one_r)
+				_ : std.pointer_sized = std.pointers.store(i_slot, ni)
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.while(cond_b, step_b)
+			out : std.pointer_sized = std.pointers.load(cnt_slot)
+			_ : _ = std.return(out)
+		}
+
+		build_envp_t : type = () -> std.byte_pointer
+		_ : type = std.types.never_comptime(build_envp_t)
+		_ : type = std.functions.always_inline(build_envp_t)
+		export build_envp : build_envp_t = {
+			zero_c : std.pointer_sized = 0 ; zero_r : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			one_c : std.pointer_sized = 1 ; one_r : std.pointer_sized = std.comptime_to_runtime(one_c)
+			yes_c : std.u1 = 1 ; yes_r : std.u1 = std.comptime_to_runtime(yes_c)
+			no_c : std.u1 = 0 ; no_r : std.u1 = std.comptime_to_runtime(no_c)
+			ptr_sz_c : std.pointer_sized = sizeof_bytes(std.byte_pointer)
+			ptr_sz_r : std.pointer_sized = std.comptime_to_runtime(ptr_sz_c)
+			null_c : std.byte_pointer = std.pointers.null() ; null_r : std.byte_pointer = std.comptime_to_runtime(null_c)
+			null_tbl : bp_ptr_t = std.reinterpret_bits(null_r)
+			len_slot : size_ptr_t = std.stack.allocate(std.pointer_sized)
+			buf : std.byte_pointer = read_environ_buf(len_slot)
+			total : std.pointer_sized = std.pointers.load(len_slot)
+			has_data : std.u1 = std.integer.is_greater(total, zero_r)
+			cnt_b : block = {
+				c : std.pointer_sized = scan_environ_entries(buf, total, null_tbl, no_r)
+				_ : _ = std.block_result(c)
+			}
+			zero_b : block = { _ : _ = std.block_result(zero_r) ; }
+			count : std.pointer_sized = std.if(has_data, cnt_b, zero_b)
+			slots : std.pointer_sized = std.integer.add(count, one_r)
+			table_bytes : std.pointer_sized = std.integer.multiply(slots, ptr_sz_r)
+			table_raw : std.byte_pointer = std.os.heap.allocate(table_bytes, ptr_sz_r)
+			is_n : std.u1 = std.pointers.is_null(table_raw)
+			ok_tbl : std.u1 = std.logical_not(is_n)
+			fill_b : block = {
+				table : bp_ptr_t = std.reinterpret_bits(table_raw)
+				pop_b : block = {
+					_ : std.pointer_sized = scan_environ_entries(buf, total, table, yes_r)
+					_ : _ = std.block_result(std.nothing)
+				}
+				skip_p : block = { _ : _ = std.block_result(std.nothing) ; }
+				_ : void = std.if(has_data, pop_b, skip_p)
+				end_slot : bp_ptr_t = std.pointers.element_pointer(table, count)
+				_ : std.byte_pointer = std.pointers.store(end_slot, null_r)
+				_ : _ = std.block_result(std.nothing)
+			}
+			skip_f : block = { _ : _ = std.block_result(std.nothing) ; }
+			_ : void = std.if(ok_tbl, fill_b, skip_f)
+			_ : _ = std.return(table_raw)
 		}
 	}
 
@@ -750,167 +864,13 @@ creek : namespace = {
 			_ : _ = std.return(out)
 		}
 
-		// Header byte distance matching `std.loop_size` and `std.free_loop_result` (`B-Loop`).
-		header_bytes_t : type = (Element: type) -> std.pointer_sized
-		_ : type = std.types.always_comptime(header_bytes_t)
-		header_bytes : header_bytes_t = {
-			size_bits : std.pointer_sized = std.types.size_bits(std.pointer_sized)
-			size_bytes : std.pointer_sized = bytes_for_bits(size_bits)
-			align_bits : std.pointer_sized = std.types.align_bits(Element)
-			alignment : std.pointer_sized = bytes_for_bits(align_bits)
-			one : std.pointer_sized = 1
-			slack : std.pointer_sized = std.integer.subtract(alignment, one)
-			padded : std.pointer_sized = std.integer.add(size_bytes, slack)
-			units : std.pointer_sized = std.integer.divide(padded, alignment)
-			out : std.pointer_sized = std.integer.multiply(units, alignment)
-			_ : _ = std.return(out)
-		}
-
-		collect_while_heap_t : type = (Tret: deduced type, condition: block, body: block) -> Tret
-		_ : type = std.functions.always_inline(collect_while_heap_t)
-		export collect_while_heap : collect_while_heap_t = {
-			Element : type = std.types.element(Tret)
-			elem_bits : std.pointer_sized = std.types.stride_bits(Element)
-			elem_bytes : std.pointer_sized = bytes_for_bits(elem_bits)
-			elem_bytes_r : std.pointer_sized = std.comptime_to_runtime(elem_bytes)
-			elem_align_bits : std.pointer_sized = std.types.align_bits(Element)
-			elem_align : std.pointer_sized = bytes_for_bits(elem_align_bits)
-			word_align_bits : std.pointer_sized = std.types.align_bits(std.pointer_sized)
-			word_align : std.pointer_sized = bytes_for_bits(word_align_bits)
-			alignment : std.pointer_sized = std.max(elem_align, word_align)
-			alignment_r : std.pointer_sized = std.comptime_to_runtime(alignment)
-			header : std.pointer_sized = header_bytes(Element)
-			header_r : std.pointer_sized = std.comptime_to_runtime(header)
-			header_off : std.pointer_difference = std.reinterpret_bits(header)
-			header_off_r : std.pointer_difference = std.comptime_to_runtime(header_off)
-			cap0 : std.pointer_sized = 4
-			cap0_r : std.pointer_sized = std.comptime_to_runtime(cap0)
-			first_elems : std.pointer_sized = std.integer.multiply(cap0, elem_bytes)
-			first_bytes : std.pointer_sized = std.integer.add(header, first_elems)
-			first_bytes_r : std.pointer_sized = std.comptime_to_runtime(first_bytes)
-			zero : std.pointer_sized = 0
-			zero_r : std.pointer_sized = std.comptime_to_runtime(zero)
-			one : std.pointer_sized = 1
-			one_r : std.pointer_sized = std.comptime_to_runtime(one)
-			null_bp : std.byte_pointer = std.pointers.null()
-			null_bp_r : std.byte_pointer = std.comptime_to_runtime(null_bp)
-			null_bits : std.pointer_sized = std.reinterpret_bits(null_bp_r)
-
-			size_slot : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
-			cap_slot : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
-			block_slot : std.pointer_sized_pointer = std.stack.allocate(std.pointer_sized)
-			first_block : std.byte_pointer = std.os.heap.allocate(first_bytes_r, alignment_r)
-			first_bits : std.pointer_sized = std.reinterpret_bits(first_block)
-			_ : std.pointer_sized = std.pointers.store(size_slot, zero_r)
-			_ : std.pointer_sized = std.pointers.store(cap_slot, cap0_r)
-			_ : std.pointer_sized = std.pointers.store(block_slot, first_bits)
-
-			release : block = {
-				held_bits : std.pointer_sized = std.pointers.load(block_slot)
-				held_ptr : std.byte_pointer = std.reinterpret_bits(held_bits)
-				is_null : std.numbers.u1 = std.pointers.is_null(held_ptr)
-				nop : block = { _ : _ = std.block_result(std.nothing) ; }
-				do_free : block = {
-					_ : void = std.os.heap.free(held_ptr)
-					_ : _ = std.block_result(std.nothing)
-				}
-				_ : void = std.if(is_null, nop, do_free)
-				_ : _ = std.block_result(std.nothing)
-			}
-			_ : void = std.defer(release)
-
-			store_each : block = {
-				val : Element = std.run_block(body)
-				sz : std.pointer_sized = std.pointers.load(size_slot)
-				cap : std.pointer_sized = std.pointers.load(cap_slot)
-				hbits : std.pointer_sized = std.pointers.load(block_slot)
-				held : std.byte_pointer = std.reinterpret_bits(hbits)
-				ref_before : std.numbers.u1 = std.pointers.is_null(held)
-				present : std.numbers.u1 = std.logical_not(ref_before)
-				full : std.numbers.u1 = std.integer.is_equal(sz, cap)
-				must_grow : std.numbers.u1 = std.logical_and(present, full)
-				grow : block = {
-					doubled : std.pointer_sized = std.integer.add(cap, cap)
-					etot : std.pointer_sized = std.integer.multiply(doubled, elem_bytes_r)
-					tot : std.pointer_sized = std.integer.add(header_r, etot)
-					moved : std.byte_pointer = std.os.heap.reallocate(held, tot, alignment_r)
-					refused : std.numbers.u1 = std.pointers.is_null(moved)
-					give_up : block = {
-						_ : void = std.os.heap.free(held)
-						_ : std.pointer_sized = std.pointers.store(block_slot, null_bits)
-						_ : _ = std.block_result(std.nothing)
-					}
-					adopt : block = {
-						mbits : std.pointer_sized = std.reinterpret_bits(moved)
-						_ : std.pointer_sized = std.pointers.store(block_slot, mbits)
-						_ : std.pointer_sized = std.pointers.store(cap_slot, doubled)
-						_ : _ = std.block_result(std.nothing)
-					}
-					_ : void = std.if(refused, give_up, adopt)
-					_ : _ = std.block_result(std.nothing)
-				}
-				room : block = { _ : _ = std.block_result(std.nothing) ; }
-				_ : void = std.if(must_grow, grow, room)
-				cbits : std.pointer_sized = std.pointers.load(block_slot)
-				cur : std.byte_pointer = std.reinterpret_bits(cbits)
-				ref_now : std.numbers.u1 = std.pointers.is_null(cur)
-				place : block = {
-					first : std.byte_pointer = std.pointers.offset(cur, header_off_r)
-					elems : Tret = std.reinterpret_bits(first)
-					slot : Tret = std.pointers.element_pointer(elems, sz)
-					_ : Element = std.pointers.store(slot, val)
-					_ : _ = std.block_result(std.nothing)
-				}
-				drop : block = { _ : _ = std.block_result(std.nothing) ; }
-				_ : void = std.if(ref_now, drop, place)
-				nxt : std.pointer_sized = std.integer.add(sz, one_r)
-				_ : std.pointer_sized = std.pointers.store(size_slot, nxt)
-				_ : _ = std.block_result(std.nothing)
-			}
-			_ : void = std.while(condition, store_each)
-
-			fbits : std.pointer_sized = std.pointers.load(block_slot)
-			final : std.byte_pointer = std.reinterpret_bits(fbits)
-			ref_end : std.numbers.u1 = std.pointers.is_null(final)
-			ret_null : block = {
-				nr : Tret = std.pointers.null()
-				nrr : Tret = std.comptime_to_runtime(nr)
-				_ : _ = std.block_result(nrr)
-			}
-			hand_on : block = {
-				sz : std.pointer_sized = std.pointers.load(size_slot)
-				sz_cell : std.pointer_sized_pointer = std.reinterpret_bits(final)
-				_ : std.pointer_sized = std.pointers.store(sz_cell, sz)
-				_ : std.pointer_sized = std.pointers.store(block_slot, null_bits)
-				first : std.byte_pointer = std.pointers.offset(final, header_off_r)
-				elems : Tret = std.reinterpret_bits(first)
-				_ : _ = std.block_result(elems)
-			}
-			out : Tret = std.if(ref_end, ret_null, hand_on)
-			_ : _ = std.return(out)
-		}
-
-		collect_for_heap_t : type = (Tret: deduced type, init: block, condition: block, step: block, body: block) -> Tret
-		_ : type = std.functions.always_inline(collect_for_heap_t)
-		export collect_for_heap : collect_for_heap_t = {
-			_ : void = std.run_block(init)
-			Element : type = std.types.element(Tret)
-			each : block = {
-				val : Element = std.run_block(body)
-				_ : void = std.run_block(step)
-				_ : _ = std.block_result(val)
-			}
-			out : Tret = collect_while_heap(condition, each)
-			_ : _ = std.return(out)
-		}
-
 		collect_while_array_t : type = (Tptr: deduced type, dest: Tptr, condition: block, body: block) -> void
 		_ : type = std.functions.always_inline(collect_while_array_t)
 		export collect_while_array : collect_while_array_t = {
-			Tarr : type = std.types.pointed_to_type(Tptr)
-			Element : type = std.types.element(Tarr)
+			Tarr : type = std.types.element_type(Tptr)
+			Element : type = std.types.element_type(Tarr)
 			Elements : type = std.types.pointer(Element)
-			expected : std.pointer_sized = std.types.array_size(Tarr)
+			expected : std.pointer_sized = std.types.element_count(Tarr)
 			expected_r : std.pointer_sized = std.comptime_to_runtime(expected)
 			zero : std.pointer_sized = 0
 			zero_r : std.pointer_sized = std.comptime_to_runtime(zero)
@@ -922,7 +882,7 @@ creek : namespace = {
 			store_each : block = {
 				val : Element = std.run_block(body)
 				idx : std.pointer_sized = std.pointers.load(idx_slot)
-				in_bounds : std.numbers.u1 = std.integer.is_less(idx, expected_r)
+				in_bounds : std.u1 = std.integer.is_less(idx, expected_r)
 				do_store : block = {
 					slot : Elements = std.pointers.element_pointer(elements, idx)
 					_ : Element = std.pointers.store(slot, val)
@@ -942,8 +902,8 @@ creek : namespace = {
 		_ : type = std.functions.always_inline(collect_for_array_t)
 		export collect_for_array : collect_for_array_t = {
 			_ : void = std.run_block(init)
-			Tarr : type = std.types.pointed_to_type(Tptr)
-			Element : type = std.types.element(Tarr)
+			Tarr : type = std.types.element_type(Tptr)
+			Element : type = std.types.element_type(Tarr)
 			each : block = {
 				val : Element = std.run_block(body)
 				_ : void = std.run_block(step)
@@ -958,12 +918,12 @@ creek : namespace = {
 	export testing : namespace = {
 		// DOIR Wave-F-compatible unit test metadata component (`AT-Type`, `CK-Unittest`).
 		export unit_test : type = {
-			name : std.c_string
-			is_comptime : std.numbers.u8
+			name : std.null_terminated_string
+			is_comptime : std.u8
 		}
 
 		fail_count_ptr_t : type = std.types.pointer(creek.types.c_int)
-		export fail_count : fail_count_ptr_t = std.static.allocate(creek.types.c_int)
+		internal fail_count : fail_count_ptr_t = std.static.allocate(creek.types.c_int)
 
 		reset_t : type = () -> void
 		_ : type = std.functions.always_inline(reset_t)
@@ -983,7 +943,7 @@ creek : namespace = {
 			_ : _ = std.return(cur)
 		}
 
-		expect_rt_t : type = (cond: std.numbers.u1) -> void
+		expect_rt_t : type = (cond: std.u1) -> void
 		_ : type = std.functions.always_inline(expect_rt_t)
 		export expect_runtime : expect_rt_t = {
 			ok_b : block = {
@@ -1002,12 +962,104 @@ creek : namespace = {
 			_ : _ = std.return(std.nothing)
 		}
 
-		expect_ct_t : type = (cond: std.numbers.u1) -> void
+		expect_ct_t : type = (cond: std.u1) -> void
 		_ : type = std.types.always_comptime(expect_ct_t)
 		export expect_comptime : expect_ct_t = {
-			msg : std.c_string = "creek::expect failed at compile time"
+			msg : std.null_terminated_string = "creek::expect failed at compile time"
 			_ : void = std.diagnostics.assert(cond, msg)
 			_ : _ = std.return(std.nothing)
+		}
+	}
+
+	// Runtime diagnostic stderr helpers for `creek::panic`, `creek::assert`, and `creek::debug_assert`.
+	export diagnostics : namespace = {
+		u8_ptr_t : type = std.types.pointer(std.u8)
+		size_ptr_t : type = std.types.pointer(std.pointer_sized)
+
+		write_stderr_bytes_t : type = (message: std.byte_pointer, length: std.pointer_sized) -> void
+		_ : type = std.functions.always_inline(write_stderr_bytes_t)
+		export write_stderr_bytes : write_stderr_bytes_t = {
+			err_fd : std.pointer_difference = std.os.files.standard_error()
+			_ : std.pointer_difference = std.os.files.write_all(err_fd, message, length)
+			one_c : std.pointer_sized = 1
+			one_r : std.pointer_sized = std.comptime_to_runtime(one_c)
+			nl_c : std.u8 = 10
+			nl_r : std.u8 = std.comptime_to_runtime(nl_c)
+			nl_slot : u8_ptr_t = std.stack.allocate(std.u8)
+			_ : std.u8 = std.pointers.store(nl_slot, nl_r)
+			nl_bp : std.byte_pointer = std.reinterpret_bits(nl_slot)
+			_ : std.pointer_difference = std.os.files.write_all(err_fd, nl_bp, one_r)
+			_ : _ = std.return(std.nothing)
+		}
+
+		write_stderr_cstr_t : type = (message: std.byte_pointer) -> void
+		_ : type = std.functions.always_inline(write_stderr_cstr_t)
+		export write_stderr_cstr : write_stderr_cstr_t = {
+			is_null : std.u1 = std.pointers.is_null(message)
+			has_msg : std.u1 = std.logical_not(is_null)
+			write_b : block = {
+				len_slot : size_ptr_t = std.stack.allocate(std.pointer_sized)
+				zero_c : std.pointer_sized = 0
+				zero_r : std.pointer_sized = std.comptime_to_runtime(zero_c)
+				_ : std.pointer_sized = std.pointers.store(len_slot, zero_r)
+				one_c : std.pointer_sized = 1
+				one_r : std.pointer_sized = std.comptime_to_runtime(one_c)
+				nul_c : std.u8 = 0
+				nul_r : std.u8 = std.comptime_to_runtime(nul_c)
+				loop_lbl : std.label = std.place_label()
+				cur : std.pointer_sized = std.pointers.load(len_slot)
+				cur_off : std.pointer_difference = std.reinterpret_bits(cur)
+				p : std.byte_pointer = std.pointers.offset(message, cur_off)
+				u8p : u8_ptr_t = std.reinterpret_bits(p)
+				ch : std.u8 = std.pointers.load(u8p)
+				at_end : std.u1 = std.integer.is_equal(ch, nul_r)
+				_ : void = std.jump_to_if(at_end, done_lbl)
+				nxt : std.pointer_sized = std.integer.add(cur, one_r)
+				_ : std.pointer_sized = std.pointers.store(len_slot, nxt)
+				_ : void = std.jump_to(loop_lbl)
+				done_lbl : std.label = std.place_label()
+				final_len : std.pointer_sized = std.pointers.load(len_slot)
+				_ : void = write_stderr_bytes(message, final_len)
+				_ : _ = std.block_result(std.nothing)
+			}
+			skip_b : block = {
+				_ : _ = std.block_result(std.nothing)
+			}
+			_ : void = std.if(has_msg, write_b, skip_b)
+			_ : _ = std.return(std.nothing)
+		}
+
+		cstr_len_t : type = (message: std.byte_pointer) -> std.pointer_sized
+		export cstr_len : cstr_len_t = {
+			zero_c : std.pointer_sized = 0
+			zero_r : std.pointer_sized = std.comptime_to_runtime(zero_c)
+			is_n : std.u1 = std.pointers.is_null(message)
+			has_msg : std.u1 = std.logical_not(is_n)
+			calc_b : block = {
+				len_slot : size_ptr_t = std.stack.allocate(std.pointer_sized)
+				_ : std.pointer_sized = std.pointers.store(len_slot, zero_r)
+				one_c : std.pointer_sized = 1
+				one_r : std.pointer_sized = std.comptime_to_runtime(one_c)
+				nul_c : std.u8 = 0
+				nul_r : std.u8 = std.comptime_to_runtime(nul_c)
+				loop_lbl : std.label = std.place_label()
+				cur : std.pointer_sized = std.pointers.load(len_slot)
+				cur_off : std.pointer_difference = std.reinterpret_bits(cur)
+				p : std.byte_pointer = std.pointers.offset(message, cur_off)
+				u8p : u8_ptr_t = std.reinterpret_bits(p)
+				ch : std.u8 = std.pointers.load(u8p)
+				at_end : std.u1 = std.integer.is_equal(ch, nul_r)
+				_ : void = std.jump_to_if(at_end, done_lbl)
+				nxt : std.pointer_sized = std.integer.add(cur, one_r)
+				_ : std.pointer_sized = std.pointers.store(len_slot, nxt)
+				_ : void = std.jump_to(loop_lbl)
+				done_lbl : std.label = std.place_label()
+				final_len : std.pointer_sized = std.pointers.load(len_slot)
+				_ : _ = std.block_result(final_len)
+			}
+			empty_b : block = { _ : _ = std.block_result(zero_r) ; }
+			out : std.pointer_sized = std.if(has_msg, calc_b, empty_b)
+			_ : _ = std.return(out)
 		}
 	}
 
@@ -1016,15 +1068,15 @@ creek : namespace = {
 		export spec : type = {
 			targets : creek.types.c_uint
 			policy : creek.types.c_uint
-			kind : std.numbers.u8
+			kind : std.u8
 		}
 
 		export nodiscard : type = {
-			reason : std.c_string
+			reason : std.null_terminated_string
 		}
 
 		export deprecated : type = {
-			reason : std.c_string
+			reason : std.null_terminated_string
 		}
 
 		export maybe_unused : type = {}
@@ -1034,11 +1086,11 @@ creek : namespace = {
 		export fallthrough : type = {}
 
 		export gnu_section : type = {
-			name : std.c_string
+			name : std.null_terminated_string
 		}
 
 		export gnu_visibility : type = {
-			name : std.c_string
+			name : std.null_terminated_string
 		}
 
 		export gnu_weak : type = {}
@@ -1054,12 +1106,116 @@ creek : namespace = {
 		}
 
 		export gnu_alias : type = {
-			target : std.c_string
+			target : std.null_terminated_string
 		}
 
 		export gnu_packed : type = {}
 		export gnu_aligned : type = {
 			bytes : creek.types.c_ulong
+		}
+
+		// Law 7 compiler/runtime customization metadata components (`CK-Law7`).
+		export abi : type = {
+			name : std.null_terminated_string
+		}
+
+		export mangler : type = {
+			name : std.null_terminated_string
+		}
+
+		export optimize : type = {
+			schedule : std.null_terminated_string
+		}
+
+		export switch_policy : type = {
+			policy : std.null_terminated_string
+		}
+
+		export compile_for : type = {
+			target : std.null_terminated_string
+		}
+
+		export move_only : type = {}
+		export panic_handler : type = {}
+		export internal_linkage : type = {}
+
+		set_block_passes_t : type = (T: deduced type, target: T, schedule: std.null_terminated_string) -> T
+		_ : type = std.types.always_comptime(set_block_passes_t)
+		_ : type = std.functions.always_inline(set_block_passes_t)
+		export set_block_passes : set_block_passes_t = {
+			ent : compiler.entity = compiler.entity_of(target)
+			host_sched : compiler.byte_pointer = compiler.retype_string(schedule)
+			bp : compiler.attributes.core.block_passes = compiler.attributes.core.block_passes(host_sched)
+			_ : compiler.attributes.core.block_passes = compiler.attributes.set(ent, compiler.attributes.core.id_block_passes, bp)
+			_ : _ = std.return(target)
+		}
+	}
+
+	// Lambda closure ECRS metadata component (`CK-Lambda`).
+	export lambda_target : type = {
+		is_captureless : std.u8
+		is_mutable : std.u8
+	}
+
+	// C++ ABI annotation modifiers forwarding directly to DOIR `machine.cxx_abi`.
+	export cxx : namespace = {
+		export mark_user_ctor : std.types.modifier_t = {
+			entity : std.meta.entity = std.meta.entity_of(in)
+			out_entity : std.meta.entity = machine.cxx_abi.mark_user_ctor_entity(entity)
+			out : type = std.meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
+		export mark_non_trivial : std.types.modifier_t = {
+			entity : std.meta.entity = std.meta.entity_of(in)
+			out_entity : std.meta.entity = machine.cxx_abi.mark_non_trivial_entity(entity)
+			out : type = std.meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+
+		member_t : type = (T: deduced type, function: T) -> T
+		_ : type = std.types.always_comptime(member_t)
+		_ : type = std.functions.always_inline(member_t)
+		export mark_member : member_t = {
+			entity : std.meta.entity = std.meta.entity_of(function)
+			out_entity : std.meta.entity = machine.cxx_abi.mark_member_entity(entity)
+			out : T = std.meta.from_entity(out_entity)
+			_ : _ = std.return(out)
+		}
+	}
+
+	// Symbol and alias metadata helpers bridging Creek attributes onto DOIR `std.symbols` and `AT-Core`.
+	export symbols : namespace = {
+		set_section_name_t : type = (T: deduced type, symbol: T, section_name: std.null_terminated_string) -> T
+		_ : type = std.types.always_comptime(set_section_name_t)
+		_ : type = std.functions.always_inline(set_section_name_t)
+
+		export set_func_section : set_section_name_t = {
+			host_name : compiler.byte_pointer = compiler.retype_string(section_name)
+			f_exec : compiler.pointer_sized = 1
+			al16 : compiler.pointer_sized = 16
+			sec : compiler.section = compiler.sections.make(host_name, f_exec, al16)
+			out : T = std.symbols.set_section(symbol, sec)
+			_ : _ = std.return(out)
+		}
+
+		export set_data_section : set_section_name_t = {
+			host_name : compiler.byte_pointer = compiler.retype_string(section_name)
+			f_rw : compiler.pointer_sized = 2
+			al8 : compiler.pointer_sized = 8
+			sec : compiler.section = compiler.sections.make(host_name, f_rw, al8)
+			out : T = std.symbols.set_section(symbol, sec)
+			_ : _ = std.return(out)
+		}
+
+		mark_noalias_t : type = (param_entity: std.meta.entity) -> std.meta.entity
+		_ : type = std.types.always_comptime(mark_noalias_t)
+		_ : type = std.functions.always_inline(mark_noalias_t)
+
+		export mark_noalias : mark_noalias_t = {
+			na : compiler.attributes.core.noalias = compiler.attributes.core.noalias(compiler.invalid_entity)
+			_ : compiler.attributes.core.noalias = compiler.attributes.set(param_entity, compiler.attributes.core.id_noalias, na)
+			_ : _ = std.return(param_entity)
 		}
 	}
 }

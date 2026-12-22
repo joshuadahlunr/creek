@@ -1,7 +1,7 @@
 // error: cannot use
 namespace my {
-	[[creek::attribute(creek::target::type, creek::attr_policy::repeatable)]]
-	struct Bad {}
+	[[creek::attribute(creek::target::type, creek::attribute_policy::repeatable)]]
+	struct Bad {};
 }
 
-int main(void) { 0 }
+int main(void) { return 0; }

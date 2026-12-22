@@ -3,7 +3,7 @@
 
 typedef int NotRecord;
 
-[[creek::method(NotRecord)]]
-int bad_target(NotRecord *p) { *p }
+[[creek::cxx::method(NotRecord)]]
+int bad_target(NotRecord *p) { return *p; }
 
-int main(void) { 0 }
+int main(void) { return 0; }

@@ -1,5 +1,5 @@
 // error: _BitInt
-_BitInt(128) x = 0;
+_BitInt(0) x = 0;
 
 int main(void) {
 	return 0;

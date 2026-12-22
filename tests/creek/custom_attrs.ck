@@ -24,70 +24,66 @@ language "doir" {
 
 namespace my {
 	[[creek::attribute(creek::target::type)]]
-	struct serializable {}
+	struct serializable {};
 
-	[[creek::attribute(creek::target::field | creek::target::param)]]
+	[[creek::attribute(creek::target::field | creek::target::parameter)]]
 	struct range {
 		int min;
 		int max;
-	}
+	};
 
-	[[creek::attribute(creek::target::type, creek::attr_policy::last_wins)]]
+	[[creek::attribute(creek::target::type, creek::attribute_policy::last_wins)]]
 	struct version {
 		int v;
-	}
+	};
 
-	[[creek::attribute(creek::target::ns)]]
-	struct ns_tag {}
+	[[creek::attribute(creek::target::namespace)]]
+	struct ns_tag {};
 
 	[[creek::attribute(creek::target::enumerator)]]
 	struct enum_tag {
 		int code;
-	}
+	};
 
 	[[creek::attribute(creek::target::variable)]]
 	struct var_tag {
 		int tag;
-	}
+	};
 
 	[[creek::attribute(creek::target::type_alias)]]
-	struct alias_tag {}
+	struct alias_tag {};
 
 	[[creek::attribute(creek::target::test)]]
-	struct test_tag {}
+	struct test_tag {};
 
 	struct FnCode {
 		int code;
-	}
+	};
 
 	struct HookSum {
 		int total;
-	}
+	};
 
 	[[creek::attribute(creek::target::function)]]
-	comptime void tag_fn(doir::std::meta::entity fn, int code) {
+	constexpr void tag_fn(doir::std::meta::entity fn, int code) {
 		struct FnCode info = { .code = code };
 		doir::std::meta::attributes::set(fn, FnCode, info);
 	}
 
-	[[creek::attribute(.targets = creek::target::function, .policy = creek::attr_policy::repeatable)]]
-	comptime void add_weight(doir::std::meta::entity fn, int weight) {
-		int prev = if (doir::std::meta::attributes::has(fn, HookSum)) {
-			doir::std::meta::attributes::get(fn, HookSum).total
-		} else {
-			0
-		};
+	[[creek::attribute(.targets = creek::target::function, .policy = creek::attribute_policy::repeatable)]]
+	constexpr void add_weight(doir::std::meta::entity fn, int weight) {
+		int prev = creek::has_attribute(fn, HookSum) ? creek::get_attribute(fn, HookSum).total : 0;
 		struct HookSum next = { .total = prev + weight };
 		doir::std::meta::attributes::set(fn, HookSum, next);
 	}
 
-	struct NonNullTag {}
+	struct NonNullTag {};
 
 	[[creek::attribute(creek::target::type_use)]]
-	comptime type nonnull(comptime type T) {
-		comptime type D = doir::std::types::distinct_copy(T);
+	constexpr type nonnull(constexpr type T) {
+		constexpr type D = doir::std::types::distinct_copy(T);
 		doir::std::attributes::mark(D, NonNullTag);
-		D
+		return D;
 	}
 }
 
@@ -96,23 +92,23 @@ namespace my {
 struct Player {
 	[[my::range(.min = 1, .max = 99)]] int hp;
 	int level;
-}
+};
 
 using my::serializable;
 struct [[serializable]] UnprefixedRecord {
 	int value;
-}
+};
 
 [[creek::ecrs(raw_ecrs_tag)]]
 struct EcrsBridged {
 	int x;
-}
+};
 
 __attribute__((__packed__, __aligned__(16)))
 struct PackedAligned {
 	char a;
 	int b;
-}
+};
 
 enum [[my::serializable]] Color {
 	COLOR_RED [[my::enum_tag(7)]] = 1,
@@ -121,11 +117,11 @@ enum [[my::serializable]] Color {
 
 namespace [[my::ns_tag]] sub {
 	int helper(void) {
-		9
+		return 9;
 	}
 }
 
-using AttributedInt [[my::alias_tag]] = int;
+constexpr type AttributedInt [[my::alias_tag]] = int;
 
 [[my::var_tag(9)]]
 static int global_tagged = 3;
@@ -136,18 +132,18 @@ static int global_tagged = 3;
 [[nodiscard("check result")]]
 [[clang::optnone]]
 int hooked_fn(int x) {
-	x + 1
+	return x + 1;
 }
 
 [[deprecated("old api")]]
 [[gnu::weak]]
 [[gnu::visibility("hidden")]]
 int heal([[my::range(1, 50)]] int amount) {
-	amount
+	return amount;
 }
 
 int damage(int amount) {
-	amount
+	return amount;
 }
 
 unittest [[my::test_tag]] "custom attr unittest" {
@@ -174,7 +170,7 @@ int switch_fallthrough(int k) {
 		default:
 			break;
 	}
-	acc
+	return acc;
 }
 
 int main(void) {
@@ -218,5 +214,5 @@ int main(void) {
 		unpref_has, ecrs_has, packed_sz, packed_al, enum_has, int_has, ns_has,
 		nodisc_has, heal_pmax, dmg_phas, ev_code, gvar_has, ft_val
 	);
-	0
+	return 0;
 }

@@ -1,8 +1,8 @@
-// error: Creek dialect
+// error: syntax error
 int main(void) {
-	int x = {
+	int x = blk: {
 		int y = 1;
-		y
+		break blk y;
 	};
 	return x;
 }

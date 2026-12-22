@@ -1,15 +1,18 @@
 /// Creek-to-DOIR interop: `doir::` meta/builder passthrough (`CK-DoirMeta`), `language "name" { ... }` (`CK-Language`), `import` (`CK-Import`), and `unittest` / `creek::expect` (`CK-Unittest`).
 module creek.emit_interop;
 
+static import creek.comptime_eval;
 static import creek.driver;
 static import creek.emit_attr;
 static import creek.emit_comptime;
 static import creek.emit_expr;
 static import creek.emit_ns;
+static import creek.emit_slice;
 static import creek.emit_state;
 static import creek.emit_stmt;
 static import creek.emit_types;
 static import creek.headers;
+static import creek.preprocess;
 static import creek.syntax.grammar;
 static import creek.types;
 static import doir.core.builders;
@@ -33,8 +36,8 @@ static import parse.grammar;
 
 // --- `language "name" { ... }` lowering (`CK-Language`) ----------------------
 
-// bounded: `creek.emit_state.maxEmitDepth`, lowering embedded `language "doir" { ... }` or foreign `LanguageBlock`
-/// Lowers a Creek `language "name" { ... }` / `_Language` block into either spliced DOIR IR (`"doir"`) or a `LanguageBlock` ECRS entity (`I-Language`).
+// bounded: `creek.emit_state.maxEmitDepth`, lowering embedded `language "doir" { ... }` / `language "doir" """..."""` or foreign `LanguageBlock`
+/// Lowers a Creek `language "name" { ... }` or `language "name" """..."""` block into either spliced DOIR IR (`"doir"`) or a `LanguageBlock` ECRS entity (`I-Language`).
 ///
 /// Params:
 ///   state = Emitter state.
@@ -52,23 +55,43 @@ static import parse.grammar;
 /// ---
 bool emitLanguageBlock(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node, size_t depth = 0) @trusted {
 	if (node == ecrs.registry.invalidEntity || depth >= creek.emit_state.maxEmitDepth) return true;
+	if (state.inFunction) creek.emit_state.markAllTrackedParamsMutated(state);
+	const rules = &state.grammar.rules;
+	immutable nameNode = creek.emit_types.findDirectChild(state, node, rules.languageName);
 	fp.string.String langName;
 	scope(exit) fp.string.free(langName);
-	if (!creek.emit_types.decodeAdjacentStrings(state, node, langName) || fp.string.size(langName) == 0)
+	if (nameNode == ecrs.registry.invalidEntity || !creek.emit_types.decodeAdjacentStrings(state, nameNode, langName) || fp.string.size(langName) == 0)
 		return creek.emit_state.failEmit(state, "malformed `language` block: missing language name");
 
-	immutable bracesNode = creek.emit_types.findDirectChild(state, node, state.grammar.rules.matchingBraces);
-	if (bracesNode == ecrs.registry.invalidEntity)
-		return creek.emit_state.failEmit(state, "malformed `language` block: missing `{ ... }` body");
-	const rawBraces = parse.cst.textOf(*state.store, state.cstRoot, bracesNode);
-	if (rawBraces.length < 2 || rawBraces[0] != '{' || rawBraces[$ - 1] != '}')
-		return creek.emit_state.failEmit(state, "malformed `language` block braces");
-	const bodyText = rawBraces[1 .. $ - 1];
+	immutable bracesNode = creek.emit_types.findDirectChild(state, node, rules.matchingBraces);
+	immutable rawNode = creek.emit_types.findDirectChild(state, node, rules.rawStringBody);
+	ecrs.registry.EntityId bodyNode = ecrs.registry.invalidEntity;
+	const(char)[] bodyText;
+	size_t delimWidth = 0;
+	if (bracesNode != ecrs.registry.invalidEntity) {
+		const rawBraces = parse.cst.textOf(*state.store, state.cstRoot, bracesNode);
+		if (rawBraces.length < 2 || rawBraces[0] != '{' || rawBraces[$ - 1] != '}')
+			return creek.emit_state.failEmit(state, "malformed `language` block braces");
+		bodyNode = bracesNode;
+		bodyText = rawBraces[1 .. $ - 1];
+		delimWidth = 1;
+	} else if (rawNode != ecrs.registry.invalidEntity) {
+		const rawLit = creek.emit_types.cstTrimmedText(state, rawNode);
+		size_t openQuotes = 0;
+		while (openQuotes < rawLit.length && rawLit[openQuotes] == '"') ++openQuotes;
+		if (openQuotes < 3 || rawLit.length < openQuotes * 2)
+			return creek.emit_state.failEmit(state, "malformed raw-string `language` block body");
+		bodyNode = rawNode;
+		bodyText = rawLit[openQuotes .. $ - openQuotes];
+		delimWidth = openQuotes;
+	} else {
+		return creek.emit_state.failEmit(state, "malformed `language` block: expected `{ ... }` or raw string `\"\"\"...\"\"\"` body");
+	}
 
 	auto targetBlock = state.inFunction ? state.activeBlock : creek.emit_state.targetDeclBlock(state);
 	if (fp.string.slice(langName) == "doir")
 		return spliceDoirLanguageBlock(state, targetBlock, bodyText);
-	return attachForeignLanguageBlock(state, targetBlock, fp.string.slice(langName), bodyText, bracesNode);
+	return attachForeignLanguageBlock(state, targetBlock, fp.string.slice(langName), bodyText, bodyNode, delimWidth);
 }
 
 
@@ -91,6 +114,12 @@ bool emitLanguageBlock(ref creek.emit_state.EmitState state, ecrs.registry.Entit
 /// ---
 bool emitImportDeclaration(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node) @trusted {
 	if (node == ecrs.registry.invalidEntity) return true;
+	const rawImport = creek.emit_types.cstTrimmedText(state, node);
+	immutable hasExportKw = fp.string.startsWith(rawImport, "export") || fp.string.startsWith(rawImport, "_Export");
+	if (hasExportKw && state.inFunction)
+		return creek.emit_state.failEmit(state, "`export import` is only permitted at file or namespace scope");
+	immutable reexport = hasExportKw || state.inExportedScope;
+
 	const rules = &state.grammar.rules;
 	immutable angleNode = creek.emit_types.findDirectChild(state, node, rules.headerAngleLiteral);
 	immutable aliasIdent = creek.emit_types.findDirectChild(state, node, rules.identifier);
@@ -120,8 +149,18 @@ bool emitImportDeclaration(ref creek.emit_state.EmitState state, ecrs.registry.E
 
 	const pathSlice = fp.string.slice(targetPath);
 	if (!isAngle && fp.string.endsWith(pathSlice, ".doir"))
-		return emitDoirModuleImport(state, pathSlice, aliasName);
-	return emitHeaderModuleImport(state, pathSlice, isAngle, aliasName);
+		return emitDoirModuleImport(state, pathSlice, aliasName, reexport);
+	if (!isAngle) {
+		fp.string.String resolvedCkPath;
+		scope(exit) fp.string.free(resolvedCkPath);
+		fp.string.String ckText;
+		scope(exit) fp.string.free(ckText);
+		if (tryResolveCreekModuleFile(state, pathSlice, resolvedCkPath, ckText))
+			return emitCreekModuleImport(state, fp.string.slice(resolvedCkPath), fp.string.slice(ckText), aliasName, reexport);
+		if (fp.string.endsWith(pathSlice, ".ck"))
+			return creek.emit_state.failEmit(state, "cannot locate imported `.ck` module file");
+	}
+	return emitHeaderModuleImport(state, pathSlice, isAngle, aliasName, reexport);
 }
 
 
@@ -146,7 +185,7 @@ bool emitImportDeclaration(ref creek.emit_state.EmitState state, ecrs.registry.E
 bool emitUnittestDeclaration(ref creek.emit_state.EmitState state, ecrs.registry.EntityId node) @trusted {
 	if (node == ecrs.registry.invalidEntity || !state.includeUnittests) return true;
 	const raw = creek.emit_types.cstTrimmedText(state, node);
-	immutable isComptime = fp.string.startsWith(raw, "comptime") || fp.string.startsWith(raw, "_Comptime");
+	immutable isComptime = fp.string.startsWith(raw, "constexpr");
 	immutable bodyNode = creek.emit_types.findDirectChild(state, node, state.grammar.rules.blockExpression);
 	if (bodyNode == ecrs.registry.invalidEntity)
 		return creek.emit_state.failEmit(state, "malformed `unittest` declaration");
@@ -186,18 +225,17 @@ bool emitUnittestDeclaration(ref creek.emit_state.EmitState state, ecrs.registry
 		immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
 		immutable doir.core.strings.StringId[0] emptyArgs;
 		if (doir.core.builders.pushCall(state.rootBlock, doir.core.strings.unnamed, voidDoir, testFnId, emptyArgs[]) == ecrs.registry.invalidEntity)
-			return creek.emit_state.failEmit(state, "out of memory invoking `comptime unittest`");
+			return creek.emit_state.failEmit(state, "out of memory invoking `constexpr unittest`");
 		return recordUnittestEntry(state, fp.string.slice(displayName), "", true);
 	}
 	return emitRuntimeUnittestRunner(state, testFnId, fp.string.slice(displayName));
 }
 
-// bounded: `creek.emit_state.maxEmitDepth`, dual-stage `creek::expect` / `creek::expect_equal` lowering
-/// Lowers built-in `creek::expect(cond)` or `creek::expect_equal(a, b)` in either runtime or comptime contexts (`CK-Unittest`).
+// bounded: `creek.emit_state.maxEmitDepth`, dual-stage `creek::expect` lowering
+/// Lowers built-in `creek::expect(cond)` in either runtime or comptime contexts (`CK-Unittest`).
 ///
 /// Params:
 ///   state = Emitter state.
-///   callName = Builtin name (`creek::expect`, `::creek::expect`, `creek::expect_equal`, `::creek::expect_equal`).
 ///   suffixNode = `(...)` `postfix_suffix` CST entity.
 ///   depth = Recursion depth counter.
 ///
@@ -208,19 +246,17 @@ bool emitUnittestDeclaration(ref creek.emit_state.EmitState state, ecrs.registry
 /// static import creek.emit_state;
 /// static import ecrs.registry;
 /// creek.emit_state.EmitState state;
-/// assert(!emitCreekExpectCall(state, "creek::expect", ecrs.registry.invalidEntity).valid);
+/// assert(!emitCreekExpectCall(state, ecrs.registry.invalidEntity).valid);
 /// ---
-creek.emit_state.EmittedValue emitCreekExpectCall(ref creek.emit_state.EmitState state, const(char)[] callName, ecrs.registry.EntityId suffixNode, size_t depth = 0) @trusted {
+creek.emit_state.EmittedValue emitCreekExpectCall(ref creek.emit_state.EmitState state, ecrs.registry.EntityId suffixNode, size_t depth = 0) @trusted {
 	if (suffixNode == ecrs.registry.invalidEntity || depth >= creek.emit_state.maxEmitDepth)
 		return creek.emit_state.EmittedValue.init;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) argNodes;
 	scope(exit) fp.dynarray.free(argNodes);
 	collectArgNodes(state, suffixNode, argNodes, 0);
 
-	immutable isEqual = fp.string.endsWith(callName, "expect_equal");
-	immutable expectedArity = isEqual ? 2 : 1;
-	if (fp.dynarray.size(argNodes) != expectedArity) {
-		cast(void) creek.emit_state.failEmit(state, isEqual ? "`creek::expect_equal` requires two arguments" : "`creek::expect` requires one argument");
+	if (fp.dynarray.size(argNodes) != 1) {
+		cast(void) creek.emit_state.failEmit(state, "`creek::expect` requires one argument");
 		return creek.emit_state.EmittedValue.init;
 	}
 
@@ -228,14 +264,9 @@ creek.emit_state.EmittedValue emitCreekExpectCall(ref creek.emit_state.EmitState
 	if (state.inComptimeExpr) state.emitPureComptime = true;
 	scope(exit) state.emitPureComptime = savedPure;
 
-	doir.core.strings.StringId condFlag = doir.core.strings.refused;
-	if (!isEqual) {
-		immutable condValue = creek.emit_expr.emitRvalue(state, argNodes[0], depth + 1);
-		if (!condValue.valid) return creek.emit_state.EmittedValue.init;
-		condFlag = creek.emit_state.emitToU1(state, condValue.doirName, condValue.typeId);
-	} else {
-		condFlag = emitExpectEqualFlag(state, argNodes[0], argNodes[1], depth + 1);
-	}
+	immutable condValue = creek.emit_expr.emitRvalue(state, argNodes[0], depth + 1);
+	if (!condValue.valid) return creek.emit_state.EmittedValue.init;
+	immutable condFlag = creek.emit_state.emitToU1(state, condValue.doirName, condValue.typeId);
 	if (condFlag == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
 
 	const helperName = state.inComptimeExpr ? "creek.testing.expect_comptime" : "creek.testing.expect_runtime";
@@ -244,6 +275,347 @@ creek.emit_state.EmittedValue emitCreekExpectCall(ref creek.emit_state.EmitState
 	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, doir.core.strings.intern(*state.strings, helperName), callArgs[]) == ecrs.registry.invalidEntity)
 		return creek.emit_state.EmittedValue.init;
 	return creek.emit_state.EmittedValue(doir.core.strings.unnamed, creek.types.builtinType(*state.types, creek.types.TypeKind.void_), false, true, true);
+}
+
+/// Lowers `creek::has_attribute(Target, Attr)` into a compile-time `std.meta.attributes.has` check returning `bool`.
+package creek.emit_state.EmittedValue emitCreekHasAttributeCall(ref creek.emit_state.EmitState state, const(ecrs.registry.EntityId)[] argNodes, size_t depth = 0) @trusted {
+	if (argNodes.length != 2) {
+		cast(void) creek.emit_state.failEmit(state, "`creek::has_attribute` requires two arguments `(target, Attribute)`");
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable savedPure = state.emitPureComptime;
+	state.emitPureComptime = true;
+	scope(exit) state.emitPureComptime = savedPure;
+	immutable tgtEnt = emitAttributeTargetEntity(state, argNodes[0], depth + 1);
+	immutable attrKey = emitAttributeKeyEntity(state, argNodes[1], depth + 1);
+	if (tgtEnt == doir.core.strings.refused || attrKey.entity == doir.core.strings.refused)
+		return creek.emit_state.EmittedValue.init;
+	immutable resName = creek.emit_state.freshName(state, "_hattr_");
+	immutable u1Doir = doir.core.strings.intern(*state.strings, "std.u1");
+	immutable doir.core.strings.StringId[2] callArgs = [tgtEnt, attrKey.entity];
+	if (doir.core.builders.pushCall(state.activeBlock, resName, u1Doir, doir.core.strings.intern(*state.strings, "std.meta.attributes.has"), callArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	immutable boolType = creek.types.builtinType(*state.types, creek.types.TypeKind.bool_);
+	return finalizeDoirCallResult(state, resName, boolType, true, savedPure);
+}
+
+/// Lowers `creek::get_attribute(Target, Attr)` into a compile-time `std.meta.attributes.get` query returning `Attr`.
+package creek.emit_state.EmittedValue emitCreekGetAttributeCall(ref creek.emit_state.EmitState state, const(ecrs.registry.EntityId)[] argNodes, size_t depth = 0) @trusted {
+	if (argNodes.length != 2) {
+		cast(void) creek.emit_state.failEmit(state, "`creek::get_attribute` requires two arguments `(target, Attribute)`");
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable savedPure = state.emitPureComptime;
+	state.emitPureComptime = true;
+	scope(exit) state.emitPureComptime = savedPure;
+	immutable tgtEnt = emitAttributeTargetEntity(state, argNodes[0], depth + 1);
+	immutable attrKey = emitAttributeKeyEntity(state, argNodes[1], depth + 1);
+	if (tgtEnt == doir.core.strings.refused || attrKey.entity == doir.core.strings.refused)
+		return creek.emit_state.EmittedValue.init;
+	if (attrKey.attrType == creek.types.invalidType) {
+		cast(void) creek.emit_state.failEmit(state, "`creek::get_attribute` second argument must name a Creek attribute type");
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable resName = creek.emit_state.freshName(state, "_gattr_");
+	immutable retDoir = creek.emit_state.emitTypeName(state, attrKey.attrType);
+	immutable doir.core.strings.StringId[2] callArgs = [tgtEnt, attrKey.entity];
+	if (retDoir == doir.core.strings.refused
+		|| doir.core.builders.pushCall(state.activeBlock, resName, retDoir, doir.core.strings.intern(*state.strings, "std.meta.attributes.get"), callArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.EmittedValue.init;
+	return finalizeDoirCallResult(state, resName, attrKey.attrType, true, savedPure);
+}
+
+/// Infers the concrete return `TypeId` (`Attr`) of `creek::get_attribute(Target, Attr)`.
+package creek.types.TypeId inferCreekGetAttributeType(ref creek.emit_state.EmitState state, ecrs.registry.EntityId attrNode, size_t depth = 0) @trusted {
+	if (attrNode == ecrs.registry.invalidEntity) return creek.types.invalidType;
+	return tryResolveTypeArg(state, creek.emit_types.cstTrimmedText(state, attrNode), attrNode, depth);
+}
+
+/// Lowers `creek::panic([message])` into compile-time `std.diagnostics.assert` or runtime stderr write + `std.halt`.
+package creek.emit_state.EmittedValue emitCreekPanicCall(ref creek.emit_state.EmitState state, const(ecrs.registry.EntityId)[] argNodes, size_t depth = 0) @trusted {
+	if (argNodes.length > 1) {
+		cast(void) creek.emit_state.failEmit(state, "`creek::panic` accepts at most one message argument");
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable msgNode = argNodes.length == 1 ? argNodes[0] : ecrs.registry.invalidEntity;
+	if (state.inComptimeExpr) {
+		if (!emitComptimeDiagAssert(state, false, doir.core.strings.unnamed, msgNode, "panic", depth))
+			return creek.emit_state.EmittedValue.init;
+		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, creek.types.builtinType(*state.types, creek.types.TypeKind.void_), false, true, true);
+	}
+	if (!emitRuntimePanicDispatch(state, msgNode, "panic", depth))
+		return creek.emit_state.EmittedValue.init;
+	if (!creek.emit_state.emitHaltTerminator(state))
+		return creek.emit_state.EmittedValue.init;
+	return creek.emit_state.EmittedValue(doir.core.strings.unnamed, creek.types.builtinType(*state.types, creek.types.TypeKind.void_), false, true, true);
+}
+
+/// Assertion compilation policy for `emitCreekAssertCall`.
+package enum AssertMode : ubyte {
+	always_, /// Always-active `creek::assert`.
+	debugOnly, /// Stripped at runtime under `NDEBUG` (`creek::debug_assert`).
+}
+
+/// Lowers `creek::assert(cond[, message])` and `creek::debug_assert(cond[, message])`.
+package creek.emit_state.EmittedValue emitCreekAssertCall(ref creek.emit_state.EmitState state, const(ecrs.registry.EntityId)[] argNodes, AssertMode mode, size_t depth = 0) @trusted {
+	immutable isDebug = mode == AssertMode.debugOnly;
+	const fnName = isDebug ? "`creek::debug_assert`" : "`creek::assert`";
+	if (argNodes.length < 1 || argNodes.length > 2) {
+		fp.string.String errorMsg;
+		scope(exit) fp.string.free(errorMsg);
+		cast(void) fp.string.append(errorMsg, fnName, " requires one or two arguments `(condition[, message])`");
+		cast(void) creek.emit_state.failEmit(state, fp.string.slice(errorMsg));
+		return creek.emit_state.EmittedValue.init;
+	}
+	immutable voidType = creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+	if (isDebug && state.ndebugDefined && !state.inComptimeExpr)
+		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, voidType, false, true, true);
+
+	immutable msgNode = argNodes.length == 2 ? argNodes[1] : ecrs.registry.invalidEntity;
+	if (state.inComptimeExpr) {
+		if (state.emitPureComptime) {
+			immutable savedFailed = state.failed;
+			auto foldedCond = creek.emit_types.evaluateConstantExpr(state, argNodes[0], depth + 1);
+			scope(exit) creek.emit_types.freeConstantValue(foldedCond);
+			if (!savedFailed && state.failed) {
+				fp.string.free(state.errorMessage);
+				state.failed = false;
+			}
+			if (foldedCond.kind == creek.emit_types.ConstantKind.integer) {
+				if (foldedCond.signedValue != 0)
+					return creek.emit_state.EmittedValue(doir.core.strings.unnamed, voidType, false, true, true);
+				if (!failComptimeAssertMessage(state, msgNode, "assertion failed", depth))
+					return creek.emit_state.EmittedValue.init;
+			}
+		}
+		immutable savedPure = state.emitPureComptime;
+		state.emitPureComptime = true;
+		scope(exit) state.emitPureComptime = savedPure;
+		immutable condVal = creek.emit_expr.emitRvalue(state, argNodes[0], depth + 1);
+		if (!condVal.valid) return creek.emit_state.EmittedValue.init;
+		immutable condFlag = creek.emit_state.emitToU1(state, condVal.doirName, condVal.typeId);
+		if (condFlag == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
+		if (!emitComptimeDiagAssert(state, true, condFlag, msgNode, "assertion failed", depth))
+			return creek.emit_state.EmittedValue.init;
+		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, voidType, false, true, true);
+	}
+
+	immutable condVal = creek.emit_expr.emitRvalue(state, argNodes[0], depth + 1);
+	if (!condVal.valid) return creek.emit_state.EmittedValue.init;
+	immutable condFlag = creek.emit_state.emitToU1(state, condVal.doirName, condVal.typeId);
+	if (condFlag == doir.core.strings.refused) return creek.emit_state.EmittedValue.init;
+	immutable okLabel = creek.emit_state.freshName(state, "_assert_ok_");
+	if (creek.emit_state.emitBinaryCall(state, doir.core.strings.intern(*state.strings, "void"), "std.jump_to_if", condFlag, okLabel) == doir.core.strings.refused)
+		return creek.emit_state.EmittedValue.init;
+	if (!emitRuntimePanicDispatch(state, msgNode, "assertion failed", depth))
+		return creek.emit_state.EmittedValue.init;
+	if (!creek.emit_state.emitHaltTerminator(state))
+		return creek.emit_state.EmittedValue.init;
+	creek.emit_slice.emitPlaceLabelLocal(state, okLabel);
+	state.blockTerminated = false;
+	return creek.emit_state.EmittedValue(doir.core.strings.unnamed, voidType, false, true, true);
+}
+
+private bool failComptimeAssertMessage(ref creek.emit_state.EmitState state, ecrs.registry.EntityId msgNode, const(char)[] defaultMsg, size_t depth) @trusted {
+	const(char)[] msgSlice = defaultMsg;
+	creek.emit_types.ConstantValue foldedMsg;
+	scope(exit) creek.emit_types.freeConstantValue(foldedMsg);
+	if (msgNode != ecrs.registry.invalidEntity) {
+		immutable savedFailed = state.failed;
+		foldedMsg = creek.emit_types.evaluateConstantExpr(state, msgNode, depth + 1);
+		if (!savedFailed && state.failed) {
+			fp.string.free(state.errorMessage);
+			state.failed = false;
+		}
+		if (foldedMsg.kind == creek.emit_types.ConstantKind.stringBytes && fp.string.size(foldedMsg.textValue) > 0)
+			msgSlice = fp.string.slice(foldedMsg.textValue);
+	}
+	return creek.emit_state.failEmit(state, msgSlice);
+}
+
+private bool emitComptimeDiagAssert(ref creek.emit_state.EmitState state, bool hasCondFlag, doir.core.strings.StringId condFlag, ecrs.registry.EntityId msgNode, const(char)[] defaultMsg, size_t depth) @trusted {
+	doir.core.strings.StringId flagId = condFlag;
+	if (!hasCondFlag) {
+		flagId = creek.emit_state.freshName(state, "_panic_f_");
+		immutable u1Doir = doir.core.strings.intern(*state.strings, "std.u1");
+		if (doir.core.builders.pushConstant(state.activeBlock, flagId, u1Doir, doir.core.components.ast.integerConstant(0UL)) == ecrs.registry.invalidEntity)
+			return creek.emit_state.failEmit(state, "out of memory emitting comptime panic flag");
+	}
+	const(char)[] msgSlice = defaultMsg;
+	creek.emit_types.ConstantValue foldedMsg;
+	scope(exit) creek.emit_types.freeConstantValue(foldedMsg);
+	if (msgNode != ecrs.registry.invalidEntity) {
+		immutable savedFailed = state.failed;
+		foldedMsg = creek.emit_types.evaluateConstantExpr(state, msgNode, depth + 1);
+		if (!savedFailed && state.failed) {
+			fp.string.free(state.errorMessage);
+			state.failed = false;
+		}
+		if (foldedMsg.kind == creek.emit_types.ConstantKind.stringBytes && fp.string.size(foldedMsg.textValue) > 0)
+			msgSlice = fp.string.slice(foldedMsg.textValue);
+	}
+	immutable msgLit = creek.emit_state.freshName(state, "_diag_msg_");
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
+	immutable textId = doir.core.strings.intern(*state.strings, msgSlice);
+	if (doir.core.builders.pushConstant(state.activeBlock, msgLit, cstrType, doir.core.components.ast.bytesConstant(textId)) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting diagnostic message constant");
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	immutable doir.core.strings.StringId[2] assertArgs = [flagId, msgLit];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, doir.core.strings.intern(*state.strings, "std.diagnostics.assert"), assertArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting `std.diagnostics.assert`");
+	return true;
+}
+
+private bool emitRuntimePanicDispatch(ref creek.emit_state.EmitState state, ecrs.registry.EntityId msgNode, const(char)[] defaultMsg, size_t depth) @trusted {
+	immutable charType = creek.types.builtinType(*state.types, creek.types.TypeKind.char_);
+	immutable sliceType = creek.types.makeSlice(*state.types, charType, creek.types.ArrayElementMutability.constant_);
+	immutable sliceDoir = creek.types.ensureDoirType(*state.types, sliceType, state.typesBlock, *state.strings);
+	immutable constCharPtr = creek.types.makePointer(*state.types, charType, creek.types.PointerQualifiers.const_);
+	immutable ptrDoir = creek.types.ensureDoirType(*state.types, constCharPtr, state.typesBlock, *state.strings);
+	immutable ulongType = creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
+	immutable sizeDoir = doir.core.strings.intern(*state.strings, "creek.types.c_size");
+	doir.core.strings.StringId msgSliceVal = doir.core.strings.refused;
+
+	if (msgNode == ecrs.registry.invalidEntity) {
+		immutable strName = creek.emit_state.emitRuntimeString(state, defaultMsg);
+		immutable lenRt = creek.emit_state.emitRuntimeInteger(state, ulongType, cast(ulong) defaultMsg.length, creek.emit_state.SignKind.positive);
+		msgSliceVal = buildPanicMsgSlice(state, sliceType, sliceDoir, ptrDoir, strName, lenRt);
+	} else {
+		immutable rawMsg = creek.emit_expr.emitExpression(state, msgNode, depth + 1);
+		if (!rawMsg.valid) return false;
+		const rawInfo = &creek.types.typeOf(*state.types, rawMsg.typeId);
+		if (rawInfo.kind == creek.types.TypeKind.slice) {
+			if (creek.types.typeOf(*state.types, rawInfo.inner).kind != creek.types.TypeKind.char_)
+				return creek.emit_state.failEmit(state, "diagnostic message slice must be `const char[]`");
+			immutable rval = creek.emit_expr.toRvalue(state, rawMsg);
+			msgSliceVal = rval.valid ? creek.emit_state.emitConvertValue(state, rval, sliceType) : doir.core.strings.refused;
+		} else if (rawInfo.kind == creek.types.TypeKind.comptimeString || rawMsg.isStringLiteral) {
+			immutable lenRt = creek.emit_state.emitRuntimeInteger(state, ulongType, cast(ulong) rawMsg.comptimeStringLen, creek.emit_state.SignKind.positive);
+			msgSliceVal = buildPanicMsgSlice(state, sliceType, sliceDoir, ptrDoir, rawMsg.doirName, lenRt);
+		} else {
+			immutable rval = creek.emit_expr.toRvalue(state, rawMsg);
+			if (!rval.valid) return false;
+			const rvInfo = &creek.types.typeOf(*state.types, rval.typeId);
+			if (rvInfo.kind != creek.types.TypeKind.pointer || creek.types.typeOf(*state.types, rvInfo.inner).kind != creek.types.TypeKind.char_)
+				return creek.emit_state.failEmit(state, "diagnostic message must be `const char *` or `const char[]`");
+			immutable bp = creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "std.byte_pointer"), "std.reinterpret_bits", rval.doirName);
+			immutable lenPs = creek.emit_state.emitUnaryCall(state, sizeDoir, "creek.diagnostics.cstr_len", bp);
+			msgSliceVal = buildPanicMsgSlice(state, sliceType, sliceDoir, ptrDoir, rval.doirName, lenPs);
+		}
+	}
+	if (msgSliceVal == doir.core.strings.refused) return false;
+	state.usedRuntimePanic = true;
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	immutable doir.core.strings.StringId[1] callArgs = [msgSliceVal];
+	return doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, doir.core.strings.intern(*state.strings, "_creek_panic_dispatch"), callArgs[]) != ecrs.registry.invalidEntity;
+}
+
+private doir.core.strings.StringId buildPanicMsgSlice(ref creek.emit_state.EmitState state, creek.types.TypeId sliceType, doir.core.strings.StringId sliceDoir, doir.core.strings.StringId ptrDoir, doir.core.strings.StringId rawPtr, doir.core.strings.StringId lenVal) {
+	if (rawPtr == doir.core.strings.refused || lenVal == doir.core.strings.refused) return doir.core.strings.refused;
+	immutable typedPtr = creek.emit_state.emitUnaryCall(state, ptrDoir, "std.reinterpret_bits", rawPtr);
+	immutable slicePtrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, sliceType), state.typesBlock, *state.strings);
+	immutable slot = creek.emit_state.emitUnaryCall(state, slicePtrDoir, "std.stack.allocate", sliceDoir);
+	immutable ptrPtrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, creek.types.typeOf(*state.types, sliceType).fields[0].fieldType), state.typesBlock, *state.strings);
+	immutable lenPtrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, creek.types.typeOf(*state.types, sliceType).fields[1].fieldType), state.typesBlock, *state.strings);
+	immutable f0 = creek.emit_state.emitBinaryCall(state, ptrPtrDoir, "std.types.field_pointer", slot, creek.emit_state.ensureFieldEntity(state, sliceType, 0));
+	immutable f1 = creek.emit_state.emitBinaryCall(state, lenPtrDoir, "std.types.field_pointer", slot, creek.emit_state.ensureFieldEntity(state, sliceType, 1));
+	immutable sizeDoir = doir.core.strings.intern(*state.strings, "creek.types.c_size");
+	if (creek.emit_state.emitBinaryCall(state, ptrDoir, "std.pointers.store", f0, typedPtr) == doir.core.strings.refused
+		|| creek.emit_state.emitBinaryCall(state, sizeDoir, "std.pointers.store", f1, lenVal) == doir.core.strings.refused)
+		return doir.core.strings.refused;
+	return creek.emit_state.emitUnaryCall(state, sliceDoir, "std.pointers.load", slot);
+}
+
+/// Emits either an internal dispatch trampoline to the TU's `[[creek::panic_handler]]` or the default weak `_creek_panic_handler` when runtime panic/assert was used (`CK-Law7`).
+package bool materializeDefaultPanicHandlerIfNeeded(ref creek.emit_state.EmitState state) @trusted {
+	if (!state.usedRuntimePanic) return true;
+	immutable dispatchSym = doir.core.strings.intern(*state.strings, "_creek_panic_dispatch");
+	immutable handlerSym = doir.core.strings.intern(*state.strings, "_creek_panic_handler");
+	immutable charType = creek.types.builtinType(*state.types, creek.types.TypeKind.char_);
+	immutable sliceType = creek.types.makeSlice(*state.types, charType, creek.types.ArrayElementMutability.constant_);
+	immutable voidType = creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+	immutable creek.types.TypeId[1] paramTypes = [sliceType];
+	immutable fnType = creek.types.makeFunction(*state.types, voidType, paramTypes[], creek.types.VariadicKind.fixed, creek.types.FunctionStage.neverComptime);
+	immutable fnDoir = creek.types.ensureDoirType(*state.types, fnType, state.typesBlock, *state.strings);
+	immutable sliceDoir = creek.types.ensureDoirType(*state.types, sliceType, state.typesBlock, *state.strings);
+	if (fnDoir == doir.core.strings.refused || sliceDoir == doir.core.strings.refused)
+		return creek.emit_state.failEmit(state, "out of memory building panic handler type");
+	if (state.hasCustomPanicHandler)
+		return emitCustomPanicTrampoline(state, dispatchSym, fnDoir);
+
+	auto fnBlock = doir.core.builders.pushBlock(state.rootBlock, handlerSym, fnDoir);
+	if (fnBlock.block == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting default `_creek_panic_handler`");
+	if (!doir.core.builders.addFlags(*state.store, fnBlock.block, doir.core.components.ast.Flags.Export))
+		return creek.emit_state.failEmit(state, "out of memory exporting default `_creek_panic_handler`");
+	if (doir.core.builders.pushAlias(state.rootBlock, dispatchSym, handlerSym) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory aliasing `_creek_panic_dispatch`");
+
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedInFn = state.inFunction;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock = fnBlock;
+	state.inFunction = true;
+	state.blockTerminated = false;
+	scope(exit) {
+		state.activeBlock.block = savedBlock;
+		state.inFunction = savedInFn;
+		state.blockTerminated = savedTerm;
+	}
+	immutable msgParam = doir.core.strings.intern(*state.strings, "_p0");
+	immutable slicePtrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, sliceType), state.typesBlock, *state.strings);
+	immutable slot = creek.emit_state.emitUnaryCall(state, slicePtrDoir, "std.stack.allocate", sliceDoir);
+	immutable ptrDoir = creek.types.ensureDoirType(*state.types, creek.types.typeOf(*state.types, sliceType).fields[0].fieldType, state.typesBlock, *state.strings);
+	immutable ptrPtrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, creek.types.typeOf(*state.types, sliceType).fields[0].fieldType), state.typesBlock, *state.strings);
+	immutable lenPtrDoir = creek.types.ensureDoirType(*state.types, creek.types.makePointer(*state.types, creek.types.typeOf(*state.types, sliceType).fields[1].fieldType), state.typesBlock, *state.strings);
+	immutable sizeDoir = doir.core.strings.intern(*state.strings, "creek.types.c_size");
+	if (creek.emit_state.emitBinaryCall(state, sliceDoir, "std.pointers.store", slot, msgParam) == doir.core.strings.refused)
+		return false;
+	immutable f0 = creek.emit_state.emitBinaryCall(state, ptrPtrDoir, "std.types.field_pointer", slot, creek.emit_state.ensureFieldEntity(state, sliceType, 0));
+	immutable f1 = creek.emit_state.emitBinaryCall(state, lenPtrDoir, "std.types.field_pointer", slot, creek.emit_state.ensureFieldEntity(state, sliceType, 1));
+	immutable loadedPtr = creek.emit_state.emitUnaryCall(state, ptrDoir, "std.pointers.load", f0);
+	immutable loadedLen = creek.emit_state.emitUnaryCall(state, sizeDoir, "std.pointers.load", f1);
+	immutable bp = creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "std.byte_pointer"), "std.reinterpret_bits", loadedPtr);
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	immutable doir.core.strings.StringId[2] wArgs = [bp, loadedLen];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, doir.core.strings.intern(*state.strings, "creek.diagnostics.write_stderr_bytes"), wArgs[]) == ecrs.registry.invalidEntity
+		|| !creek.emit_state.emitHaltTerminator(state))
+		return false;
+
+	immutable infer = doir.core.strings.intern(*state.strings, "_");
+	immutable litName = creek.emit_state.freshName(state, "_c_psym_");
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
+	immutable doir.core.strings.StringId[1] weakArgs = [handlerSym];
+	immutable doir.core.strings.StringId[2] symArgs = [handlerSym, litName];
+	if (doir.core.builders.pushCall(state.rootBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.symbols.set_weak"), weakArgs[]) == ecrs.registry.invalidEntity
+		|| doir.core.builders.pushConstant(state.rootBlock, litName, cstrType, doir.core.components.ast.bytesConstant(handlerSym)) == ecrs.registry.invalidEntity
+		|| doir.core.builders.pushCall(state.rootBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.symbols.set_symbol_name"), symArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory marking default `_creek_panic_handler` weak");
+	return true;
+}
+
+private bool emitCustomPanicTrampoline(ref creek.emit_state.EmitState state, doir.core.strings.StringId dispatchSym, doir.core.strings.StringId fnDoir) @trusted {
+	const trampBlock = doir.core.builders.pushBlock(state.rootBlock, dispatchSym, fnDoir);
+	if (trampBlock.block == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory emitting `_creek_panic_dispatch`");
+	immutable savedBlock = state.activeBlock.block;
+	immutable savedInFn = state.inFunction;
+	immutable savedTerm = state.blockTerminated;
+	state.activeBlock.block = trampBlock.block;
+	state.inFunction = true;
+	state.blockTerminated = false;
+	scope(exit) {
+		state.activeBlock.block = savedBlock;
+		state.inFunction = savedInFn;
+		state.blockTerminated = savedTerm;
+	}
+	immutable voidDoir = doir.core.strings.intern(*state.strings, "void");
+	immutable doir.core.strings.StringId[1] callArgs = [doir.core.strings.intern(*state.strings, "_p0")];
+	if (doir.core.builders.pushCall(state.activeBlock, doir.core.strings.unnamed, voidDoir, state.customPanicHandlerDoirName, callArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory forwarding to `[[creek::panic_handler]]`");
+	if (!state.customPanicHandlerIsNoreturn && !creek.emit_state.emitHaltTerminator(state))
+		return false;
+	return true;
 }
 
 
@@ -542,7 +914,7 @@ private bool collectAndSwapLanguageBlocks(ref ecrs.context.Context store, ref do
 				return false;
 			immutable markerName = doir.core.strings.intern(strings, fp.string.slice(markerBuf));
 			immutable markerEntity = ecrs.context.addEntity(store);
-			immutable u8Type = doir.core.strings.intern(strings, "std.numbers.u8");
+			immutable u8Type = doir.core.strings.intern(strings, "std.u8");
 			if (markerEntity == ecrs.registry.invalidEntity || markerName == doir.core.strings.refused || u8Type == doir.core.strings.refused
 				|| !ecrs.context.setComponent!(doir.core.components.ast.Name)(store, markerEntity, doir.core.components.ast.Name(markerName))
 				|| !ecrs.context.setComponent!(doir.core.components.ast.LookupTypeOf)(store, markerEntity, doir.core.components.ast.LookupTypeOf(u8Type))
@@ -569,6 +941,40 @@ private void restoreLanguageBlocks(ref ecrs.context.Context store, ref fp.dynarr
 	}
 }
 
+private bool hasBalancedBraces(const(char)[] bodyText) @safe {
+	long depth = 0;
+	foreach (byteChar; bodyText) {
+		if (byteChar == '{') ++depth;
+		else if (byteChar == '}') {
+			if (depth == 0) return false;
+			--depth;
+		}
+	}
+	return depth == 0;
+}
+
+private bool appendLanguageBlockBody(ref fp.string.String output, const(char)[] bodyText) {
+	if (hasBalancedBraces(bodyText))
+		return fp.string.append(output, "{", bodyText, "}");
+	size_t maxRun = 0;
+	size_t run = 0;
+	foreach (byteChar; bodyText) {
+		if (byteChar == '"') {
+			++run;
+			if (run > maxRun) maxRun = run;
+		} else {
+			run = 0;
+		}
+	}
+	immutable quoteCount = maxRun + 1 < 3 ? 3 : maxRun + 1;
+	foreach (_; 0 .. quoteCount)
+		if (!fp.string.concatenate(output, "\"")) return false;
+	if (!fp.string.concatenate(output, bodyText)) return false;
+	foreach (_; 0 .. quoteCount)
+		if (!fp.string.concatenate(output, "\"")) return false;
+	return true;
+}
+
 private bool expandLanguageBlockMarkers(ref const doir.core.strings.Strings strings, const(char)[] text, const(LangBlockPatch)[] patches, ref fp.string.String output) {
 	size_t cursor = 0;
 	while (cursor < text.length) {
@@ -582,7 +988,8 @@ private bool expandLanguageBlockMarkers(ref const doir.core.strings.Strings stri
 			if (!fp.string.contains(line, markerText)) continue;
 			size_t indent = 0;
 			while (indent < line.length && (line[indent] == '\t' || line[indent] == ' ')) ++indent;
-			if (!fp.string.append(output, line[0 .. indent], "language \"", doir.core.strings.text(strings, patch.langName), "\" {", doir.core.strings.text(strings, patch.bodyText), "}"))
+			if (!fp.string.append(output, line[0 .. indent], "language \"", doir.core.strings.text(strings, patch.langName), "\" ")
+				|| !appendLanguageBlockBody(output, doir.core.strings.text(strings, patch.bodyText)))
 				return false;
 			if (hasNewline && !fp.string.concatenate(output, "\n")) return false;
 			replaced = true;
@@ -715,13 +1122,17 @@ private void registerSplicedDoirDeclaration(ref creek.emit_state.EmitState state
 	cast(void) creek.emit_state.registerSymbol(state, entry);
 }
 
-private bool attachForeignLanguageBlock(ref creek.emit_state.EmitState state, doir.core.builders.BlockBuilder targetBlock, const(char)[] langName, const(char)[] bodyText, ecrs.registry.EntityId bracesNode) @trusted {
+private bool attachForeignLanguageBlock(ref creek.emit_state.EmitState state, doir.core.builders.BlockBuilder targetBlock, const(char)[] langName, const(char)[] bodyText, ecrs.registry.EntityId bodyNode, size_t delimWidth) @trusted {
 	immutable entity = ecrs.context.addEntity(*state.store);
 	if (entity == ecrs.registry.invalidEntity)
 		return creek.emit_state.failEmit(state, "out of memory allocating `LanguageBlock` entity");
-	immutable span = parse.cst.syntaxNodeOf(*state.store, bracesNode);
-	immutable startByte = cast(uint) (span.startByte + 1);
-	immutable endByte = cast(uint) (span.byteLength > 1 ? span.startByte + span.byteLength - 1 : span.startByte);
+	immutable span = parse.cst.syntaxNodeOf(*state.store, bodyNode);
+	const fullText = parse.cst.textOf(*state.store, state.cstRoot, bodyNode);
+	size_t trimEnd = fullText.length;
+	while (trimEnd > 0 && (fullText[trimEnd - 1] == ' ' || fullText[trimEnd - 1] == '\t' || fullText[trimEnd - 1] == '\n' || fullText[trimEnd - 1] == '\r'))
+		--trimEnd;
+	immutable startByte = cast(uint) (span.startByte + delimWidth);
+	immutable endByte = cast(uint) (trimEnd >= delimWidth ? span.startByte + trimEnd - delimWidth : span.startByte);
 	immutable langId = doir.core.strings.intern(*state.strings, langName);
 	immutable bodyId = doir.core.strings.intern(*state.strings, bodyText);
 	if (langId == doir.core.strings.refused || bodyId == doir.core.strings.refused
@@ -782,7 +1193,7 @@ private const(char)[] deriveImportStem(const(char)[] path, ref fp.string.String 
 	return fp.string.slice(storage);
 }
 
-private bool emitDoirModuleImport(ref creek.emit_state.EmitState state, const(char)[] modPath, const(char)[] aliasName) @trusted {
+private bool emitDoirModuleImport(ref creek.emit_state.EmitState state, const(char)[] modPath, const(char)[] aliasName, bool reexport) @trusted {
 	auto targetBlock = creek.emit_state.targetDeclBlock(state);
 	immutable nsDoirId = creek.emit_state.freshName(state, "_c_imp_");
 	auto nsBlock = doir.core.builders.pushNamespace(targetBlock, nsDoirId);
@@ -795,7 +1206,7 @@ private bool emitDoirModuleImport(ref creek.emit_state.EmitState state, const(ch
 	const effectivePath = resolveRelativeDoirPath(state, modPath, resolvedPath);
 
 	immutable pathConst = creek.emit_state.freshName(state, "_c_impp_");
-	immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
 	immutable pathLit = doir.core.strings.intern(*state.strings, effectivePath);
 	if (doir.core.builders.pushConstant(nsBlock, pathConst, cstrType, doir.core.components.ast.bytesConstant(pathLit)) == ecrs.registry.invalidEntity)
 		return creek.emit_state.failEmit(state, "out of memory emitting `std.import` path constant");
@@ -807,8 +1218,10 @@ private bool emitDoirModuleImport(ref creek.emit_state.EmitState state, const(ch
 
 	auto fullDoirPath = creek.emit_ns.buildQualifiedDoirName(state, state.currentNamespace, doir.core.strings.text(*state.strings, nsDoirId));
 	scope(exit) fp.string.free(fullDoirPath);
-	if (creek.emit_ns.registerDoirPassthroughNamespace(state, aliasName, fp.string.slice(fullDoirPath)) == fp.pointer.notFound)
+	immutable nsIdx = creek.emit_ns.registerDoirPassthroughNamespace(state, aliasName, fp.string.slice(fullDoirPath));
+	if (nsIdx == fp.pointer.notFound)
 		return creek.emit_state.failEmit(state, "out of memory registering imported DOIR module namespace");
+	if (reexport) state.namespaces[nsIdx].isExported = true;
 	return true;
 }
 
@@ -843,7 +1256,7 @@ private const(char)[] resolveRelativeDoirPath(ref const creek.emit_state.EmitSta
 	return modPath;
 }
 
-private bool emitHeaderModuleImport(ref creek.emit_state.EmitState state, const(char)[] headerPath, bool isAngle, const(char)[] aliasName) @trusted {
+private bool emitHeaderModuleImport(ref creek.emit_state.EmitState state, const(char)[] headerPath, bool isAngle, const(char)[] aliasName, bool reexport) @trusted {
 	auto cache = cast(creek.headers.HeaderModuleCache*) state.headerCachePtr;
 	if (cache is null)
 		return creek.emit_state.failEmit(state, "header `import` requires header module promotion to be enabled");
@@ -867,7 +1280,112 @@ private bool emitHeaderModuleImport(ref creek.emit_state.EmitState state, const(
 	immutable targetNs = creek.emit_ns.openCreekNamespaceAtCurrent(state, aliasName);
 	if (targetNs == fp.pointer.notFound)
 		return creek.emit_state.failEmit(state, "out of memory creating namespace for imported header");
-	return creek.emit_state.importHeaderExportsIntoNamespace(state, *exports, targetNs);
+	immutable exportMode = reexport ? creek.emit_state.ImportExportMode.reexport : creek.emit_state.ImportExportMode.localOnly;
+	if (!creek.emit_state.importHeaderExportsIntoNamespace(state, *exports, targetNs, exportMode))
+		return false;
+	return creek.headers.attachHiddenReferencedTypeNamespaces(*cache, state, *exports);
+}
+
+private bool tryResolveCreekModuleFile(ref const creek.emit_state.EmitState state, const(char)[] modPath, ref fp.string.String pathOut, ref fp.string.String textOut) {
+	if (tryReadCreekModuleCandidate(state, modPath, pathOut, textOut)) {
+		if (fp.string.endsWith(fp.string.slice(pathOut), ".ck")) return true;
+		fp.string.free(pathOut);
+		fp.string.free(textOut);
+	}
+	if (!fp.string.endsWith(modPath, ".ck") && !fp.string.endsWith(modPath, ".h") && !fp.string.endsWith(modPath, ".hk")) {
+		const withExt = fp.string.joined(modPath, ".ck");
+		if (!withExt.isNull) {
+			auto owned = cast(fp.string.String) withExt.get;
+			scope(exit) fp.string.free(owned);
+			if (tryReadCreekModuleCandidate(state, fp.string.slice(owned), pathOut, textOut))
+				return true;
+		}
+	}
+	return false;
+}
+
+private bool tryReadCreekModuleCandidate(ref const creek.emit_state.EmitState state, const(char)[] candidateRel, ref fp.string.String pathOut, ref fp.string.String textOut) {
+	if (candidateRel.length == 0) return false;
+	if (candidateRel[0] == '/') {
+		auto contents = fp.io.readFile(candidateRel);
+		if (contents.isNull) return false;
+		auto norm = creek.preprocess.normalizeFilePath(candidateRel);
+		if (fp.string.size(norm) == 0) { fp.string.free(contents.get); return false; }
+		pathOut = norm;
+		textOut = cast(fp.string.String) contents.get;
+		return true;
+	}
+	if (state.currentSourcePath.length > 0) {
+		const dir = fp.io.directoryOf(state.currentSourcePath);
+		if (dir.length > 0) {
+			auto full = fp.io.joinPath(dir, candidateRel);
+			if (!full.isNull) {
+				const contents = fp.io.readFile(fp.string.slice(full.get));
+				if (!contents.isNull) {
+					auto norm = creek.preprocess.normalizeFilePath(fp.string.slice(full.get));
+					fp.string.free(full.get);
+					if (fp.string.size(norm) == 0) { auto ownedText = cast(fp.string.String) contents.get; fp.string.free(ownedText); return false; }
+					pathOut = norm;
+					textOut = cast(fp.string.String) contents.get;
+					return true;
+				}
+				fp.string.free(full.get);
+			}
+		}
+	}
+	foreach (incDir; state.includeDirs) {
+		auto full = fp.io.joinPath(incDir, candidateRel);
+		if (full.isNull) continue;
+		const contents = fp.io.readFile(fp.string.slice(full.get));
+		if (!contents.isNull) {
+			auto norm = creek.preprocess.normalizeFilePath(fp.string.slice(full.get));
+			fp.string.free(full.get);
+			if (fp.string.size(norm) == 0) { auto ownedText = cast(fp.string.String) contents.get; fp.string.free(ownedText); return false; }
+			pathOut = norm;
+			textOut = cast(fp.string.String) contents.get;
+			return true;
+		}
+		fp.string.free(full.get);
+	}
+	return false;
+}
+
+private bool emitCreekModuleImport(ref creek.emit_state.EmitState state, const(char)[] canonicalPath, const(char)[] rawText, const(char)[] aliasName, bool reexport) @trusted {
+	auto cache = cast(creek.headers.HeaderModuleCache*) state.headerCachePtr;
+	if (cache is null)
+		return creek.emit_state.failEmit(state, "`.ck` module `import` requires module cache to be enabled");
+
+	fp.string.String modErr;
+	scope(exit) fp.string.free(modErr);
+	immutable modEntity = creek.headers.promoteCreekModuleForImport(*cache, canonicalPath, rawText, state.includeDirs, modErr);
+	if (modEntity == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, fp.string.size(modErr) > 0 ? fp.string.slice(modErr) : "failed compiling imported `.ck` module");
+
+	if (!state.hasLibcHandle && blockHasLibcHandle(*state.store, *state.strings, state.rootBlock.block))
+		state.hasLibcHandle = true;
+
+	const exports = ecrs.context.findComponent!(creek.emit_state.HeaderExports)(*state.store, modEntity);
+	if (exports is null)
+		return creek.emit_state.failEmit(state, "imported `.ck` module produced no export summary");
+
+	immutable targetNs = creek.emit_ns.openCreekNamespaceAtCurrent(state, aliasName);
+	if (targetNs == fp.pointer.notFound)
+		return creek.emit_state.failEmit(state, "out of memory creating namespace for imported `.ck` module");
+	immutable exportMode = reexport ? creek.emit_state.ImportExportMode.reexport : creek.emit_state.ImportExportMode.localOnly;
+	if (!creek.emit_state.importHeaderExportsIntoNamespace(state, *exports, targetNs, exportMode))
+		return false;
+	return creek.headers.attachHiddenReferencedTypeNamespaces(*cache, state, *exports);
+}
+
+private bool blockHasLibcHandle(ref const ecrs.context.Context store, ref const doir.core.strings.Strings strings, ecrs.registry.EntityId rootEnt) @trusted {
+	const blk = ecrs.context.findComponent!(doir.core.components.ast.Block)(store, rootEnt);
+	if (blk is null) return false;
+	foreach (child; fp.dynarray.slice(blk.related)) {
+		const nameComp = ecrs.context.findComponent!(doir.core.components.ast.Name)(store, child);
+		if (nameComp !is null && doir.core.strings.text(strings, nameComp.value) == "_creek_libc")
+			return true;
+	}
+	return false;
 }
 
 
@@ -918,13 +1436,13 @@ private bool emitUnittestBody(ref creek.emit_state.EmitState state, doir.core.bu
 
 private bool attachUnitTestAttribute(ref creek.emit_state.EmitState state, doir.core.strings.StringId testFnId, const(char)[] displayName, bool isComptime) @trusted {
 	immutable nameConst = creek.emit_state.freshName(state, "_c_utn_");
-	immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
 	immutable nameLit = doir.core.strings.intern(*state.strings, displayName);
 	if (doir.core.builders.pushConstant(state.rootBlock, nameConst, cstrType, doir.core.components.ast.bytesConstant(nameLit)) == ecrs.registry.invalidEntity)
 		return creek.emit_state.failEmit(state, "out of memory emitting unit_test name");
 
 	immutable flagConst = creek.emit_state.freshName(state, "_c_utc_");
-	immutable u8Type = doir.core.strings.intern(*state.strings, "std.numbers.u8");
+	immutable u8Type = doir.core.strings.intern(*state.strings, "std.u8");
 	if (doir.core.builders.pushConstant(state.rootBlock, flagConst, u8Type, doir.core.components.ast.integerConstant(isComptime ? 1UL : 0UL)) == ecrs.registry.invalidEntity)
 		return creek.emit_state.failEmit(state, "out of memory emitting unit_test flag");
 
@@ -987,37 +1505,18 @@ private bool recordUnittestEntry(ref creek.emit_state.EmitState state, const(cha
 	return true;
 }
 
-private doir.core.strings.StringId emitExpectEqualFlag(ref creek.emit_state.EmitState state, ecrs.registry.EntityId leftNode, ecrs.registry.EntityId rightNode, size_t depth) @trusted {
-	immutable left = creek.emit_expr.emitRvalue(state, leftNode, depth);
-	immutable right = creek.emit_expr.emitRvalue(state, rightNode, depth);
-	if (!left.valid || !right.valid) return doir.core.strings.refused;
-	immutable u1Type = doir.core.strings.intern(*state.strings, "std.numbers.u1");
-	immutable leftKind = creek.types.typeOf(*state.types, left.typeId).kind;
-	immutable rightKind = creek.types.typeOf(*state.types, right.typeId).kind;
-	if (leftKind == creek.types.TypeKind.pointer || rightKind == creek.types.TypeKind.pointer) {
-		immutable u64Id = creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
-		immutable lConv = creek.emit_state.emitConvert(state, left.doirName, left.typeId, u64Id);
-		immutable rConv = creek.emit_state.emitConvert(state, right.doirName, right.typeId, u64Id);
-		return creek.emit_state.emitBinaryCall(state, u1Type, "std.integer.is_equal", lConv, rConv);
-	}
-	immutable common = creek.types.usualArithmeticType(*state.types, left.typeId, right.typeId);
-	immutable lConv = creek.emit_state.emitConvert(state, left.doirName, left.typeId, common);
-	immutable rConv = creek.emit_state.emitConvert(state, right.doirName, right.typeId, common);
-	const cmpCallee = creek.types.isFloatKind(creek.types.typeOf(*state.types, common).kind)
-		? "std.float.is_equal"
-		: "std.integer.is_equal";
-	return creek.emit_state.emitBinaryCall(state, u1Type, cmpCallee, lConv, rConv);
-}
-
 
 // --- internal helpers: `doir::` passthrough calls & inference ----------------
 
 private creek.emit_state.EmittedValue emitDirectDoirCall(ref creek.emit_state.EmitState state, const(char)[] doirCallee, ecrs.registry.EntityId suffixNode, size_t depth) @trusted {
+	immutable isDiscarded = state.discardingExprValue;
+	state.discardingExprValue = false;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) argNodes;
 	scope(exit) fp.dynarray.free(argNodes);
 	collectArgNodes(state, suffixNode, argNodes, 0);
 
-	immutable isComptimeApi = isDoirComptimeApiPath(doirCallee);
+	immutable symInfo = creek.comptime_eval.inspectDoirSymbol(state, doirCallee);
+	immutable isComptimeApi = isDoirComptimeApiPath(doirCallee, symInfo);
 	immutable savedPure = state.emitPureComptime;
 	if (isComptimeApi) state.emitPureComptime = true;
 	scope(exit) state.emitPureComptime = savedPure;
@@ -1025,7 +1524,7 @@ private creek.emit_state.EmittedValue emitDirectDoirCall(ref creek.emit_state.Em
 	fp.dynarray.DynamicArray!(doir.core.strings.StringId) argIds;
 	scope(exit) fp.dynarray.free(argIds);
 	foreach (argIndex, argNode; fp.dynarray.slice(argNodes)) {
-		immutable lowered = emitDoirCallArg(state, doirCallee, argIndex, argNode, depth + 1);
+		immutable lowered = emitDoirCallArg(state, doirCallee, symInfo, argIndex, argNode, depth + 1);
 		if (lowered == doir.core.strings.refused || !fp.dynarray.pushBack(argIds, lowered))
 			return creek.emit_state.EmittedValue.init;
 	}
@@ -1052,16 +1551,20 @@ private creek.emit_state.EmittedValue emitDirectDoirCall(ref creek.emit_state.Em
 		else effectiveCallee = "std.meta.attributes.set";
 	}
 
-	immutable retType = inferDoirCallReturnType(state, effectiveCallee, fp.dynarray.slice(argNodes), depth + 1);
+	immutable effectiveInfo = effectiveCallee == doirCallee ? symInfo : creek.comptime_eval.inspectDoirSymbol(state, effectiveCallee);
+	bool isFallbackReturn = false;
+	immutable retType = inferDoirCallReturnType(state, doirCallee, fp.dynarray.slice(argNodes), depth + 1, &isFallbackReturn);
 	immutable retKind = creek.types.typeOf(*state.types, retType).kind;
-	immutable isVoid = retKind == creek.types.TypeKind.void_;
+	immutable isVoid = isDiscarded || retKind == creek.types.TypeKind.void_;
 	immutable resName = isVoid ? doir.core.strings.unnamed : creek.emit_state.freshName(state, "_doir_");
-	immutable retDoir = isVoid ? doir.core.strings.intern(*state.strings, "_") : inferDoirResultBindingType(state, effectiveCallee, retType);
+	immutable retDoir = isVoid ? doir.core.strings.intern(*state.strings, "_") : inferDoirResultBindingType(state, effectiveCallee, effectiveInfo, retType);
 	if (doir.core.builders.pushCall(state.activeBlock, resName, retDoir, doir.core.strings.intern(*state.strings, effectiveCallee), fp.dynarray.slice(argIds)) == ecrs.registry.invalidEntity)
 		return creek.emit_state.EmittedValue.init;
 	if (isVoid)
-		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, retType, false, true, true);
-	return finalizeDoirCallResult(state, resName, retType, isComptimeApi, savedPure);
+		return creek.emit_state.EmittedValue(doir.core.strings.unnamed, creek.types.builtinType(*state.types, creek.types.TypeKind.void_), false, true, true);
+	auto finalized = finalizeDoirCallResult(state, resName, retType, isComptimeApi, savedPure);
+	if (isFallbackReturn) finalized.isRawDoirReturn = true;
+	return finalized;
 }
 
 private creek.emit_state.EmittedValue finalizeDoirCallResult(ref creek.emit_state.EmitState state, doir.core.strings.StringId resName, creek.types.TypeId retType, bool isComptimeApi, bool callerPure) {
@@ -1089,42 +1592,57 @@ private creek.emit_state.EmittedValue finalizeDoirCallResult(ref creek.emit_stat
 	return creek.emit_state.EmittedValue(resName, retType, false, false, true);
 }
 
-private doir.core.strings.StringId emitDoirCallArg(ref creek.emit_state.EmitState state, const(char)[] doirCallee, size_t argIndex, ecrs.registry.EntityId argNode, size_t depth) @trusted {
+private doir.core.strings.StringId tryEmitDoirRawSymbolArg(ref creek.emit_state.EmitState state, const(char)[] doirCallee, ref const creek.comptime_eval.DoirSymbolInfo symInfo, size_t argIndex, const(char)[] rawText) {
+	if (fp.string.contains(rawText, "::") && !fp.string.contains(rawText, "(") && !fp.string.contains(rawText, " ")) {
+		fp.string.String rawDoirDot;
+		scope(exit) fp.string.free(rawDoirDot);
+		if (creek.emit_ns.resolveDoirPassthroughPath(state, rawText, rawDoirDot))
+			return doir.core.strings.intern(*state.strings, fp.string.slice(rawDoirDot));
+	}
+	if (!expectsRawEntityOrSymbolArg(doirCallee, symInfo, argIndex)) return doir.core.strings.unnamed;
+	immutable fieldRef = tryResolveRecordFieldDoirRef(state, rawText);
+	if (fieldRef != doir.core.strings.unnamed) return fieldRef;
+	auto sym = creek.emit_state.lookupSymbol(state, rawText);
+	if (sym !is null && (sym.kind == creek.emit_state.SymbolKind.functionDecl || sym.kind == creek.emit_state.SymbolKind.globalSlot || sym.kind == creek.emit_state.SymbolKind.localSlot || sym.kind == creek.emit_state.SymbolKind.doirSymbol || sym.kind == creek.emit_state.SymbolKind.enumConstant || sym.kind == creek.emit_state.SymbolKind.comptimeConstant)) {
+		if (!creek.emit_state.materializeExternSymbol(state, *sym)) return doir.core.strings.refused;
+		if (fp.string.size(sym.doirName) > 0)
+			return doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
+	}
+	size_t nsIndex = 0;
+	fp.string.String nsDot;
+	scope(exit) fp.string.free(nsDot);
+	if (creek.emit_ns.resolveKnownNamespacePrefix(state, rawText, nsIndex, nsDot) && nsIndex < fp.dynarray.size(state.namespaces)) {
+		const nsPath = fp.string.slice(state.namespaces[nsIndex].doirPath);
+		if (nsPath.length > 0) return doir.core.strings.intern(*state.strings, nsPath);
+	}
+	return doir.core.strings.unnamed;
+}
+
+private doir.core.strings.StringId emitDoirCallArg(ref creek.emit_state.EmitState state, const(char)[] doirCallee, ref const creek.comptime_eval.DoirSymbolInfo symInfo, size_t argIndex, ecrs.registry.EntityId argNode, size_t depth) @trusted {
 	const rawText = creek.emit_types.cstTrimmedText(state, argNode);
 	if (rawText.length >= 2 && rawText[0] == '"') {
 		fp.string.String decoded;
 		scope(exit) fp.string.free(decoded);
 		if (creek.emit_types.decodeAdjacentStrings(state, argNode, decoded)) {
 			immutable litConst = creek.emit_state.freshName(state, "_dstr_");
-			const strType = fp.string.startsWith(doirCallee, "compiler.builder.string_")
-				? "compiler.byte_pointer"
-				: "std.c_string";
+			immutable hasParamInfo = symInfo.found && argIndex < symInfo.paramCount && argIndex < symInfo.paramClasses.length;
+			immutable wantsBytePtr = hasParamInfo
+				? symInfo.paramClasses[argIndex] == creek.comptime_eval.DoirValueClass.bytePointer
+				: fp.string.startsWith(doirCallee, "compiler.builder.string_");
+			const strType = wantsBytePtr ? "compiler.byte_pointer" : "std.null_terminated_string";
 			immutable litId = doir.core.strings.intern(*state.strings, fp.string.slice(decoded));
 			if (doir.core.builders.pushConstant(state.activeBlock, litConst, doir.core.strings.intern(*state.strings, strType), doir.core.components.ast.bytesConstant(litId)) != ecrs.registry.invalidEntity)
 				return litConst;
 		}
 	}
-	if (expectsRawEntityOrSymbolArg(doirCallee, argIndex)) {
-		immutable fieldRef = tryResolveRecordFieldDoirRef(state, rawText);
-		if (fieldRef != doir.core.strings.unnamed) return fieldRef;
-		auto sym = creek.emit_state.lookupSymbol(state, rawText);
-		if (sym !is null && (sym.kind == creek.emit_state.SymbolKind.functionDecl || sym.kind == creek.emit_state.SymbolKind.globalSlot || sym.kind == creek.emit_state.SymbolKind.localSlot || sym.kind == creek.emit_state.SymbolKind.doirSymbol || sym.kind == creek.emit_state.SymbolKind.enumConstant || sym.kind == creek.emit_state.SymbolKind.comptimeConstant)) {
-			if (!creek.emit_state.materializeExternSymbol(state, *sym)) return doir.core.strings.refused;
-			if (fp.string.size(sym.doirName) > 0)
-				return doir.core.strings.intern(*state.strings, fp.string.slice(sym.doirName));
-		}
-		size_t nsIndex = 0;
-		fp.string.String nsDot;
-		scope(exit) fp.string.free(nsDot);
-		if (creek.emit_ns.resolveKnownNamespacePrefix(state, rawText, nsIndex, nsDot) && nsIndex < fp.dynarray.size(state.namespaces)) {
-			const nsPath = fp.string.slice(state.namespaces[nsIndex].doirPath);
-			if (nsPath.length > 0) return doir.core.strings.intern(*state.strings, nsPath);
-		}
-	}
+	immutable rawSym = tryEmitDoirRawSymbolArg(state, doirCallee, symInfo, argIndex, rawText);
+	if (rawSym != doir.core.strings.unnamed) return rawSym;
 	immutable maybeType = tryResolveTypeArg(state, rawText, argNode, depth + 1);
 	if (maybeType != creek.types.invalidType) {
 		immutable typeDoir = creek.emit_state.emitTypeName(state, maybeType);
-		if (fp.string.startsWith(doirCallee, "std.meta.attributes.") && argIndex == 1 && typeDoir != doir.core.strings.refused)
+		immutable wantsEntityArg = symInfo.found && argIndex < symInfo.paramCount && argIndex < symInfo.paramClasses.length
+			&& symInfo.paramClasses[argIndex] == creek.comptime_eval.DoirValueClass.entity;
+		if ((wantsEntityArg || (fp.string.startsWith(doirCallee, "std.meta.attributes.") && argIndex == 1)) && typeDoir != doir.core.strings.refused)
 			return creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "std.meta.entity"), "std.meta.entity_of", typeDoir);
 		return typeDoir;
 	}
@@ -1138,12 +1656,13 @@ private doir.core.strings.StringId emitDoirCallArg(ref creek.emit_state.EmitStat
 		}
 	}
 
-	if (isDoirComptimeApiPath(doirCallee) && expectsUnsignedIndexArg(doirCallee, argIndex)) {
+	if (isDoirComptimeApiPath(doirCallee, symInfo) && expectsUnsignedIndexArg(symInfo, argIndex)) {
 		auto folded = creek.emit_types.evaluateComptimeOrFold(state, argNode, creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_), depth + 1);
 		scope(exit) creek.emit_types.freeConstantValue(folded);
 		if (folded.kind == creek.emit_types.ConstantKind.integer) {
 			immutable idxConst = creek.emit_state.freshName(state, "_didx_");
-			const idxType = fp.string.startsWith(doirCallee, "compiler.") ? "compiler.u64" : "std.pointer_sized";
+			immutable isCompU64 = symInfo.found && argIndex < symInfo.paramIsCompilerU64.length && symInfo.paramIsCompilerU64[argIndex];
+			const idxType = isCompU64 ? "compiler.u64" : "std.pointer_sized";
 			if (doir.core.builders.pushConstant(state.activeBlock, idxConst, doir.core.strings.intern(*state.strings, idxType), doir.core.components.ast.integerConstant(cast(ulong) folded.signedValue)) != ecrs.registry.invalidEntity)
 				return idxConst;
 		}
@@ -1152,15 +1671,104 @@ private doir.core.strings.StringId emitDoirCallArg(ref creek.emit_state.EmitStat
 	return emittedArg.valid ? emittedArg.doirName : doir.core.strings.refused;
 }
 
+private bool isDoirEntityType(ref const creek.types.TypeTable types, creek.types.TypeId typeId) {
+	if (typeId == creek.types.invalidType) return false;
+	const info = &creek.types.typeOf(types, typeId);
+	return info.kind == creek.types.TypeKind.doirType && fp.string.slice(info.doirName) == "std.meta.entity";
+}
+
+private doir.core.strings.StringId emitAttributeTargetEntity(ref creek.emit_state.EmitState state, ecrs.registry.EntityId argNode, size_t depth) @trusted {
+	const rawText = creek.emit_types.cstTrimmedText(state, argNode);
+	immutable fieldRef = tryResolveRecordFieldDoirRef(state, rawText);
+	if (fieldRef != doir.core.strings.unnamed)
+		return creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "std.meta.entity"), "std.meta.entity_of", fieldRef);
+	immutable inferred = creek.emit_types.inferExpressionType(state, argNode, depth + 1);
+	if (isDoirEntityType(*state.types, inferred)) {
+		immutable entVal = creek.emit_expr.emitRvalue(state, argNode, depth + 1);
+		return entVal.valid ? entVal.doirName : doir.core.strings.refused;
+	}
+	immutable attrSymInfo = creek.comptime_eval.inspectDoirSymbol(state, "std.attributes.has");
+	immutable rawSym = tryEmitDoirRawSymbolArg(state, "std.attributes.has", attrSymInfo, 0, rawText);
+	doir.core.strings.StringId rawRef = rawSym;
+	if (rawRef == doir.core.strings.unnamed) {
+		immutable maybeType = tryResolveTypeArg(state, rawText, argNode, depth + 1);
+		if (maybeType != creek.types.invalidType)
+			rawRef = creek.emit_state.emitTypeName(state, maybeType);
+	}
+	if (rawRef == doir.core.strings.unnamed) {
+		immutable emittedValue = creek.emit_expr.emitRvalue(state, argNode, depth + 1);
+		if (!emittedValue.valid) return doir.core.strings.refused;
+		if (isDoirEntityType(*state.types, emittedValue.typeId)) return emittedValue.doirName;
+		rawRef = emittedValue.doirName;
+	}
+	if (rawRef == doir.core.strings.refused) return doir.core.strings.refused;
+	return creek.emit_state.emitUnaryCall(state, doir.core.strings.intern(*state.strings, "std.meta.entity"), "std.meta.entity_of", rawRef);
+}
+
+private struct AttrKeyResult {
+	doir.core.strings.StringId entity = doir.core.strings.refused;
+	creek.types.TypeId attrType = creek.types.invalidType;
+}
+
+private AttrKeyResult emitAttributeKeyEntity(ref creek.emit_state.EmitState state, ecrs.registry.EntityId attrNode, size_t depth) @trusted {
+	AttrKeyResult result;
+	const rawText = creek.emit_types.cstTrimmedText(state, attrNode);
+	immutable entType = doir.core.strings.intern(*state.strings, "std.meta.entity");
+	immutable resolvedType = tryResolveTypeArg(state, rawText, attrNode, depth + 1);
+	if (resolvedType != creek.types.invalidType) {
+		result.attrType = resolvedType;
+		immutable typeDoir = creek.emit_state.emitTypeName(state, resolvedType);
+		if (typeDoir != doir.core.strings.refused)
+			result.entity = creek.emit_state.emitUnaryCall(state, entType, "std.meta.entity_of", typeDoir);
+		return result;
+	}
+	const doirSym = creek.emit_state.lookupSymbol(state, rawText);
+	if (doirSym !is null && doirSym.kind == creek.emit_state.SymbolKind.doirSymbol && fp.string.size(doirSym.doirName) > 0) {
+		immutable symDoir = doir.core.strings.intern(*state.strings, fp.string.slice(doirSym.doirName));
+		result.entity = creek.emit_state.emitUnaryCall(state, entType, "std.meta.entity_of", symDoir);
+		return result;
+	}
+	fp.string.String doirPath;
+	scope(exit) fp.string.free(doirPath);
+	if (creek.emit_ns.resolveDoirPassthroughPath(state, rawText, doirPath)) {
+		immutable pathDoir = doir.core.strings.intern(*state.strings, fp.string.slice(doirPath));
+		result.entity = creek.emit_state.emitUnaryCall(state, entType, "std.meta.entity_of", pathDoir);
+		return result;
+	}
+	cast(void) creek.emit_state.failEmit(state, "unknown attribute type in `creek::has_attribute`/`creek::get_attribute`");
+	return result;
+}
+
 private doir.core.strings.StringId tryResolveRecordFieldDoirRef(ref creek.emit_state.EmitState state, const(char)[] rawText) {
+	const(char)[] recText;
+	const(char)[] fieldName;
+	size_t lastSep = fp.pointer.notFound;
+	for (size_t i = 0; i + 1 < rawText.length; ++i)
+		if (rawText[i] == ':' && rawText[i + 1] == ':') lastSep = i;
+	if (lastSep != fp.pointer.notFound && lastSep > 0 && lastSep + 2 < rawText.length) {
+		recText = rawText[0 .. lastSep];
+		fieldName = rawText[lastSep + 2 .. $];
+		creek.types.TypeId recId = creek.emit_state.lookupTypedef(state, recText);
+		if (recId == creek.types.invalidType) recId = creek.emit_state.lookupTag(state, recText);
+		if (recId != creek.types.invalidType && creek.types.typeOf(*state.types, recId).kind == creek.types.TypeKind.record
+			&& creek.types.findField(*state.types, recId, fieldName) != fp.pointer.notFound) {
+			immutable recDoir = creek.types.ensureDoirType(*state.types, recId, state.typesBlock, *state.strings);
+			if (recDoir == doir.core.strings.refused) return doir.core.strings.unnamed;
+			const joined = fp.string.joined(doir.core.strings.text(*state.strings, recDoir), ".", fieldName);
+			if (joined.isNull) return doir.core.strings.unnamed;
+			auto owned = cast(fp.string.String) joined.get;
+			scope(exit) fp.string.free(owned);
+			return doir.core.strings.intern(*state.strings, fp.string.slice(owned));
+		}
+	}
 	size_t dotPos = fp.pointer.notFound;
 	foreach (index, byteChar; rawText) {
 		if (byteChar == '.') { dotPos = index; break; }
 	}
 	if (dotPos == fp.pointer.notFound || dotPos == 0 || dotPos + 1 >= rawText.length)
 		return doir.core.strings.unnamed;
-	const recText = rawText[0 .. dotPos];
-	const fieldName = rawText[dotPos + 1 .. $];
+	recText = rawText[0 .. dotPos];
+	fieldName = rawText[dotPos + 1 .. $];
 	creek.types.TypeId recId = creek.emit_state.lookupTypedef(state, recText);
 	if (recId == creek.types.invalidType) recId = creek.emit_state.lookupTag(state, recText);
 	if (recId == creek.types.invalidType || creek.types.typeOf(*state.types, recId).kind != creek.types.TypeKind.record)
@@ -1222,88 +1830,99 @@ private creek.types.TypeId resolveBuiltinScalarName(ref const creek.emit_state.E
 	return creek.types.invalidType;
 }
 
-private bool isDoirComptimeApiPath(const(char)[] path) @safe {
-	return fp.string.startsWith(path, "std.meta.") || fp.string.startsWith(path, "std.attributes.")
-		|| fp.string.startsWith(path, "std.types.") || fp.string.startsWith(path, "std.functions.")
-		|| fp.string.startsWith(path, "std.diagnostics.") || fp.string.startsWith(path, "compiler.");
+private bool isDoirComptimeApiPath(const(char)[] path, ref const creek.comptime_eval.DoirSymbolInfo symInfo) @safe {
+	if (symInfo.found && symInfo.isFunction) return symInfo.isAlwaysComptime;
+	if (path == "compiler.assembler.pin_register" || path == "compiler.assembler.share_register")
+		return false;
+	return fp.string.startsWith(path, "compiler.");
 }
 
-private bool expectsRawEntityOrSymbolArg(const(char)[] path, size_t argIndex) @safe {
+private bool expectsRawEntityOrSymbolArg(const(char)[] path, ref const creek.comptime_eval.DoirSymbolInfo symInfo, size_t argIndex) @safe {
 	if (argIndex != 0) return false;
+	if (symInfo.found && symInfo.isFunction && symInfo.isAlwaysComptime && symInfo.paramCount > 0) {
+		if (symInfo.paramIsDeduced[0] || symInfo.paramClasses[0] == creek.comptime_eval.DoirValueClass.type_)
+			return true;
+	}
 	return path == "std.meta.entity_of" || fp.string.startsWith(path, "std.attributes.")
 		|| fp.string.startsWith(path, "std.functions.");
 }
 
-private bool expectsUnsignedIndexArg(const(char)[] path, size_t argIndex) @safe {
-	if (fp.string.endsWith(path, ".query_at") && argIndex == 2) return true;
-	if (fp.string.endsWith(path, ".query_at_by_id") && argIndex == 2) return true;
-	if (fp.string.endsWith(path, ".parameter") && argIndex == 1) return true;
-	if (fp.string.endsWith(path, ".member") && argIndex == 1) return true;
-	if (fp.string.endsWith(path, ".argument") && argIndex == 1) return true;
-	if (fp.string.endsWith(path, ".statement") && argIndex == 1) return true;
-	if (fp.string.endsWith(path, ".string_from_u64") && argIndex == 0) return true;
-	return false;
+private bool expectsUnsignedIndexArg(ref const creek.comptime_eval.DoirSymbolInfo symInfo, size_t argIndex) @safe {
+	return symInfo.found && symInfo.isFunction && argIndex < symInfo.paramCount
+		&& argIndex < symInfo.paramClasses.length
+		&& symInfo.paramClasses[argIndex] == creek.comptime_eval.DoirValueClass.unsignedInt;
 }
 
-private doir.core.strings.StringId inferDoirResultBindingType(ref creek.emit_state.EmitState state, const(char)[] path, creek.types.TypeId retType) {
-	if (fp.string.endsWith(path, ".has") || fp.string.endsWith(path, ".string_equal") || fp.string.contains(path, ".is_"))
-		return doir.core.strings.intern(*state.strings, "std.numbers.u1");
-	if (isDoirComptimeApiPath(path))
+private doir.core.strings.StringId inferDoirResultBindingType(ref creek.emit_state.EmitState state, const(char)[] path, ref const creek.comptime_eval.DoirSymbolInfo symInfo, creek.types.TypeId retType) {
+	if (symInfo.found && symInfo.isFunction && symInfo.returnClass == creek.comptime_eval.DoirValueClass.u1_)
+		return doir.core.strings.intern(*state.strings, "std.u1");
+	if (isDoirComptimeApiPath(path, symInfo) || (retType != creek.types.invalidType && creek.types.typeOf(*state.types, retType).kind == creek.types.TypeKind.typeParam))
 		return creek.emit_state.emitTypeName(state, retType);
 	return doir.core.strings.intern(*state.strings, "_");
 }
 
-private bool isDoirBoolReturnPath(const(char)[] path) @safe {
-	return fp.string.endsWith(path, ".has") || fp.string.endsWith(path, ".string_equal") || fp.string.contains(path, ".is_");
-}
-
-private bool isDoirCountReturnPath(const(char)[] path) @safe {
-	return fp.string.endsWith(path, ".query_count") || fp.string.endsWith(path, ".query_count_by_id")
-		|| fp.string.endsWith(path, ".parameter_count") || fp.string.endsWith(path, ".argument_count")
-		|| fp.string.endsWith(path, ".member_count") || fp.string.endsWith(path, ".size_bits")
-		|| fp.string.endsWith(path, ".align_bits") || fp.string.endsWith(path, ".stride_bits")
-		|| fp.string.endsWith(path, ".id_of_type") || fp.string.endsWith(path, ".id_of_name");
-}
-
-private bool isDoirEntityReturnPath(const(char)[] path) @safe {
-	return fp.string.endsWith(path, ".entity_of") || fp.string.endsWith(path, ".query_at") || fp.string.endsWith(path, ".query_at_by_id")
-		|| fp.string.endsWith(path, ".parameter") || fp.string.endsWith(path, ".member")
-		|| fp.string.endsWith(path, ".return_type") || fp.string.endsWith(path, ".argument")
-		|| fp.string.endsWith(path, ".parent") || fp.string.endsWith(path, ".active_target")
-		|| fp.string.endsWith(path, ".mark")
-		|| fp.string.startsWith(path, "std.meta.builder.") || fp.string.startsWith(path, "compiler.builder.create_");
-}
-
-private bool isDoirVoidReturnPath(const(char)[] path) @safe {
-	return fp.string.endsWith(path, ".assert") || fp.string.endsWith(path, ".error") || fp.string.endsWith(path, ".warning")
-		|| fp.string.endsWith(path, ".info") || fp.string.endsWith(path, ".bind_pass") || fp.string.startsWith(path, "std.functions.");
-}
-
-private creek.types.TypeId inferDoirCallReturnType(ref creek.emit_state.EmitState state, const(char)[] path, const(ecrs.registry.EntityId)[] argNodes, size_t depth) @trusted {
-	if (isDoirBoolReturnPath(path))
-		return creek.types.builtinType(*state.types, creek.types.TypeKind.bool_);
-	if (isDoirCountReturnPath(path))
-		return creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
-	if ((fp.string.endsWith(path, ".get") || fp.string.endsWith(path, ".set")) && argNodes.length >= 2) {
-		immutable attrType = tryResolveTypeArg(state, creek.emit_types.cstTrimmedText(state, argNodes[1]), argNodes[1], depth);
-		if (attrType != creek.types.invalidType) return attrType;
+private creek.types.TypeId mapDoirValueClassToCreekType(ref creek.emit_state.EmitState state, creek.comptime_eval.DoirValueClass valueClass) {
+	final switch (valueClass) {
+		case creek.comptime_eval.DoirValueClass.u1_:
+			return creek.types.builtinType(*state.types, creek.types.TypeKind.bool_);
+		case creek.comptime_eval.DoirValueClass.unsignedInt:
+			return creek.types.builtinType(*state.types, creek.types.TypeKind.ulong_);
+		case creek.comptime_eval.DoirValueClass.signedInt:
+			return creek.types.builtinType(*state.types, creek.types.TypeKind.long_);
+		case creek.comptime_eval.DoirValueClass.float_:
+			return creek.types.builtinType(*state.types, creek.types.TypeKind.double_);
+		case creek.comptime_eval.DoirValueClass.entity:
+			return creek.types.makeDoirType(*state.types, "std.meta.entity");
+		case creek.comptime_eval.DoirValueClass.level:
+			return creek.types.makeDoirType(*state.types, "compiler.level");
+		case creek.comptime_eval.DoirValueClass.nullTerminatedString:
+			return creek.types.makeDoirType(*state.types, "std.null_terminated_string");
+		case creek.comptime_eval.DoirValueClass.bytePointer:
+			return creek.types.makeDoirType(*state.types, "compiler.byte_pointer");
+		case creek.comptime_eval.DoirValueClass.void_:
+		case creek.comptime_eval.DoirValueClass.type_:
+			return creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+		case creek.comptime_eval.DoirValueClass.deduced:
+		case creek.comptime_eval.DoirValueClass.unknown:
+			return creek.types.invalidType;
 	}
-	if (isDoirEntityReturnPath(path))
-		return creek.types.makeDoirType(*state.types, "std.meta.entity");
-	if (fp.string.endsWith(path, ".this_file"))
-		return creek.types.makeDoirType(*state.types, "compiler.level");
-	if (fp.string.endsWith(path, ".name_of"))
-		return creek.types.makeDoirType(*state.types, "std.c_string");
-	if (fp.string.endsWith(path, ".string_concat") || fp.string.endsWith(path, ".string_from_u64"))
-		return creek.types.makeDoirType(*state.types, "compiler.byte_pointer");
-	if (isDoirVoidReturnPath(path))
-		return creek.types.builtinType(*state.types, creek.types.TypeKind.void_);
+}
+
+private creek.types.TypeId inferDoirCallReturnType(ref creek.emit_state.EmitState state, const(char)[] path, const(ecrs.registry.EntityId)[] argNodes, size_t depth, bool* isFallbackOut = null) @trusted {
+	immutable info = creek.comptime_eval.inspectDoirSymbol(state, path);
+	if (info.found && info.isFunction) {
+		if (info.returnClass == creek.comptime_eval.DoirValueClass.deduced) {
+			if (info.returnDeducedParamIndex != fp.pointer.notFound && info.returnDeducedParamIndex < argNodes.length) {
+				immutable argNode = argNodes[info.returnDeducedParamIndex];
+				if (info.returnFromTypeArg) {
+					immutable attrType = tryResolveTypeArg(state, creek.emit_types.cstTrimmedText(state, argNode), argNode, depth);
+					if (attrType != creek.types.invalidType) return attrType;
+				} else {
+					immutable inferred = creek.emit_types.decayType(*state.types, creek.emit_types.inferExpressionType(state, argNode, depth));
+					if (inferred != creek.types.invalidType) return inferred;
+				}
+			}
+			if (argNodes.length >= 2) {
+				immutable attrType = tryResolveTypeArg(state, creek.emit_types.cstTrimmedText(state, argNodes[1]), argNodes[1], depth);
+				if (attrType != creek.types.invalidType) return attrType;
+			}
+		} else {
+			immutable mapped = mapDoirValueClassToCreekType(state, info.returnClass);
+			if (mapped != creek.types.invalidType) return mapped;
+		}
+	}
+	if (isFallbackOut !is null) *isFallbackOut = true;
 	return creek.types.builtinType(*state.types, creek.types.TypeKind.long_);
 }
 
 private creek.types.TypeId inferDoirValueType(ref creek.emit_state.EmitState state, const(char)[] path) {
-	if (fp.string.startsWith(path, "std.meta.") || fp.string.startsWith(path, "compiler.attributes."))
-		return creek.types.makeDoirType(*state.types, "std.meta.entity");
+	immutable info = creek.comptime_eval.inspectDoirSymbol(state, path);
+	if (info.found && !info.isFunction) {
+		if (info.valueClass == creek.comptime_eval.DoirValueClass.type_)
+			return creek.types.makeDoirType(*state.types, "std.meta.entity");
+		immutable mapped = mapDoirValueClassToCreekType(state, info.valueClass);
+		if (mapped != creek.types.invalidType) return mapped;
+	}
 	return creek.types.builtinType(*state.types, creek.types.TypeKind.long_);
 }
 

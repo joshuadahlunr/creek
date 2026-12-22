@@ -18,9 +18,12 @@ int test_return_eval_order(void) {
 static int tail_side = 0;
 
 int test_tail_eval_order(void) {
-	int x = 20;
-	defer { x += 1; tail_side = x; }
-	x
+	int out = val_blk: {
+		int x = 20;
+		defer { x += 1; tail_side = x; }
+		break val_blk x;
+	};
+	return out;
 }
 
 static int blk_side = 0;
@@ -29,10 +32,10 @@ int test_labeled_block_defer(void) {
 	int out = blk: {
 		int v = 99;
 		defer { blk_side = 77; }
-		if (v > 50) break blk: v;
-		0
+		if (v > 50) break blk v;
+		break blk 0;
 	};
-	out
+	return out;
 }
 
 int main(void) {

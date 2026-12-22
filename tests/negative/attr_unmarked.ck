@@ -1,9 +1,9 @@
 // error: was not declared with
 namespace my {
-	struct Vec2 { int x; int y; }
+	struct Vec2 { int x; int y; };
 }
 
 [[my::Vec2]]
-struct Bad {}
+struct Bad {};
 
-int main(void) { 0 }
+int main(void) { return 0; }

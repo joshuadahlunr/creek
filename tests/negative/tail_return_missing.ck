@@ -1,4 +1,4 @@
-// error: CK-TailReturn
+// error: explicit `return`
 int bad_fn(int x) {
 	int y = x + 1;
 }

@@ -1,0 +1,18 @@
+#ifndef _CREEK_BUILTIN_ISO646_H
+#define _CREEK_BUILTIN_ISO646_H
+
+#define and &&
+#define and_eq &=
+#define bitand &
+#define bitor |
+#define compl ~
+#define not !
+#define not_eq !=
+#ifndef __CREEK_DIALECT__
+#define or ||
+#endif
+#define or_eq |=
+#define xor ^
+#define xor_eq ^=
+
+#endif

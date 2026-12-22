@@ -1,8 +1,8 @@
-export factor : std.numbers.i32 = 7
+export factor : std.i32 = 7
 
-scale_t : type = (x: std.numbers.i32) -> std.numbers.i32
+scale_t : type = (x: std.i32) -> std.i32
 export scale : scale_t = {
-	f_rt : std.numbers.i32 = std.comptime_to_runtime(factor)
-	res : std.numbers.i32 = std.integer.multiply(x, f_rt)
+	f_rt : std.i32 = std.comptime_to_runtime(factor)
+	res : std.i32 = std.integer.multiply(x, f_rt)
 	_ : _ = std.return(res)
 }

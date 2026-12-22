@@ -3,6 +3,7 @@ module creek.emit_attr;
 
 static import creek.driver;
 static import creek.emit_comptime;
+static import creek.emit_cxx;
 static import creek.emit_expr;
 static import creek.emit_ns;
 static import creek.emit_state;
@@ -15,6 +16,7 @@ static import doir.core.strings;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
+static import fp.io;
 static import fp.pointer;
 static import fp.string;
 static import fp.string.numbers;
@@ -206,7 +208,7 @@ bool registerRecordAttrSpec(ref creek.emit_state.EmitState state, const(RawAttri
 	if ((parsed.targets & cast(uint) creek.types.AttrTarget.typeUse) != 0)
 		return creek.emit_state.failEmit(state, "data/marker `struct` attribute cannot target `creek::target::type_use`");
 	if (parsed.policy == creek.types.AttrPolicy.repeatable)
-		return creek.emit_state.failEmit(state, "data/marker `struct` attribute cannot use `creek::attr_policy::repeatable`");
+		return creek.emit_state.failEmit(state, "data/marker `struct` attribute cannot use `creek::attribute_policy::repeatable`");
 
 	immutable spec = creek.types.AttrSpecInfo(creek.types.AttrDeclKind.dataMarker, parsed.targets, parsed.policy);
 	creek.types.setTypeAttrSpec(*state.types, recordId, spec);
@@ -243,13 +245,13 @@ bool registerFunctionAttrSpec(ref creek.emit_state.EmitState state, const(RawAtt
 
 	if (sym.kind == creek.emit_state.SymbolKind.typeConstructor) {
 		if (parsed.targets != cast(uint) creek.types.AttrTarget.typeUse)
-			return creek.emit_state.failEmit(state, "`comptime type` attribute transformer must target exclusively `creek::target::type_use`");
+			return creek.emit_state.failEmit(state, "`constexpr type` attribute transformer must target exclusively `creek::target::type_use`");
 		sym.attrSpec = creek.types.AttrSpecInfo(creek.types.AttrDeclKind.typeTransformer, parsed.targets, parsed.policy);
 		return true;
 	}
 	if (!validateActiveHookSignature(state, sym.typeId)) return false;
 	if ((parsed.targets & cast(uint) creek.types.AttrTarget.typeUse) != 0)
-		return creek.emit_state.failEmit(state, "active `comptime void` attribute hook cannot target `creek::target::type_use`");
+		return creek.emit_state.failEmit(state, "active `constexpr void` attribute hook cannot target `creek::target::type_use`");
 
 	immutable spec = creek.types.AttrSpecInfo(creek.types.AttrDeclKind.activeHook, parsed.targets, parsed.policy);
 	sym.attrSpec = spec;
@@ -368,7 +370,13 @@ creek.types.TypeId applyTypeUseAttributes(ref creek.emit_state.EmitState state, 
 bool isTypeTransformerAttr(ref creek.emit_state.EmitState state, const(char)[] rawToken) {
 	if (state.grammar is null || state.types is null) return false;
 	const cleanTok = stripLeadingColons(rawToken);
-	if (cleanTok.length == 0 || fp.string.startsWith(cleanTok, "creek::") || fp.string.startsWith(cleanTok, "gnu::"))
+	fp.string.String builtinLeaf;
+	scope(exit) fp.string.free(builtinLeaf);
+	if (creek.emit_cxx.normalizeBuiltinCreekAttr(state, cleanTok, builtinLeaf)) {
+		const leaf = fp.string.slice(builtinLeaf);
+		return leaf == "cxx::reference" || leaf == "cxx::rvalue_reference";
+	}
+	if (cleanTok.length == 0 || fp.string.startsWith(cleanTok, "gnu::"))
 		return false;
 	if (!fp.string.contains(cleanTok, "::")) {
 		if (state.grammar.dialect != creek.driver.Dialect.creek || isStandardC23AttrName(stripDoubleUnderscores(cleanTok)))
@@ -483,6 +491,18 @@ private void appendGnuAttributes(ref const creek.emit_state.EmitState state, ecr
 }
 
 
+/// Returns true when `rawAttrs` contains the built-in `[[creek::<targetLeaf>]]` attribute (honoring namespace aliases).
+package bool hasBuiltinCreekAttr(ref const creek.emit_state.EmitState state, const(RawAttribute)[] rawAttrs, const(char)[] targetLeaf) @trusted {
+	foreach (ref item; rawAttrs) {
+		fp.string.String leaf;
+		scope(exit) fp.string.free(leaf);
+		if (creek.emit_cxx.normalizeBuiltinCreekAttr(state, fp.string.slice(item.token), leaf)
+			&& fp.string.slice(leaf) == targetLeaf)
+			return true;
+	}
+	return false;
+}
+
 // --- internal helpers: `[[creek::attribute(...)]]` parsing & stamping --------
 
 private size_t findCreekAttributeDecl(const(RawAttribute)[] rawAttrs) @safe {
@@ -538,7 +558,7 @@ private ParsedAttrSpec parseAttributeSpecArgs(ref creek.emit_state.EmitState sta
 		immutable isPolicy = fieldName == "policy" || (fieldName.length == 0 && index == 1);
 		if (isPolicy) {
 			if (folded.value < 0 || folded.value > 2) {
-				cast(void) creek.emit_state.failEmit(state, "invalid `creek::attr_policy` value in `[[creek::attribute(...)]]`");
+				cast(void) creek.emit_state.failEmit(state, "invalid `creek::attribute_policy` value in `[[creek::attribute(...)]]`");
 				return result;
 			}
 			result.policy = cast(creek.types.AttrPolicy) folded.value;
@@ -552,12 +572,12 @@ private ParsedAttrSpec parseAttributeSpecArgs(ref creek.emit_state.EmitState sta
 
 private bool validateActiveHookSignature(ref creek.emit_state.EmitState state, creek.types.TypeId fnType) {
 	if (fnType == creek.types.invalidType || creek.types.typeOf(*state.types, fnType).kind != creek.types.TypeKind.function_)
-		return creek.emit_state.failEmit(state, "`[[creek::attribute]]` on a function requires a `comptime void` or `comptime type` function");
+		return creek.emit_state.failEmit(state, "`[[creek::attribute]]` on a function requires a `constexpr void` or `constexpr type` function");
 	const info = &creek.types.typeOf(*state.types, fnType);
 	if (info.fnStage != creek.types.FunctionStage.alwaysComptime)
-		return creek.emit_state.failEmit(state, "active attribute hook must be declared `comptime`");
+		return creek.emit_state.failEmit(state, "active attribute hook must be declared `constexpr`");
 	if (creek.types.typeOf(*state.types, info.inner).kind != creek.types.TypeKind.void_)
-		return creek.emit_state.failEmit(state, "active attribute hook must return `void` (or `comptime type` for `type_use`)");
+		return creek.emit_state.failEmit(state, "active attribute hook must return `void` (or `constexpr type` for `type_use`)");
 	const parameters = fp.dynarray.slice(info.parameters);
 	if (parameters.length == 0)
 		return creek.emit_state.failEmit(state, "active attribute hook must take `doir::std::meta::entity` as its first parameter");
@@ -573,7 +593,7 @@ private bool emitCreekAttrSpecComponent(ref creek.emit_state.EmitState state, do
 	immutable kindConst = creek.emit_state.freshName(state, "_c_at_k_");
 	immutable valName = creek.emit_state.freshName(state, "_c_at_v_");
 	immutable uintDoir = doir.core.strings.intern(*state.strings, "creek.types.c_uint");
-	immutable u8Doir = doir.core.strings.intern(*state.strings, "std.numbers.u8");
+	immutable u8Doir = doir.core.strings.intern(*state.strings, "std.u8");
 	immutable specDoir = doir.core.strings.intern(*state.strings, "creek.attr.spec");
 
 	if (doir.core.builders.pushConstant(state.rootBlock, targetsConst, uintDoir, doir.core.components.ast.integerConstant(spec.targets)) == ecrs.registry.invalidEntity
@@ -609,8 +629,10 @@ private bool applyOneEntityAttribute(ref creek.emit_state.EmitState state, ref c
 	const cleanTok = stripLeadingColons(rawTok);
 	const argsSlice = fp.string.slice(item.argsText);
 
-	if (fp.string.startsWith(cleanTok, "creek::"))
-		return dispatchBuiltinCreekAttr(state, cleanTok["creek::".length .. $], argsSlice, item.hasArgs, targetKind, targetRef, targetForm);
+	fp.string.String builtinLeaf;
+	scope(exit) fp.string.free(builtinLeaf);
+	if (creek.emit_cxx.normalizeBuiltinCreekAttr(state, cleanTok, builtinLeaf))
+		return dispatchBuiltinCreekAttr(state, fp.string.slice(builtinLeaf), argsSlice, item.hasArgs, targetKind, targetRef, targetForm);
 	if (fp.string.startsWith(cleanTok, "gnu::"))
 		return dispatchBuiltinGnuAttr(state, cleanTok["gnu::".length .. $], argsSlice, item.hasArgs, targetKind, targetRef, targetForm);
 
@@ -662,33 +684,258 @@ private bool resolveAndDispatchQualifiedAttr(ref creek.emit_state.EmitState stat
 	return dispatchUserAttr(state, rawTok, resolved, argsSlice, hasArgs, targetKind, targetRef, targetForm, applied);
 }
 
+private bool isBuiltinCreekFnAttr(const(char)[] leaf) @safe {
+	return leaf == "cxx::method" || leaf == "cxx::static_method"
+		|| leaf == "comptime_only"
+		|| leaf == "export_specialization" || leaf == "instantiate"
+		|| leaf == "cxx::constructor" || leaf == "cxx::copy_constructor" || leaf == "cxx::move_constructor"
+		|| leaf == "cxx::destructor" || leaf == "cxx::virtual" || leaf == "cxx::noexcept" || leaf == "cxx::template";
+}
+
+private bool isBuiltinCreekRecordAttr(const(char)[] leaf) @safe {
+	return leaf == "cxx::class" || leaf == "cxx::non_trivial" || leaf == "cxx::vtable";
+}
+
 private bool dispatchBuiltinCreekAttr(ref creek.emit_state.EmitState state, const(char)[] leaf, const(char)[] argsSlice, bool hasArgs, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
 	if (leaf == "attribute") {
 		if (targetKind != creek.types.AttrTarget.type_ && targetKind != creek.types.AttrTarget.function_)
-			return creek.emit_state.failEmit(state, "`[[creek::attribute]]` may only be applied to a `struct` or `comptime` function definition");
+			return creek.emit_state.failEmit(state, "`[[creek::attribute]]` may only be applied to a `struct` or `constexpr` function definition");
 		return true;
 	}
 	if (leaf == "ecrs")
 		return dispatchCreekEcrsBridge(state, argsSlice, hasArgs, targetRef, targetForm);
-	if (leaf == "method" || leaf == "export_specialization" || leaf == "instantiate") {
+	if (leaf == "comptime_only") {
+		if (hasArgs)
+			return creek.emit_state.failEmit(state, "`[[creek::comptime_only]]` takes no arguments");
 		if (targetKind != creek.types.AttrTarget.function_)
-			return creek.emit_state.failEmit(state, "`[[creek::method]]` / specialization attributes apply only to functions");
+			return creek.emit_state.failEmit(state, "`[[creek::comptime_only]]` applies only to functions");
 		return true;
 	}
-	if (leaf == "cxx_class") {
+	if (isBuiltinCreekFnAttr(leaf)) {
+		if (targetKind != creek.types.AttrTarget.function_)
+			return creek.emit_state.failEmit(state, "C++ function/method/special-member attribute applies only to functions");
+		return true;
+	}
+	if (isBuiltinCreekRecordAttr(leaf)) {
 		if (targetKind != creek.types.AttrTarget.type_)
-			return creek.emit_state.failEmit(state, "`[[creek::cxx_class]]` applies only to struct/union definitions");
+			return creek.emit_state.failEmit(state, "`[[creek::cxx::class]]` / `[[creek::cxx::non_trivial]]` / `[[creek::cxx::vtable]]` apply only to struct/union definitions");
 		return true;
 	}
+	if (leaf == "cxx::reference" || leaf == "cxx::rvalue_reference")
+		return creek.emit_state.failEmit(state, "`[[creek::cxx::reference]]` / `[[creek::cxx::rvalue_reference]]` may only annotate pointer types (`T *`)");
 	if (leaf == "link_name" || leaf == "unmangled") {
 		if (targetKind != creek.types.AttrTarget.function_ && targetKind != creek.types.AttrTarget.variable)
 			return creek.emit_state.failEmit(state, "`[[creek::link_name]]` / `[[creek::unmangled]]` apply only to functions and variables");
 		return true;
 	}
+	if (leaf == "lvalue") {
+		if (hasArgs)
+			return creek.emit_state.failEmit(state, "`[[creek::lvalue]]` takes no arguments");
+		if (targetKind != creek.types.AttrTarget.function_)
+			return creek.emit_state.failEmit(state, "`[[creek::lvalue]]` applies only to functions");
+		return true;
+	}
+	if (isLaw7CreekAttr(leaf))
+		return dispatchLaw7CreekAttr(state, leaf, argsSlice, hasArgs, targetKind, targetRef, targetForm);
 	fp.string.String message;
 	scope(exit) fp.string.free(message);
 	cast(void) fp.string.append(message, "unknown attribute `creek::", leaf, "`");
 	return creek.emit_state.failEmit(state, fp.string.slice(message));
+}
+
+private bool isLaw7CreekAttr(const(char)[] leaf) @safe {
+	return leaf == "abi" || leaf == "mangler" || leaf == "section" || leaf == "optimize"
+		|| leaf == "switch_policy" || leaf == "compile_for" || leaf == "move_only"
+		|| leaf == "internal" || leaf == "panic_handler";
+}
+
+private bool dispatchLaw7CreekAttr(ref creek.emit_state.EmitState state, const(char)[] leaf, const(char)[] argsSlice, bool hasArgs, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
+	if (leaf == "section")
+		return emitGnuSectionAttr(state, argsSlice, targetKind, targetRef, targetForm);
+	if (leaf == "abi")
+		return emitCreekAbiAttr(state, argsSlice, hasArgs, targetKind, targetRef, targetForm);
+	if (leaf == "mangler")
+		return emitCreekManglerAttr(state, argsSlice, hasArgs, targetKind, targetRef, targetForm);
+	if (leaf == "optimize")
+		return emitCreekOptimizeAttr(state, argsSlice, hasArgs, targetKind, targetRef, targetForm);
+	if (leaf == "switch_policy")
+		return emitCreekSwitchPolicyAttr(state, argsSlice, hasArgs, targetKind, targetRef, targetForm);
+	if (leaf == "compile_for")
+		return emitCreekCompileForAttr(state, argsSlice, hasArgs, targetKind, targetRef, targetForm);
+	if (leaf == "move_only") {
+		if (hasArgs) return creek.emit_state.failEmit(state, "`[[creek::move_only]]` takes no arguments");
+		if (targetKind != creek.types.AttrTarget.type_)
+			return creek.emit_state.failEmit(state, "`[[creek::move_only]]` applies only to struct/union definitions");
+		return targetRef == doir.core.strings.unnamed
+			|| emitEcrsMark(state, targetRef, targetForm, doir.core.strings.intern(*state.strings, "creek.attr.move_only"));
+	}
+	if (leaf == "internal") {
+		if (hasArgs) return creek.emit_state.failEmit(state, "`[[creek::internal]]` takes no arguments");
+		if (targetKind != creek.types.AttrTarget.function_ && targetKind != creek.types.AttrTarget.variable && targetKind != creek.types.AttrTarget.ns)
+			return creek.emit_state.failEmit(state, "`[[creek::internal]]` applies only to functions, variables, or namespaces");
+		return targetRef == doir.core.strings.unnamed
+			|| emitEcrsMark(state, targetRef, targetForm, doir.core.strings.intern(*state.strings, "creek.attr.internal_linkage"));
+	}
+	if (hasArgs) return creek.emit_state.failEmit(state, "`[[creek::panic_handler]]` takes no arguments");
+	if (targetKind != creek.types.AttrTarget.function_)
+		return creek.emit_state.failEmit(state, "`[[creek::panic_handler]]` applies only to functions");
+	return targetRef == doir.core.strings.unnamed
+		|| emitEcrsMark(state, targetRef, targetForm, doir.core.strings.intern(*state.strings, "creek.attr.panic_handler"));
+}
+
+private bool emitCreekAbiAttr(ref creek.emit_state.EmitState state, const(char)[] argsSlice, bool hasArgs, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
+	if (targetKind != creek.types.AttrTarget.function_ && targetKind != creek.types.AttrTarget.ns)
+		return creek.emit_state.failEmit(state, "`[[creek::abi(...)]]` applies only to functions and namespaces");
+	if (!hasArgs || argsSlice.length == 0)
+		return creek.emit_state.failEmit(state, "`[[creek::abi(...)]]` requires an ABI name or DOIR ABI namespace");
+	fp.string.String abiName;
+	scope(exit) fp.string.free(abiName);
+	immutable isQuoted = argsSlice[0] == '"';
+	if (isQuoted) {
+		if (!decodeStringText(state, argsSlice, abiName) || fp.string.size(abiName) == 0)
+			return creek.emit_state.failEmit(state, "`[[creek::abi(...)]]` string must be non-empty");
+	} else if (!creek.emit_ns.resolveDoirPassthroughPath(state, argsSlice, abiName)) {
+		if (!fp.string.concatenate(abiName, argsSlice)) return false;
+	}
+	const abiText = fp.string.slice(abiName);
+	if (targetRef != doir.core.strings.unnamed && targetForm == AttrTargetForm.declarationRef) {
+		auto targetBlock = emitAttrTargetBlock(state, targetKind);
+		immutable infer = doir.core.strings.intern(*state.strings, "_");
+		if (abiText == "default" || abiText == "sysv") {
+			immutable doir.core.strings.StringId[1] resetArgs = [targetRef];
+			if (doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.functions.reset_abi"), resetArgs[]) == ecrs.registry.invalidEntity)
+				return creek.emit_state.failEmit(state, "out of memory emitting `std.functions.reset_abi`");
+		} else {
+			const doirAbi = abiText == "preserve_xmm" ? "x86_linux_backend.abis.preserve_xmm" : abiText;
+			immutable doir.core.strings.StringId[2] setArgs = [targetRef, doir.core.strings.intern(*state.strings, doirAbi)];
+			if (doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.functions.set_abi"), setArgs[]) == ecrs.registry.invalidEntity)
+				return creek.emit_state.failEmit(state, "out of memory emitting `std.functions.set_abi`");
+		}
+	}
+	return targetRef == doir.core.strings.unnamed
+		|| emitStringAttr(state, isQuoted ? argsSlice : abiText, targetRef, targetForm, "creek.attr.abi");
+}
+
+private bool emitCreekManglerAttr(ref creek.emit_state.EmitState state, const(char)[] argsSlice, bool hasArgs, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
+	if (targetKind != creek.types.AttrTarget.function_ && targetKind != creek.types.AttrTarget.ns)
+		return creek.emit_state.failEmit(state, "`[[creek::mangler(...)]]` applies only to functions and namespaces");
+	if (!hasArgs || argsSlice.length == 0)
+		return creek.emit_state.failEmit(state, "`[[creek::mangler(...)]]` requires a mangler function or DOIR mangler path");
+	fp.string.String manglerPath;
+	scope(exit) fp.string.free(manglerPath);
+	if (argsSlice[0] == '"') {
+		if (!decodeStringText(state, argsSlice, manglerPath) || fp.string.size(manglerPath) == 0)
+			return creek.emit_state.failEmit(state, "`[[creek::mangler(...)]]` path must be non-empty");
+	} else if (!creek.emit_ns.resolveDoirPassthroughPath(state, argsSlice, manglerPath)) {
+		if (const sym = creek.emit_state.lookupSymbol(state, argsSlice)) {
+			if (!fp.string.concatenate(manglerPath, fp.string.slice(sym.doirName))) return false;
+		} else if (!fp.string.concatenate(manglerPath, argsSlice)) {
+			return false;
+		}
+	}
+	if (targetRef != doir.core.strings.unnamed && targetForm == AttrTargetForm.declarationRef) {
+		auto targetBlock = emitAttrTargetBlock(state, targetKind);
+		immutable infer = doir.core.strings.intern(*state.strings, "_");
+		immutable doir.core.strings.StringId[2] mArgs = [targetRef, doir.core.strings.intern(*state.strings, fp.string.slice(manglerPath))];
+		if (doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.symbols.set_mangler"), mArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.failEmit(state, "out of memory emitting `std.symbols.set_mangler`");
+	}
+	return targetRef == doir.core.strings.unnamed
+		|| emitStringAttr(state, fp.string.slice(manglerPath), targetRef, targetForm, "creek.attr.mangler");
+}
+
+private const(char)[] resolveOptimizePresetSchedule(const(char)[] name) @safe {
+	if (name == "none") return "";
+	if (name == "basic") return "sequential(std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination)";
+	if (name == "standard") return "sequential(std.optimize.promote_stack_to_registers, std.optimize.inline_small_functions, std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.common_subexpression_elimination, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination)";
+	if (name == "aggressive") return "sequential(std.optimize.promote_stack_to_registers, std.optimize.inline_small_functions, std.optimize.unroll_loops, std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.common_subexpression_elimination, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination)";
+	if (name == "size") return "sequential(std.optimize.promote_stack_to_registers, std.optimize.constant_propagation, std.optimize.copy_propagation, std.optimize.common_subexpression_elimination, std.optimize.simplify_control_flow, std.optimize.dead_code_elimination)";
+	if (name == "constant_time") return "sequential(std.optimize.promote_stack_to_registers, std.optimize.copy_propagation, std.optimize.dead_code_elimination)";
+	if (name == "unroll") return "sequential(std.optimize.unroll_loops, std.optimize.constant_propagation, std.optimize.dead_code_elimination)";
+	return name;
+}
+
+private bool ensureOptimizeDoirImported(ref creek.emit_state.EmitState state) @trusted {
+	if (state.importedOptimizeDoir) return true;
+	fp.string.String modPath;
+	scope(exit) fp.string.free(modPath);
+	const prelude = fp.string.slice(state.preludeDir);
+	if (prelude.length > 0) {
+		if (prelude[0] != '/' && prelude[0] != '\\') {
+			char[4096] cwdBuf;
+			immutable cwdLen = fp.io.currentDirectory(cwdBuf[]);
+			if (cwdLen > 0 && cast(size_t) cwdLen < cwdBuf.length) {
+				if (!fp.string.append(modPath, cwdBuf[0 .. cast(size_t) cwdLen], "/")) return false;
+			}
+		}
+		const slash = prelude[$ - 1] == '/' ? "" : "/";
+		if (!fp.string.append(modPath, prelude, slash, "std/optimize.doir")) return false;
+	} else if (!fp.string.concatenate(modPath, "std/optimize.doir")) {
+		return false;
+	}
+	immutable pathSym = creek.emit_state.freshName(state, "_c_optmod_");
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
+	immutable pathVal = doir.core.strings.intern(*state.strings, fp.string.slice(modPath));
+	immutable infer = doir.core.strings.intern(*state.strings, "_");
+	immutable doir.core.strings.StringId[1] impArgs = [pathSym];
+	if (doir.core.builders.pushConstant(state.typesBlock, pathSym, cstrType, doir.core.components.ast.bytesConstant(pathVal)) == ecrs.registry.invalidEntity
+		|| doir.core.builders.pushCall(state.typesBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.import"), impArgs[]) == ecrs.registry.invalidEntity)
+		return creek.emit_state.failEmit(state, "out of memory importing DOIR `std/optimize.doir`");
+	state.importedOptimizeDoir = true;
+	return true;
+}
+
+private bool emitCreekOptimizeAttr(ref creek.emit_state.EmitState state, const(char)[] argsSlice, bool hasArgs, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
+	if (targetKind != creek.types.AttrTarget.function_ && targetKind != creek.types.AttrTarget.block && targetKind != creek.types.AttrTarget.ns)
+		return creek.emit_state.failEmit(state, "`[[creek::optimize(...)]]` applies only to functions, blocks, or namespaces");
+	fp.string.String optName;
+	scope(exit) fp.string.free(optName);
+	if (!hasArgs || !decodeStringText(state, argsSlice, optName))
+		return creek.emit_state.failEmit(state, "`[[creek::optimize(\"...\")]]` requires a string preset or pass schedule");
+	const schedule = resolveOptimizePresetSchedule(fp.string.slice(optName));
+	if (fp.string.contains(schedule, "std.optimize.") && !ensureOptimizeDoirImported(state))
+		return false;
+	if (targetRef != doir.core.strings.unnamed && targetForm == AttrTargetForm.declarationRef) {
+		auto targetBlock = emitAttrTargetBlock(state, targetKind);
+		immutable litName = creek.emit_state.freshName(state, "_c_opt_");
+		immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
+		immutable schedId = doir.core.strings.intern(*state.strings, schedule);
+		immutable infer = doir.core.strings.intern(*state.strings, "_");
+		immutable doir.core.strings.StringId[2] bpArgs = [targetRef, litName];
+		if (doir.core.builders.pushConstant(targetBlock, litName, cstrType, doir.core.components.ast.bytesConstant(schedId)) == ecrs.registry.invalidEntity
+			|| doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "creek.attr.set_block_passes"), bpArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.failEmit(state, "out of memory emitting `[[creek::optimize]]`");
+	}
+	return targetRef == doir.core.strings.unnamed
+		|| emitStringAttr(state, argsSlice, targetRef, targetForm, "creek.attr.optimize");
+}
+
+private bool emitCreekSwitchPolicyAttr(ref creek.emit_state.EmitState state, const(char)[] argsSlice, bool hasArgs, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
+	if (targetKind != creek.types.AttrTarget.statement && targetKind != creek.types.AttrTarget.block && targetKind != creek.types.AttrTarget.function_)
+		return creek.emit_state.failEmit(state, "`[[creek::switch_policy(\"...\")]]` applies to `switch` statements, blocks, or functions");
+	fp.string.String policyStr;
+	scope(exit) fp.string.free(policyStr);
+	if (!hasArgs || !decodeStringText(state, argsSlice, policyStr))
+		return creek.emit_state.failEmit(state, "`[[creek::switch_policy(\"...\")]]` requires a policy string (`\"jump_table\"`, `\"binary_search\"`, `\"linear\"`, `\"constant_time\"`, `\"size\"`, or `\"balanced\"`)");
+	const pol = fp.string.slice(policyStr);
+	if (pol == "jump_table") state.pendingSwitchPolicy = creek.emit_state.SwitchPolicyKind.jumpTable;
+	else if (pol == "binary_search") state.pendingSwitchPolicy = creek.emit_state.SwitchPolicyKind.binarySearch;
+	else if (pol == "linear" || pol == "constant_time" || pol == "size") state.pendingSwitchPolicy = creek.emit_state.SwitchPolicyKind.linear;
+	else if (pol == "balanced") state.pendingSwitchPolicy = creek.emit_state.SwitchPolicyKind.auto_;
+	else return creek.emit_state.failEmit(state, "unknown `[[creek::switch_policy]]` value (expected `jump_table`, `binary_search`, `linear`, `constant_time`, `size`, or `balanced`)");
+	return targetRef == doir.core.strings.unnamed
+		|| emitStringAttr(state, argsSlice, targetRef, targetForm, "creek.attr.switch_policy");
+}
+
+private bool emitCreekCompileForAttr(ref creek.emit_state.EmitState state, const(char)[] argsSlice, bool hasArgs, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
+	if (targetKind != creek.types.AttrTarget.function_ && targetKind != creek.types.AttrTarget.ns && targetKind != creek.types.AttrTarget.type_)
+		return creek.emit_state.failEmit(state, "`[[creek::compile_for(\"...\")]]` applies only to functions, namespaces, or types");
+	fp.string.String targetStr;
+	scope(exit) fp.string.free(targetStr);
+	if (!hasArgs || !decodeStringText(state, argsSlice, targetStr) || fp.string.size(targetStr) == 0)
+		return creek.emit_state.failEmit(state, "`[[creek::compile_for(\"...\")]]` requires a non-empty target name string");
+	return targetRef == doir.core.strings.unnamed
+		|| emitStringAttr(state, argsSlice, targetRef, targetForm, "creek.attr.compile_for");
 }
 
 private bool dispatchCreekEcrsBridge(ref creek.emit_state.EmitState state, const(char)[] argsSlice, bool hasArgs, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
@@ -734,22 +981,23 @@ private bool dispatchBuiltinGnuAttr(ref creek.emit_state.EmitState state, const(
 		return emitU64Attr(state, targetRef, targetForm, "creek.attr.gnu_aligned", cast(ulong) bytes);
 	}
 	if (leaf == "weak") {
-		if (targetKind == creek.types.AttrTarget.function_ && targetForm == AttrTargetForm.declarationRef) {
+		if ((targetKind == creek.types.AttrTarget.function_ || (targetKind == creek.types.AttrTarget.variable && !state.inFunction))
+			&& targetForm == AttrTargetForm.declarationRef) {
 			auto targetBlock = emitAttrTargetBlock(state, targetKind);
 			immutable infer = doir.core.strings.intern(*state.strings, "_");
 			immutable doir.core.strings.StringId[1] weakArgs = [targetRef];
-			cast(void) doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.functions.set_weak"), weakArgs[]);
+			cast(void) doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.symbols.set_weak"), weakArgs[]);
 		}
 		return emitEcrsMark(state, targetRef, targetForm, doir.core.strings.intern(*state.strings, "creek.attr.gnu_weak"));
 	}
 	if (leaf == "visibility")
 		return emitGnuVisibilityAttr(state, argsSlice, targetKind, targetRef, targetForm);
 	if (leaf == "section")
-		return emitStringAttr(state, argsSlice, targetRef, targetForm, "creek.attr.gnu_section");
+		return emitGnuSectionAttr(state, argsSlice, targetKind, targetRef, targetForm);
 	if (leaf == "alias")
-		return emitStringAttr(state, argsSlice, targetRef, targetForm, "creek.attr.gnu_alias");
+		return emitGnuAliasAttr(state, argsSlice, targetKind, targetRef, targetForm);
 	if (leaf == "used")
-		return emitEcrsMark(state, targetRef, targetForm, doir.core.strings.intern(*state.strings, "creek.attr.gnu_used"));
+		return emitGnuUsedAttr(state, targetKind, targetRef, targetForm);
 	if (leaf == "always_inline")
 		return emitEcrsMark(state, targetRef, targetForm, doir.core.strings.intern(*state.strings, "creek.attr.gnu_always_inline"));
 	if (leaf == "noinline")
@@ -817,6 +1065,21 @@ private creek.types.TypeId applyOneTypeUseAttribute(ref creek.emit_state.EmitSta
 	const cleanTok = stripLeadingColons(rawTok);
 	if (fp.string.startsWith(cleanTok, "gnu::") || isStandardC23AttrName(stripDoubleUnderscores(cleanTok)))
 		return currentType;
+
+	creek.types.RefKind refKind = creek.types.RefKind.pointer;
+	const refArgs = item.hasArgs ? (fp.string.size(item.argsText) > 0 ? fp.string.slice(item.argsText) : " ") : "";
+	immutable refOutcome = creek.emit_cxx.resolveCxxPointerRefAttr(state, rawTok, currentType, refKind, refArgs);
+	if (refOutcome == creek.emit_cxx.RefAttrOutcome.failed) return creek.types.invalidType;
+	if (refOutcome == creek.emit_cxx.RefAttrOutcome.matched) {
+		const ptrInfo = &creek.types.typeOf(*state.types, currentType);
+		return creek.types.makePointer(*state.types, ptrInfo.inner, ptrInfo.pointerQuals, refKind);
+	}
+	fp.string.String builtinLeaf;
+	scope(exit) fp.string.free(builtinLeaf);
+	if (creek.emit_cxx.normalizeBuiltinCreekAttr(state, cleanTok, builtinLeaf)) {
+		cast(void) creek.emit_state.failEmit(state, "unknown type-use attribute under `creek::`");
+		return creek.types.invalidType;
+	}
 
 	ResolvedAttrDecl resolved;
 	if (!fp.string.contains(cleanTok, "::")) {
@@ -1015,15 +1278,15 @@ private doir.core.strings.StringId emitPureComptimeArgForType(ref creek.emit_sta
 		return doir.core.strings.refused;
 	}
 
-	if (targetKind == creek.types.TypeKind.doirType && fp.string.slice(creek.types.typeOf(*state.types, targetType).doirName) == "std.c_string") {
+	if (targetKind == creek.types.TypeKind.doirType && fp.string.slice(creek.types.typeOf(*state.types, targetType).doirName) == "std.null_terminated_string") {
 		fp.string.String decoded;
 		scope(exit) fp.string.free(decoded);
 		if (!decodeStringText(state, exprText, decoded)) {
-			cast(void) creek.emit_state.failEmit(state, "expected string literal for `std.c_string` attribute argument");
+			cast(void) creek.emit_state.failEmit(state, "expected string literal for `std.null_terminated_string` attribute argument");
 			return doir.core.strings.refused;
 		}
 		immutable litName = creek.emit_state.freshName(state, "_c_as_");
-		immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+		immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
 		immutable litId = doir.core.strings.intern(*state.strings, fp.string.slice(decoded));
 		if (doir.core.builders.pushConstant(targetBlock, litName, cstrType, doir.core.components.ast.bytesConstant(litId)) == ecrs.registry.invalidEntity)
 			return doir.core.strings.refused;
@@ -1064,7 +1327,7 @@ private doir.core.strings.StringId emitPureComptimeArgForType(ref creek.emit_sta
 
 	immutable emitted = creek.emit_expr.emitRvalue(state, reparsed.root, 0);
 	if (!emitted.valid) return doir.core.strings.refused;
-	return creek.emit_state.emitConvert(state, emitted.doirName, emitted.typeId, targetType);
+	return creek.emit_state.emitConvertValue(state, emitted, targetType);
 }
 
 private doir.core.strings.StringId emitZeroComptimeValue(ref creek.emit_state.EmitState state, doir.core.builders.BlockBuilder targetBlock, creek.types.TypeId targetType) {
@@ -1080,9 +1343,9 @@ private doir.core.strings.StringId emitZeroComptimeValue(ref creek.emit_state.Em
 		state.emitPureComptime = savedPure;
 		state.inFunction = savedInFn;
 	}
-	if (kind == creek.types.TypeKind.doirType && fp.string.slice(creek.types.typeOf(*state.types, targetType).doirName) == "std.c_string") {
+	if (kind == creek.types.TypeKind.doirType && fp.string.slice(creek.types.typeOf(*state.types, targetType).doirName) == "std.null_terminated_string") {
 		immutable litName = creek.emit_state.freshName(state, "_c_as_");
-		immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+		immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
 		immutable emptyId = doir.core.strings.intern(*state.strings, "");
 		if (doir.core.builders.pushConstant(targetBlock, litName, cstrType, doir.core.components.ast.bytesConstant(emptyId)) == ecrs.registry.invalidEntity)
 			return doir.core.strings.refused;
@@ -1179,7 +1442,7 @@ private doir.core.strings.StringId emitGenericEcrsArg(ref creek.emit_state.EmitS
 		scope(exit) fp.string.free(decoded);
 		if (decodeStringText(state, text, decoded)) {
 			immutable litName = creek.emit_state.freshName(state, "_c_es_");
-			immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+			immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
 			immutable litId = doir.core.strings.intern(*state.strings, fp.string.slice(decoded));
 			if (doir.core.builders.pushConstant(targetBlock, litName, cstrType, doir.core.components.ast.bytesConstant(litId)) != ecrs.registry.invalidEntity)
 				return litName;
@@ -1197,7 +1460,7 @@ private bool emitStringAttr(ref creek.emit_state.EmitState state, const(char)[] 
 	auto targetBlock = state.inFunction ? state.activeBlock : state.rootBlock;
 	immutable litName = creek.emit_state.freshName(state, "_c_astr_");
 	immutable valName = creek.emit_state.freshName(state, "_c_aval_");
-	immutable cstrType = doir.core.strings.intern(*state.strings, "std.c_string");
+	immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
 	immutable attrDoir = doir.core.strings.intern(*state.strings, attrDoirName);
 	immutable litId = doir.core.strings.intern(*state.strings, fp.string.slice(decoded));
 	immutable doir.core.strings.StringId[1] ctorArgs = [litName];
@@ -1227,18 +1490,71 @@ private bool emitGnuVisibilityAttr(ref creek.emit_state.EmitState state, const(c
 		return creek.emit_state.failEmit(state, "`[[gnu::visibility(...)]]` requires a string literal");
 	const visSlice = fp.string.slice(vis);
 	const(char)[] doirVis = null;
-	if (visSlice == "hidden" || visSlice == "internal") doirVis = "std.functions.visibility_hidden";
-	else if (visSlice == "protected") doirVis = "std.functions.visibility_protected";
-	else if (visSlice == "default") doirVis = "std.functions.visibility_default";
+	if (visSlice == "hidden" || visSlice == "internal") doirVis = "std.symbols.visibility_hidden";
+	else if (visSlice == "protected") doirVis = "std.symbols.visibility_protected";
+	else if (visSlice == "default") doirVis = "std.symbols.visibility_default";
 	else return creek.emit_state.failEmit(state, "unknown visibility value in `[[gnu::visibility(...)]]`");
 
 	if ((targetKind == creek.types.AttrTarget.function_ || targetKind == creek.types.AttrTarget.variable) && targetForm == AttrTargetForm.declarationRef) {
 		auto targetBlock = emitAttrTargetBlock(state, targetKind);
 		immutable infer = doir.core.strings.intern(*state.strings, "_");
 		immutable doir.core.strings.StringId[2] visArgs = [targetRef, doir.core.strings.intern(*state.strings, doirVis)];
-		cast(void) doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.functions.set_visibility"), visArgs[]);
+		cast(void) doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.symbols.set_visibility"), visArgs[]);
 	}
 	return emitStringAttr(state, argsSlice, targetRef, targetForm, "creek.attr.gnu_visibility");
+}
+
+private bool emitGnuAliasAttr(ref creek.emit_state.EmitState state, const(char)[] argsSlice, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
+	fp.string.String aliasName;
+	scope(exit) fp.string.free(aliasName);
+	if (!decodeStringText(state, argsSlice, aliasName) || fp.string.size(aliasName) == 0)
+		return creek.emit_state.failEmit(state, "`[[gnu::alias(...)]]` requires a non-empty string literal");
+	if ((targetKind == creek.types.AttrTarget.function_ || (targetKind == creek.types.AttrTarget.variable && !state.inFunction))
+		&& targetForm == AttrTargetForm.declarationRef) {
+		auto targetBlock = emitAttrTargetBlock(state, targetKind);
+		immutable litName = creek.emit_state.freshName(state, "_c_al_");
+		immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
+		immutable aliasId = doir.core.strings.intern(*state.strings, fp.string.slice(aliasName));
+		immutable infer = doir.core.strings.intern(*state.strings, "_");
+		immutable doir.core.strings.StringId[2] alArgs = [targetRef, litName];
+		if (doir.core.builders.pushConstant(targetBlock, litName, cstrType, doir.core.components.ast.bytesConstant(aliasId)) == ecrs.registry.invalidEntity
+			|| doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.symbols.set_alias"), alArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.failEmit(state, "out of memory emitting `gnu::alias`");
+	}
+	return emitStringAttr(state, argsSlice, targetRef, targetForm, "creek.attr.gnu_alias");
+}
+
+private bool emitGnuUsedAttr(ref creek.emit_state.EmitState state, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
+	if ((targetKind == creek.types.AttrTarget.function_ || (targetKind == creek.types.AttrTarget.variable && !state.inFunction))
+		&& targetForm == AttrTargetForm.declarationRef) {
+		auto targetBlock = emitAttrTargetBlock(state, targetKind);
+		immutable infer = doir.core.strings.intern(*state.strings, "_");
+		immutable doir.core.strings.StringId[1] usedArgs = [targetRef];
+		if (doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.symbols.mark_used"), usedArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.failEmit(state, "out of memory emitting `gnu::used`");
+	}
+	return emitEcrsMark(state, targetRef, targetForm, doir.core.strings.intern(*state.strings, "creek.attr.gnu_used"));
+}
+
+private bool emitGnuSectionAttr(ref creek.emit_state.EmitState state, const(char)[] argsSlice, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
+	fp.string.String secName;
+	scope(exit) fp.string.free(secName);
+	if (!decodeStringText(state, argsSlice, secName) || fp.string.size(secName) == 0)
+		return creek.emit_state.failEmit(state, "`[[gnu::section(...)]]` requires a non-empty string literal");
+	if ((targetKind == creek.types.AttrTarget.function_ || (targetKind == creek.types.AttrTarget.variable && !state.inFunction))
+		&& targetForm == AttrTargetForm.declarationRef) {
+		auto targetBlock = emitAttrTargetBlock(state, targetKind);
+		immutable litName = creek.emit_state.freshName(state, "_c_sec_");
+		immutable cstrType = doir.core.strings.intern(*state.strings, "std.null_terminated_string");
+		immutable secId = doir.core.strings.intern(*state.strings, fp.string.slice(secName));
+		immutable infer = doir.core.strings.intern(*state.strings, "_");
+		const hook = targetKind == creek.types.AttrTarget.function_ ? "creek.symbols.set_func_section" : "creek.symbols.set_data_section";
+		immutable doir.core.strings.StringId[2] secArgs = [targetRef, litName];
+		if (doir.core.builders.pushConstant(targetBlock, litName, cstrType, doir.core.components.ast.bytesConstant(secId)) == ecrs.registry.invalidEntity
+			|| doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, hook), secArgs[]) == ecrs.registry.invalidEntity)
+			return creek.emit_state.failEmit(state, "out of memory emitting `gnu::section`");
+	}
+	return emitStringAttr(state, argsSlice, targetRef, targetForm, "creek.attr.gnu_section");
 }
 
 private bool emitGnuInitPrioAttr(ref creek.emit_state.EmitState state, bool isConstructor, const(char)[] argsSlice, bool hasArgs, creek.types.AttrTarget targetKind, doir.core.strings.StringId targetRef, AttrTargetForm targetForm) @trusted {
@@ -1260,15 +1576,15 @@ private bool emitGnuInitPrioAttr(ref creek.emit_state.EmitState state, bool isCo
 		return creek.emit_state.failEmit(state, "out of memory emitting constructor/destructor attribute");
 	if (targetKind == creek.types.AttrTarget.function_ && targetForm == AttrTargetForm.declarationRef) {
 		immutable hostPrio = creek.emit_state.freshName(state, "_c_hprio_");
-		immutable ci32 = doir.core.strings.intern(*state.strings, "compiler.i32");
+		immutable prioType = doir.core.strings.intern(*state.strings, "std.i32");
 		immutable prioVal = isConstructor ? cast(ulong) priority : cast(ulong) priority;
 		immutable constVal = isConstructor
 			? doir.core.components.ast.integerConstant(prioVal)
 			: doir.core.components.ast.negativeIntegerConstant(prioVal);
-		if (doir.core.builders.pushConstant(targetBlock, hostPrio, ci32, constVal) != ecrs.registry.invalidEntity) {
+		if (doir.core.builders.pushConstant(targetBlock, hostPrio, prioType, constVal) != ecrs.registry.invalidEntity) {
 			immutable infer = doir.core.strings.intern(*state.strings, "_");
 			immutable doir.core.strings.StringId[2] initArgs = [targetRef, hostPrio];
-			cast(void) doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.functions.set_initialization_priority"), initArgs[]);
+			cast(void) doir.core.builders.pushCall(targetBlock, doir.core.strings.unnamed, infer, doir.core.strings.intern(*state.strings, "std.symbols.set_initialization_priority"), initArgs[]);
 		}
 	}
 	return emitEcrsSet(state, targetBlock, targetRef, targetForm, attrDoir, valName);
@@ -1425,6 +1741,88 @@ private void collectArgExprs(ref const creek.emit_state.EmitState state, ecrs.re
 	}
 	foreach (child; parse.cst.childrenOf(*state.store, node))
 		collectArgExprs(state, child, output, depth + 1);
+}
+
+/// Returns true when `attrs` contains a C23 `[[noreturn]]`, `[[_Noreturn]]`, or GNU `[[gnu::noreturn]]` attribute.
+package bool hasNoreturnAttr(const(RawAttribute)[] attrs) @safe {
+	foreach (ref item; attrs) {
+		const token = stripLeadingColons(fp.string.slice(item.token));
+		const bare = stripDoubleUnderscores(token);
+		if (bare == "noreturn" || bare == "_Noreturn") return true;
+		if (fp.string.startsWith(token, "gnu::")) {
+			const gnuLeaf = stripDoubleUnderscores(token[5 .. $]);
+			if (gnuLeaf == "noreturn") return true;
+		}
+	}
+	return false;
+}
+
+/// Returns true when `attrs` contains a GNU `[[gnu::alias(...)]]` attribute.
+package bool hasGnuAliasAttr(const(RawAttribute)[] attrs) @safe {
+	foreach (ref item; attrs) {
+		const token = stripLeadingColons(fp.string.slice(item.token));
+		if (fp.string.startsWith(token, "gnu::") && stripDoubleUnderscores(token[5 .. $]) == "alias")
+			return true;
+		if (stripDoubleUnderscores(token) == "alias")
+			return true;
+	}
+	return false;
+}
+
+/// Returns true when `attrs` contains a C23 `[[nodiscard]]` or GNU `[[gnu::warn_unused_result]]` attribute.
+package bool hasNodiscardAttr(const(RawAttribute)[] attrs) @safe {
+	foreach (ref item; attrs) {
+		const token = stripLeadingColons(fp.string.slice(item.token));
+		const bare = stripDoubleUnderscores(token);
+		if (bare == "nodiscard") return true;
+		if (fp.string.startsWith(token, "gnu::") && stripDoubleUnderscores(token[5 .. $]) == "warn_unused_result")
+			return true;
+	}
+	return false;
+}
+
+/// Returns true when `attrs` contains a C23 `[[deprecated]]` or GNU `[[gnu::deprecated]]` attribute.
+package bool hasDeprecatedAttr(const(RawAttribute)[] attrs) @safe {
+	foreach (ref item; attrs) {
+		const token = stripLeadingColons(fp.string.slice(item.token));
+		const bare = stripDoubleUnderscores(token);
+		if (bare == "deprecated") return true;
+		if (fp.string.startsWith(token, "gnu::") && stripDoubleUnderscores(token[5 .. $]) == "deprecated")
+			return true;
+	}
+	return false;
+}
+
+/// Returns true when `attrs` contains `[[maybe_unused]]` or `[[gnu::unused]]`.
+package bool hasMaybeUnusedAttr(const(RawAttribute)[] attrs) @safe {
+	foreach (ref item; attrs) {
+		const token = stripLeadingColons(fp.string.slice(item.token));
+		const bare = stripDoubleUnderscores(token);
+		if (bare == "maybe_unused") return true;
+		if (fp.string.startsWith(token, "gnu::") && stripDoubleUnderscores(token[5 .. $]) == "unused")
+			return true;
+	}
+	return false;
+}
+
+/// Returns true when `attrs` contains `[[gnu::always_inline]]`.
+package bool hasAlwaysInlineAttr(const(RawAttribute)[] attrs) @safe {
+	foreach (ref item; attrs) {
+		const token = stripLeadingColons(fp.string.slice(item.token));
+		if (fp.string.startsWith(token, "gnu::") && stripDoubleUnderscores(token[5 .. $]) == "always_inline")
+			return true;
+	}
+	return false;
+}
+
+/// Returns true when `attrs` contains `[[gnu::noinline]]`.
+package bool hasNoinlineAttr(const(RawAttribute)[] attrs) @safe {
+	foreach (ref item; attrs) {
+		const token = stripLeadingColons(fp.string.slice(item.token));
+		if (fp.string.startsWith(token, "gnu::") && stripDoubleUnderscores(token[5 .. $]) == "noinline")
+			return true;
+	}
+	return false;
 }
 
 private bool isStandardC23AttrName(const(char)[] name) @safe {

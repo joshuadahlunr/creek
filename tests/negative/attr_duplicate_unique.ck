@@ -1,11 +1,11 @@
 // error: duplicate attribute
 namespace my {
 	[[creek::attribute(creek::target::type)]]
-	struct serializable {}
+	struct serializable {};
 }
 
 [[my::serializable]]
 [[my::serializable]]
-struct Dup {}
+struct Dup {};
 
-int main(void) { 0 }
+int main(void) { return 0; }

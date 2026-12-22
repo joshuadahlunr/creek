@@ -1,0 +1,17 @@
+#ifndef USING_DEFS_HK
+#define USING_DEFS_HK
+
+struct HdrPos {
+	constexpr int AXES = 2;
+	constexpr type Coord = int;
+	int x;
+	int y;
+	void shift(Self *self, int dx, int dy);
+};
+
+struct HdrActor {
+	using HdrPos pos;
+	int hp;
+};
+
+#endif

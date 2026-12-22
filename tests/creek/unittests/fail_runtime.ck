@@ -3,5 +3,5 @@ unittest "passing" {
 }
 
 unittest "failing" {
-	creek::expect_equal(2 + 2, 5);
+	creek::expect(2 + 2 == 5);
 }

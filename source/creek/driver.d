@@ -2,7 +2,9 @@
 module creek.driver;
 
 static import creek.components.source;
+static import creek.comptime_eval;
 static import creek.emit_interop;
+static import creek.emit_overload;
 static import creek.emit_state;
 static import creek.emit_stmt;
 static import creek.headers;
@@ -21,6 +23,7 @@ static import doir.core.jit;
 static import doir.core.jit_native;
 static import doir.core.positions;
 static import doir.core.strings;
+static import doir.engine.locations;
 static import doir.module_cache;
 static import doir.query;
 static import doir.source;
@@ -55,6 +58,8 @@ enum ActionKind : ubyte {
 	compileExecutable,
 	/// Emit a relocatable ELF `.o` object file directly through DOIR (`-c`).
 	compileObject,
+	/// Emit a dynamic shared ELF `.so` library directly through DOIR (`-shared`).
+	compileShared,
 	/// Run Phases 1–4 preprocessing only (`-E`).
 	preprocessOnly,
 	/// Preprocess and syntax-check with `libparse` without lowering (`--syntax`).
@@ -75,6 +80,19 @@ enum HeaderModulePolicy : ubyte {
 	disabled,
 }
 
+/// Compiler warning controls configured via `-Wall`, `-Werror`, `-W*`, and `-Wno-*` CLI flags.
+struct WarningFlags {
+	bool wError = false; /// Treat any emitted compiler warning as a fatal error (`-Werror`).
+	bool wAll = false; /// Enable broad standard warnings (`-Wall`).
+	bool wConversion = false; /// Warn on implicit narrowing / signedness-changing arithmetic conversions (`-Wconversion`).
+	bool wSignCompare = false; /// Warn on mixed signed/unsigned integer comparisons (`-Wsign-compare`).
+	bool wSuggestConst = false; /// Opt-in warning when a non-`const` member receiver/parameter is never mutated (`-Wsuggest-const`).
+	bool wNodiscard = true; /// Warn when discarding the return value of a `[[nodiscard]]` call (`-Wno-unused-result` disables).
+	bool wDeprecated = true; /// Warn when referencing a `[[deprecated]]` declaration (`-Wno-deprecated-declarations` disables).
+	bool wRaii = true; /// Warn when a `[[creek::cxx::destructor]]` local exits scope without cleanup (`-Wno-raii` disables).
+	bool wErrnoInDefer = true; /// Warn when a `defer` body reads `errno` that earlier cleanup may have overwritten (`CK-ErrnoDefer`; `-Wno-errno-in-defer` disables).
+}
+
 /// Configuration for one Creek compilation unit.
 struct CompileOptions {
 	const(char)[] sourcePath; /// Display and include-resolution path for the primary source file.
@@ -82,13 +100,30 @@ struct CompileOptions {
 	const(char)[] doirPreludeDir; /// Directory holding DOIR's `builtin.doir`, `std/standard.doir`, and `reference/`.
 	const(char)[] doirModuleRoot; /// Optional `--module-root` directory for DOIR `.bin.doir` caches (empty = disabled).
 	const(char[])[] includeDirs; /// User `-I` include search directories.
+	const(char[])[] systemIncludeDirs; /// Extra `-isystem` include search directories.
+	const(char[])[] forceIncludes; /// Files force-included via `-include` before each translation unit.
 	const(char[])[] defines; /// Command-line `-D` macro definitions (`NAME` or `NAME=VALUE`).
 	const(char[])[] undefines; /// Command-line `-U` macro undefinitions.
 	const(char[])[] libraries; /// Extra `-l` dynamic libraries beyond `libc.so.6`.
+	const(char[])[] libraryDirs; /// Extra `-L` library search directories.
+	const(char[])[] linkerFlags; /// Extra `-Wl,...` flags forwarded when linking external objects/archives.
+	const(char[])[] linkObjects; /// Precompiled `.o` / `.a` / `.so` inputs linked alongside compiled sources.
+	const(char)[] depFilePath; /// Optional Make dependency output file path (`-MF`).
+	const(char)[] depTarget; /// Optional explicit Make target name (`-MT`).
+	const(char)[] targetName; /// Optional DOIR backend target (`x86_linux`, `x86_32_linux`, `c11`, `mizu`, `x86_freestanding`).
 	Dialect dialect = Dialect.strictC23; /// Active language dialect.
 	ActionKind action = ActionKind.compileExecutable; /// Compilation pipeline endpoint.
 	HeaderModulePolicy headerModules = HeaderModulePolicy.enabled; /// Opportunistic header promotion switch.
 	doir.core.comptime.ComptimeHost comptimeHost = doir.core.comptime.ComptimeHost.auto_; /// DOIR comptime evaluation host (`auto_`, `jit`, or `mizu`).
+	double comptimeTimeout = 0; /// Seconds one comptime evaluation may run (`--comptime-timeout`), or `0` to guess them from the program's size.
+	WarningFlags warnings; /// Active compiler warning toggles (`-Wall`, `-Werror`, `-Wsuggest-const`, etc.).
+	bool explicitDialect = false; /// True when `--std=*` was specified explicitly rather than inferred per file.
+	bool emitDeps = false; /// True when `-M` or `-MD` Make dependency output is requested.
+	bool depsOnly = false; /// True when `-M` requests dependency generation without compiling.
+	bool depPhony = false; /// True when `-MP` emits phony targets for included headers.
+	bool freestanding = false; /// True under `-ffreestanding` (sets `__STDC_HOSTED__=0`, omits `libc.so.6`).
+	bool pthread = false; /// True under `-pthread` (defines `_REENTRANT` and links `pthread`).
+	bool debugInfo = false; /// True under `-g` (selects DOIR `targets.x86_linux_dwarf` backend for DWARF v4 debug info).
 }
 
 /// Outcome and owned outputs of a single Creek compilation.
@@ -97,9 +132,10 @@ struct CompileResult {
 	bool ok = false; /// True when compilation succeeded with no errors.
 	fp.string.String outputText; /// Preprocessed C (`-E`) or formatted DOIR (`--emit-doir`) output; owned.
 	fp.string.String errorText; /// Human-readable diagnostic text on failure; owned.
+	fp.string.String warningText; /// Accumulated non-fatal compiler warning lines; owned.
 	size_t promotedHeaders = 0; /// Count of newly promoted header DOIR modules.
 	size_t cacheHits = 0; /// Count of promoted header module cache hits (in-memory plus on-disk).
-	size_t diskCacheHits = 0; /// Count of promoted header module hits served from on-disk `.creekhdr` files.
+	size_t diskCacheHits = 0; /// Count of promoted header module hits served from on-disk `.bin.doir` files.
 	size_t textualFallbacks = 0; /// Count of guarded headers that fell back to textual inclusion.
 }
 
@@ -141,6 +177,7 @@ Dialect dialectForPath(const(char)[] path) @safe {
 void free(ref CompileResult result) {
 	fp.string.free(result.outputText);
 	fp.string.free(result.errorText);
+	fp.string.free(result.warningText);
 	result = CompileResult.init;
 }
 
@@ -213,56 +250,106 @@ CompileResult compileSource(const(char)[] source, ref const CompileOptions optio
 	auto engine = doir.query.create(store);
 	scope(exit) doir.query.free(engine);
 	engine.strings = &strings;
+	engine.trackDependencies = false;
 
 	creek.syntax.grammar.CreekGrammar grammar;
 	scope(exit) creek.syntax.grammar.free(grammar);
 	if (!creek.syntax.grammar.loadGrammar(grammar, options.dialect))
 		return failDriver(outcome, "failed to load Creek PEG grammar");
+	creek.syntax.grammar.CreekGrammar c23Grammar;
+	scope(exit) creek.syntax.grammar.free(c23Grammar);
+	const(creek.syntax.grammar.CreekGrammar)* c23GrammarPtr = &grammar;
+	if (options.dialect == Dialect.creek) {
+		if (!creek.syntax.grammar.loadGrammar(c23Grammar, Dialect.strictC23))
+			return failDriver(outcome, "failed to load strict C23 PEG grammar");
+		c23GrammarPtr = &c23Grammar;
+	}
 
 	creek.types.TypeTable types;
 	scope(exit) creek.types.free(types);
 	if (!creek.types.initialize(types))
 		return failDriver(outcome, "out of memory initializing type table");
+	types.targetModel = targetDataModelForOptions(options);
 
 	auto rootBlock = doir.core.builders.createRoot(store);
 	auto typesBlock = doir.core.builders.createRoot(store);
 	if (rootBlock.block == ecrs.registry.invalidEntity || typesBlock.block == ecrs.registry.invalidEntity)
 		return failDriver(outcome, "out of memory creating DOIR root block");
 
-	immutable emitMode = emitModeForAction(options.action);
+	immutable emitMode = emitModeForOptions(options);
 	creek.emit_state.EmitState state;
 	scope(exit) creek.emit_state.free(state);
 	if (!creek.emit_state.initializeEmitState(state, store, strings, grammar, types, rootBlock, emitMode))
 		return failDriver(outcome, "out of memory initializing emitter state");
-	configureEmitStateForDriver(state, typesBlock, engine.positions, options);
+	if (!configureEmitStateForDriver(state, typesBlock, engine, options))
+		return failDriver(outcome, "out of memory configuring emitter state");
 
 	if (!prepareRootPrelude(state, engine, options, outcome))
 		return outcome;
 
 	creek.headers.HeaderModuleCache headerCache;
 	scope(exit) creek.headers.free(headerCache);
-	creek.preprocess.PreprocessOptions preOptions = buildPreprocessOptions(options, headerCache, store, strings, grammar, types, rootBlock, typesBlock);
+	creek.preprocess.PreprocessOptions preOptions = buildPreprocessOptions(options, headerCache, store, strings, grammar, c23GrammarPtr, types, rootBlock, typesBlock);
 	if (headerCache.store !is null)
 		state.headerCachePtr = &headerCache;
 
 	const sourcePath = options.sourcePath.length > 0 ? options.sourcePath : "<stdin>";
 	state.currentSourcePath = sourcePath;
-	auto preprocessed = creek.preprocess.preprocessSource(store, sourcePath, source, preOptions);
+	if (headerCache.store !is null && options.dialect == Dialect.creek)
+		cast(void) creek.headers.registerActiveCreekRoot(headerCache, sourcePath);
+	auto unitEnv = SingleUnitEnv(&store, &strings, &engine, &grammar, rootBlock, &preOptions, sourcePath, source);
+	return finishSingleUnitCompile(outcome, unitEnv, state, headerCache, options);
+}
+
+private struct SingleUnitEnv {
+	ecrs.context.Context* store = null;
+	doir.core.strings.Strings* strings = null;
+	doir.query.QueryEngine* engine = null;
+	const(creek.syntax.grammar.CreekGrammar)* grammar = null;
+	doir.core.builders.BlockBuilder rootBlock;
+	const(creek.preprocess.PreprocessOptions)* preOptions = null;
+	const(char)[] sourcePath;
+	const(char)[] source;
+}
+
+private CompileResult finishSingleUnitCompile(ref CompileResult outcome, ref SingleUnitEnv unitEnv, ref creek.emit_state.EmitState state, ref const creek.headers.HeaderModuleCache headerCache, ref const CompileOptions options) @trusted {
+	auto store = unitEnv.store;
+	auto strings = unitEnv.strings;
+	auto engine = unitEnv.engine;
+	const grammar = unitEnv.grammar;
+	auto rootBlock = unitEnv.rootBlock;
+	const sourcePath = unitEnv.sourcePath;
+	auto preprocessed = creek.preprocess.preprocessSource(*store, sourcePath, unitEnv.source, *unitEnv.preOptions);
 	scope(exit) creek.preprocess.free(preprocessed);
 	copyHeaderStats(outcome, headerCache);
 	if (!preprocessed.ok)
 		return failDriver(outcome, fp.string.slice(preprocessed.errorMessage));
+	state.programBytes += fp.string.size(preprocessed.output);
+	if (fp.string.size(preprocessed.warningText) > 0) {
+		if (!fp.string.concatenate(state.warningText, fp.string.slice(preprocessed.warningText)))
+			return failDriver(outcome, "out of memory buffering preprocessor warnings");
+		if (options.action == ActionKind.preprocessOnly && !fp.string.concatenate(outcome.warningText, fp.string.slice(preprocessed.warningText)))
+			return failDriver(outcome, "out of memory buffering preprocessor warnings");
+	}
+	if (options.emitDeps) {
+		if (!emitMakeDependencies(outcome, sourcePath, fp.dynarray.slice(preprocessed.includedDeps), options))
+			return outcome;
+		if (options.depsOnly) {
+			outcome.ok = true;
+			return outcome;
+		}
+	}
 
 	if (options.action == ActionKind.preprocessOnly)
 		return finishTextAction(outcome, fp.string.slice(preprocessed.output));
-	const parsed = creek.syntax.grammar.parseInto(grammar, store, fp.string.slice(preprocessed.output));
+	const parsed = creek.syntax.grammar.parseInto(*grammar, *store, fp.string.slice(preprocessed.output));
 	if (!parsed.ok)
-		return failSyntax(outcome, store, sourcePath, fp.string.slice(preprocessed.output), parsed);
+		return failSyntax(outcome, *store, preprocessed.unitEntity, sourcePath, fp.string.slice(preprocessed.output), parsed);
 	if (options.action == ActionKind.checkSyntax) {
 		outcome.ok = true;
 		return outcome;
 	}
-	return lowerAndBuild(outcome, state, engine, strings, rootBlock, sourcePath, source, preprocessed, parsed.root, options);
+	return lowerAndBuild(outcome, state, *engine, *strings, rootBlock, sourcePath, unitEnv.source, preprocessed, parsed.root, options);
 }
 
 /// Reads `filePath` from disk and compiles it according to `options`.
@@ -313,8 +400,15 @@ CompileResult compileFile(const(char)[] filePath, ref const CompileOptions optio
 /// ---
 CompileResult compileFiles(const(char[])[] filePaths, ref const CompileOptions options) @trusted {
 	CompileResult outcome;
-	if (filePaths.length == 0)
+	if (filePaths.length == 0) {
+		if (options.linkObjects.length > 0 && (options.action == ActionKind.compileExecutable || options.action == ActionKind.compileShared)) {
+			auto outOwned = defaultOutputPath(options.linkObjects[0], options.action);
+			scope(exit) fp.string.free(outOwned);
+			const outPath = options.outputPath.length > 0 ? options.outputPath : fp.string.slice(outOwned);
+			return linkWithHostCompiler(outcome, "", outPath, options);
+		}
 		return failDriver(outcome, "missing input file");
+	}
 	if (filePaths.length == 1)
 		return compileFile(filePaths[0], options);
 	if (options.action == ActionKind.compileObject)
@@ -331,27 +425,35 @@ CompileResult compileFiles(const(char[])[] filePaths, ref const CompileOptions o
 	auto engine = doir.query.create(store);
 	scope(exit) doir.query.free(engine);
 	engine.strings = &strings;
+	engine.trackDependencies = false;
 
-	creek.syntax.grammar.CreekGrammar grammar;
-	scope(exit) creek.syntax.grammar.free(grammar);
-	if (!creek.syntax.grammar.loadGrammar(grammar, options.dialect))
-		return failDriver(outcome, "failed to load Creek PEG grammar");
+	creek.syntax.grammar.CreekGrammar creekGrammar;
+	scope(exit) creek.syntax.grammar.free(creekGrammar);
+	creek.syntax.grammar.CreekGrammar c23Grammar;
+	scope(exit) creek.syntax.grammar.free(c23Grammar);
+	if (!creek.syntax.grammar.loadGrammar(creekGrammar, Dialect.creek)
+		|| !creek.syntax.grammar.loadGrammar(c23Grammar, Dialect.strictC23))
+		return failDriver(outcome, "failed to load Creek/C23 PEG grammars");
 
 	creek.types.TypeTable types;
 	scope(exit) creek.types.free(types);
 	if (!creek.types.initialize(types))
 		return failDriver(outcome, "out of memory initializing type table");
+	types.targetModel = targetDataModelForOptions(options);
 
 	auto rootBlock = doir.core.builders.createRoot(store);
 	auto typesBlock = doir.core.builders.createRoot(store);
 	if (rootBlock.block == ecrs.registry.invalidEntity || typesBlock.block == ecrs.registry.invalidEntity)
 		return failDriver(outcome, "out of memory creating DOIR root block");
 
+	immutable emitMode = emitModeForOptions(options);
 	creek.emit_state.EmitState state;
 	scope(exit) creek.emit_state.free(state);
-	if (!creek.emit_state.initializeEmitState(state, store, strings, grammar, types, rootBlock, creek.emit_state.EmitMode.executable))
+	const initialGrammar = options.dialect == Dialect.creek ? &creekGrammar : &c23Grammar;
+	if (!creek.emit_state.initializeEmitState(state, store, strings, *initialGrammar, types, rootBlock, emitMode))
 		return failDriver(outcome, "out of memory initializing emitter state");
-	configureEmitStateForDriver(state, typesBlock, engine.positions, options);
+	if (!configureEmitStateForDriver(state, typesBlock, engine, options))
+		return failDriver(outcome, "out of memory configuring emitter state");
 	state.tuCount = filePaths.length;
 
 	if (!prepareRootPrelude(state, engine, options, outcome))
@@ -359,27 +461,62 @@ CompileResult compileFiles(const(char[])[] filePaths, ref const CompileOptions o
 
 	creek.headers.HeaderModuleCache headerCache;
 	scope(exit) creek.headers.free(headerCache);
-	creek.preprocess.PreprocessOptions preOptions = buildPreprocessOptions(options, headerCache, store, strings, grammar, types, rootBlock, typesBlock);
+	creek.preprocess.PreprocessOptions preOptions = buildPreprocessOptions(options, headerCache, store, strings, creekGrammar, &c23Grammar, types, rootBlock, typesBlock);
 	if (headerCache.store !is null)
 		state.headerCachePtr = &headerCache;
-	return compileMultipleUnits(outcome, filePaths, options, preOptions, headerCache, state, engine, strings, grammar, rootBlock);
+	auto multiEnv = MultiUnitEnv(&engine, &strings, &creekGrammar, &c23Grammar, rootBlock);
+	return compileMultipleUnits(outcome, filePaths, options, preOptions, headerCache, state, multiEnv);
 }
 
 
 // --- pipeline helpers --------------------------------------------------------
 
-private creek.emit_state.EmitMode emitModeForAction(ActionKind action) @safe {
-	if (action == ActionKind.compileObject) return creek.emit_state.EmitMode.objectFile;
-	if (action == ActionKind.emitDoirModule) return creek.emit_state.EmitMode.headerModule;
+private bool needsExternalHostLinker(ref const CompileOptions options) @safe {
+	if (options.action != ActionKind.compileExecutable && options.action != ActionKind.compileShared)
+		return false;
+	return options.linkObjects.length > 0 || options.linkerFlags.length > 0;
+}
+
+private creek.emit_state.EmitMode emitModeForOptions(ref const CompileOptions options) @safe {
+	if (options.action == ActionKind.compileObject || options.action == ActionKind.compileShared || needsExternalHostLinker(options))
+		return creek.emit_state.EmitMode.objectFile;
+	if (options.action == ActionKind.emitDoirModule) return creek.emit_state.EmitMode.headerModule;
 	return creek.emit_state.EmitMode.executable;
 }
 
-private void configureEmitStateForDriver(ref creek.emit_state.EmitState state, doir.core.builders.BlockBuilder typesBlock, ref doir.core.positions.Positions positions, ref const CompileOptions options) @trusted {
+private bool configureEmitStateForDriver(ref creek.emit_state.EmitState state, doir.core.builders.BlockBuilder typesBlock, ref doir.query.QueryEngine engine, ref const CompileOptions options) @trusted {
 	state.typesBlock = typesBlock;
-	state.positions = &positions;
+	state.positions = &engine.positions;
+	state.queryEngine = &engine;
+	state.debugInfo = options.debugInfo;
 	state.includeDirs = options.includeDirs;
 	state.includeUnittests = options.action == ActionKind.runTests;
+	state.freestanding = options.freestanding || isFreestandingTarget(options);
+	state.warnings = options.warnings;
 	configureEmitComptime(state, options);
+	foreach (dir; options.libraryDirs) {
+		const copy = fp.string.clone(dir);
+		if (copy.isNull || !fp.dynarray.pushBack(state.libraryDirs, cast(fp.string.String) copy.get)) {
+			if (!copy.isNull) { auto owned = cast(fp.string.String) copy.get; fp.string.free(owned); }
+			return false;
+		}
+	}
+	foreach (lib; options.libraries)
+		if (!appendExtraLibrarySpec(state, lib)) return false;
+	if (options.pthread && !appendExtraLibrarySpec(state, "pthread"))
+		return false;
+	return true;
+}
+
+private bool appendExtraLibrarySpec(ref creek.emit_state.EmitState state, const(char)[] lib) {
+	foreach (ref existing; fp.dynarray.slice(state.extraLibraries))
+		if (fp.string.slice(existing) == lib) return true;
+	const copy = fp.string.clone(lib);
+	if (copy.isNull || !fp.dynarray.pushBack(state.extraLibraries, cast(fp.string.String) copy.get)) {
+		if (!copy.isNull) { auto owned = cast(fp.string.String) copy.get; fp.string.free(owned); }
+		return false;
+	}
+	return true;
 }
 
 private void copyHeaderStats(ref CompileResult outcome, ref const creek.headers.HeaderModuleCache headerCache) @safe {
@@ -393,9 +530,24 @@ private struct ParsedUnit {
 	ecrs.registry.EntityId unitEntity = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId cstRoot = ecrs.registry.invalidEntity;
 	size_t sourceLength = 0;
+	Dialect dialect = Dialect.strictC23;
+	bool ndebugDefined = false;
 }
 
-private CompileResult compileMultipleUnits(ref CompileResult outcome, const(char[])[] filePaths, ref const CompileOptions options, ref const creek.preprocess.PreprocessOptions preOptions, ref creek.headers.HeaderModuleCache headerCache, ref creek.emit_state.EmitState state, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ref const creek.syntax.grammar.CreekGrammar grammar, doir.core.builders.BlockBuilder rootBlock) @trusted {
+private struct MultiUnitEnv {
+	doir.query.QueryEngine* engine = null;
+	doir.core.strings.Strings* strings = null;
+	const(creek.syntax.grammar.CreekGrammar)* creekGrammar = null;
+	const(creek.syntax.grammar.CreekGrammar)* c23Grammar = null;
+	doir.core.builders.BlockBuilder rootBlock;
+}
+
+private CompileResult compileMultipleUnits(ref CompileResult outcome, const(char[])[] filePaths, ref const CompileOptions options, ref creek.preprocess.PreprocessOptions preOptions, ref creek.headers.HeaderModuleCache headerCache, ref creek.emit_state.EmitState state, ref MultiUnitEnv unitEnv) @trusted {
+	auto engine = unitEnv.engine;
+	auto strings = unitEnv.strings;
+	const creekGrammar = unitEnv.creekGrammar;
+	const c23Grammar = unitEnv.c23Grammar;
+	auto rootBlock = unitEnv.rootBlock;
 	fp.dynarray.DynamicArray!ParsedUnit units;
 	scope(exit) fp.dynarray.free(units);
 	fp.string.String combinedPre;
@@ -413,41 +565,56 @@ private CompileResult compileMultipleUnits(ref CompileResult outcome, const(char
 		auto text = cast(fp.string.String) read.get;
 		scope(exit) fp.string.free(text);
 		totalLength += fp.string.size(text);
-		auto preprocessed = creek.preprocess.preprocessSource(*engine.store, filePath, fp.string.slice(text), preOptions);
+		immutable unitDialect = options.explicitDialect ? options.dialect : dialectForPath(filePath);
+		creek.preprocess.PreprocessOptions unitPreOpts = preOptions;
+		unitPreOpts.dialect = unitDialect;
+		const unitGrammar = unitDialect == Dialect.creek ? creekGrammar : c23Grammar;
+		if (headerCache.store !is null && unitDialect == Dialect.creek)
+			cast(void) creek.headers.registerActiveCreekRoot(headerCache, filePath);
+		auto preprocessed = creek.preprocess.preprocessSource(*engine.store, filePath, fp.string.slice(text), unitPreOpts);
 		scope(exit) creek.preprocess.free(preprocessed);
 		if (!preprocessed.ok)
 			return failDriver(outcome, fp.string.slice(preprocessed.errorMessage));
+		state.programBytes += fp.string.size(preprocessed.output);
+		if (fp.string.size(preprocessed.warningText) > 0) {
+			if (!fp.string.concatenate(state.warningText, fp.string.slice(preprocessed.warningText)))
+				return failDriver(outcome, "out of memory buffering preprocessor warnings");
+			if (options.action == ActionKind.preprocessOnly && !fp.string.concatenate(outcome.warningText, fp.string.slice(preprocessed.warningText)))
+				return failDriver(outcome, "out of memory buffering preprocessor warnings");
+		}
 		if (options.action == ActionKind.preprocessOnly) {
 			if (!fp.string.concatenate(combinedPre, fp.string.slice(preprocessed.output)))
 				return failDriver(outcome, "out of memory buffering preprocessed output");
 			continue;
 		}
-		const parsed = creek.syntax.grammar.parseInto(grammar, *engine.store, fp.string.slice(preprocessed.output));
+		const parsed = creek.syntax.grammar.parseInto(*unitGrammar, *engine.store, fp.string.slice(preprocessed.output));
 		if (!parsed.ok)
-			return failSyntax(outcome, *engine.store, filePath, fp.string.slice(preprocessed.output), parsed);
-		if (!fp.dynarray.pushBack(units, ParsedUnit(preprocessed.unitEntity, parsed.root, fp.string.size(text))))
+			return failSyntax(outcome, *engine.store, preprocessed.unitEntity, filePath, fp.string.slice(preprocessed.output), parsed);
+		if (!fp.dynarray.pushBack(units, ParsedUnit(preprocessed.unitEntity, parsed.root, fp.string.size(text), unitDialect, creek.preprocess_macro.isDefined(preprocessed.macros, "NDEBUG"))))
 			return failDriver(outcome, "out of memory recording parsed translation unit");
 	}
-	outcome.promotedHeaders = headerCache.cacheMisses;
-	outcome.cacheHits = headerCache.cacheHits;
-	outcome.diskCacheHits = headerCache.diskCacheHits;
-	outcome.textualFallbacks = headerCache.textualFallbacks;
+	copyHeaderStats(outcome, headerCache);
 	if (options.action == ActionKind.preprocessOnly)
 		return finishTextAction(outcome, fp.string.slice(combinedPre));
 	if (options.action == ActionKind.checkSyntax) {
 		outcome.ok = true;
 		return outcome;
 	}
-	return lowerMultipleUnits(outcome, filePaths, fp.dynarray.slice(units), totalLength, state, engine, strings, rootBlock, options);
+	return lowerMultipleUnits(outcome, filePaths, fp.dynarray.slice(units), totalLength, state, *engine, *strings, *creekGrammar, *c23Grammar, rootBlock, options);
 }
 
-private CompileResult lowerMultipleUnits(ref CompileResult outcome, const(char[])[] filePaths, const(ParsedUnit)[] units, size_t totalLength, ref creek.emit_state.EmitState state, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, doir.core.builders.BlockBuilder rootBlock, ref const CompileOptions options) @trusted {
-	foreach (ref unit; units)
+private CompileResult lowerMultipleUnits(ref CompileResult outcome, const(char[])[] filePaths, const(ParsedUnit)[] units, size_t totalLength, ref creek.emit_state.EmitState state, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ref const creek.syntax.grammar.CreekGrammar creekGrammar, ref const creek.syntax.grammar.CreekGrammar c23Grammar, doir.core.builders.BlockBuilder rootBlock, ref const CompileOptions options) @trusted {
+	foreach (ref unit; units) {
+		state.grammar = unit.dialect == Dialect.creek ? &creekGrammar : &c23Grammar;
 		if (!creek.emit_stmt.collectUnitDefinedSymbols(state, unit.cstRoot))
 			return failDriver(outcome, fp.string.slice(state.errorMessage));
+	}
 
 	foreach (index, ref unit; units) {
+		state.grammar = unit.dialect == Dialect.creek ? &creekGrammar : &c23Grammar;
 		state.currentSourcePath = filePaths[index];
+		state.currentUnitEntity = unit.unitEntity;
+		state.ndebugDefined = unit.ndebugDefined;
 		if (!creek.emit_state.resetUnitScope(state, index))
 			return failDriver(outcome, "out of memory resetting translation unit scope");
 		if (!creek.headers.importPromotedHeadersForUnit(state, unit.unitEntity))
@@ -455,55 +622,74 @@ private CompileResult lowerMultipleUnits(ref CompileResult outcome, const(char[]
 		if (!creek.emit_stmt.emitTranslationUnit(state, unit.cstRoot))
 			return failDriver(outcome, fp.string.size(state.errorMessage) > 0 ? fp.string.slice(state.errorMessage) : "lowering failed");
 	}
-	if (options.action == ActionKind.compileExecutable || (options.action == ActionKind.emitDoir && state.sawMain)) {
+	immutable isFreestandingMode = options.freestanding || isFreestandingTarget(options);
+	immutable emitEntry = !needsExternalHostLinker(options)
+		&& ((options.action == ActionKind.compileExecutable && (!isFreestandingMode || state.sawMain))
+			|| (options.action == ActionKind.emitDoir && state.sawMain));
+	if (emitEntry) {
 		if (!creek.emit_stmt.emitProgramEntry(state))
 			return failDriver(outcome, fp.string.slice(state.errorMessage));
 	}
+	if (!creek.emit_overload.materializePendingOverloadExterns(state))
+		return failDriver(outcome, fp.string.slice(state.errorMessage));
+	if (!creek.emit_interop.materializeDefaultPanicHandlerIfNeeded(state))
+		return failDriver(outcome, fp.string.slice(state.errorMessage));
 	if (!creek.emit_state.spliceTypesIntoRoot(*engine.store, rootBlock.block, state.typesBlock.block))
 		return failDriver(outcome, "out of memory ordering DOIR type declarations");
 	if (!creek.emit_state.assignTreePositions(*engine.store, engine.positions, rootBlock.block, totalLength))
 		return failDriver(outcome, "out of memory assigning DOIR lexical positions");
 
+	if (fp.string.size(state.warningText) > 0)
+		cast(void) fp.string.concatenate(outcome.warningText, fp.string.slice(state.warningText));
+	if (options.warnings.wError && fp.string.size(outcome.warningText) > 0)
+		return failDriver(outcome, "warnings treated as errors (-Werror)");
 	if (options.action == ActionKind.emitDoir) {
 		if (!creek.emit_interop.printDoirTree(*engine.store, strings, rootBlock.block, outcome.outputText))
 			return failDriver(outcome, "out of memory formatting DOIR output");
 		outcome.ok = true;
 		return outcome;
 	}
+	auto sharedBuild = creek.comptime_eval.sharedBaseBuild(state);
 	if (options.action == ActionKind.runTests)
-		return executeDoirUnittests(outcome, engine, strings, rootBlock.block, fp.dynarray.slice(state.unittests), filePaths[0], "", options);
-	return runDoirCodegen(outcome, engine, strings, rootBlock.block, filePaths[0], "", options);
+		return executeDoirUnittests(outcome, engine, strings, rootBlock.block, fp.dynarray.slice(state.unittests), filePaths[0], "", options, comptimeSettings(state), sharedBuild);
+	return runDoirCodegen(outcome, engine, strings, rootBlock.block, filePaths[0], "", options, comptimeSettings(state), sharedBuild, emitEntry);
 }
 
 private bool prepareRootPrelude(ref creek.emit_state.EmitState state, ref doir.query.QueryEngine engine, ref const CompileOptions options, ref CompileResult outcome) {
-	if (options.action == ActionKind.preprocessOnly || options.action == ActionKind.checkSyntax)
+	if (options.action == ActionKind.preprocessOnly || options.action == ActionKind.checkSyntax || options.depsOnly)
 		return true;
 	if (!creek.emit_state.mountCreekLibrary(state, engine.positions)) {
 		cast(void) failDriver(outcome, fp.string.slice(state.errorMessage));
 		return false;
 	}
-	if (state.mode == creek.emit_state.EmitMode.executable && !creek.emit_state.ensureLibcLibrary(state)) {
-		cast(void) failDriver(outcome, fp.string.slice(state.errorMessage));
-		return false;
+	if (state.mode == creek.emit_state.EmitMode.executable && !options.freestanding && !isFreestandingTarget(options)) {
+		if (!creek.emit_state.ensureLibcLibrary(state) || !creek.emit_state.ensureExtraLibraries(state)) {
+			cast(void) failDriver(outcome, fp.string.slice(state.errorMessage));
+			return false;
+		}
 	}
 	return true;
 }
 
-private creek.preprocess.PreprocessOptions buildPreprocessOptions(ref const CompileOptions options, ref creek.headers.HeaderModuleCache cache, ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref const creek.syntax.grammar.CreekGrammar grammar, ref creek.types.TypeTable types, doir.core.builders.BlockBuilder rootBlock, doir.core.builders.BlockBuilder typesBlock) {
+private creek.preprocess.PreprocessOptions buildPreprocessOptions(ref const CompileOptions options, ref creek.headers.HeaderModuleCache cache, ref ecrs.context.Context store, ref doir.core.strings.Strings strings, ref const creek.syntax.grammar.CreekGrammar grammar, const(creek.syntax.grammar.CreekGrammar)* c23Grammar, ref creek.types.TypeTable types, doir.core.builders.BlockBuilder rootBlock, doir.core.builders.BlockBuilder typesBlock) {
 	creek.preprocess.PreprocessOptions preOptions;
 	preOptions.includeDirs = options.includeDirs;
+	preOptions.systemIncludeDirs = options.systemIncludeDirs;
+	preOptions.forceIncludes = options.forceIncludes;
 	preOptions.defines = options.defines;
 	preOptions.undefines = options.undefines;
 	preOptions.dialect = options.dialect;
+	preOptions.targetModel = targetDataModelForOptions(options);
+	preOptions.freestanding = options.freestanding;
+	preOptions.pthread = options.pthread;
 	if (options.action == ActionKind.emitDoirModule)
 		preOptions.tracking = creek.preprocess_macro.QueryTracking.recordExternal;
-	immutable needsDoir = options.action != ActionKind.preprocessOnly && options.action != ActionKind.checkSyntax;
+	immutable needsDoir = options.action != ActionKind.preprocessOnly && options.action != ActionKind.checkSyntax && !options.depsOnly;
 	if (needsDoir && options.headerModules == HeaderModulePolicy.enabled) {
 		creek.headers.initializeCache(cache, store, strings, grammar, types, rootBlock);
+		cache.c23Grammar = c23Grammar;
 		cache.typesBlock = typesBlock;
-		cache.targetMode = options.action == ActionKind.compileObject
-			? creek.emit_state.EmitMode.objectFile
-			: creek.emit_state.EmitMode.executable;
+		cache.targetMode = emitModeForOptions(options);
 		if (options.doirModuleRoot.length > 0)
 			cast(void) creek.headers.setDiskCacheRoot(cache, options.doirModuleRoot);
 		preOptions.promoteHook = creek.headers.makePromoteHook(cache);
@@ -512,38 +698,74 @@ private creek.preprocess.PreprocessOptions buildPreprocessOptions(ref const Comp
 }
 
 private CompileResult lowerAndBuild(ref CompileResult outcome, ref creek.emit_state.EmitState state, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, doir.core.builders.BlockBuilder rootBlock, const(char)[] sourcePath, const(char)[] source, ref creek.preprocess.PreprocessResult preprocessed, ecrs.registry.EntityId cstRoot, ref const CompileOptions options) @trusted {
+	state.currentUnitEntity = preprocessed.unitEntity;
+	state.ndebugDefined = creek.preprocess_macro.isDefined(preprocessed.macros, "NDEBUG");
+	if (!creek.emit_stmt.collectUnitDefinedSymbols(state, cstRoot))
+		return failDriver(outcome, fp.string.slice(state.errorMessage));
 	if (!creek.headers.importPromotedHeadersForUnit(state, preprocessed.unitEntity))
 		return failDriver(outcome, "failed importing promoted header modules");
 	if (!creek.emit_stmt.emitTranslationUnit(state, cstRoot))
 		return failDriver(outcome, fp.string.size(state.errorMessage) > 0 ? fp.string.slice(state.errorMessage) : "lowering failed");
+	if (!creek.emit_overload.materializePendingOverloadExterns(state))
+		return failDriver(outcome, fp.string.slice(state.errorMessage));
+	if (!creek.emit_interop.materializeDefaultPanicHandlerIfNeeded(state))
+		return failDriver(outcome, fp.string.slice(state.errorMessage));
+	immutable isFreestandingMode = options.freestanding || isFreestandingTarget(options);
+	bool emittedEntry = false;
 	if (options.action == ActionKind.emitDoirModule) {
 		if (!creek.emit_interop.exportStandaloneModuleDecls(state))
 			return failDriver(outcome, fp.string.slice(state.errorMessage));
 		cast(void) creek.headers.promoteStandaloneModuleMacros(state, preprocessed.macros, rootBlock, sourcePath);
-	} else if (options.action == ActionKind.compileExecutable) {
+	} else if (!needsExternalHostLinker(options) && options.action == ActionKind.compileExecutable && (!isFreestandingMode || state.sawMain)) {
 		if (!creek.emit_stmt.emitProgramEntry(state))
 			return failDriver(outcome, fp.string.slice(state.errorMessage));
-	} else if (options.action == ActionKind.emitDoir && state.sawMain) {
+		emittedEntry = true;
+	} else if (!needsExternalHostLinker(options) && options.action == ActionKind.emitDoir && state.sawMain) {
 		if (!creek.emit_stmt.emitProgramEntry(state))
 			return failDriver(outcome, fp.string.slice(state.errorMessage));
+		emittedEntry = true;
 	}
 	if (!creek.emit_state.spliceTypesIntoRoot(*engine.store, rootBlock.block, state.typesBlock.block))
 		return failDriver(outcome, "out of memory ordering DOIR type declarations");
 	if (!creek.emit_state.assignTreePositions(*engine.store, engine.positions, rootBlock.block, source.length))
 		return failDriver(outcome, "out of memory assigning DOIR lexical positions");
 
+	if (fp.string.size(state.warningText) > 0)
+		cast(void) fp.string.concatenate(outcome.warningText, fp.string.slice(state.warningText));
+	if (options.warnings.wError && fp.string.size(outcome.warningText) > 0)
+		return failDriver(outcome, "warnings treated as errors (-Werror)");
 	if (options.action == ActionKind.emitDoir || options.action == ActionKind.emitDoirModule) {
 		if (!creek.emit_interop.printDoirTree(*engine.store, strings, rootBlock.block, outcome.outputText))
 			return failDriver(outcome, "out of memory formatting DOIR output");
 		outcome.ok = true;
 		return outcome;
 	}
+	auto sharedBuild = creek.comptime_eval.sharedBaseBuild(state);
 	if (options.action == ActionKind.runTests)
-		return executeDoirUnittests(outcome, engine, strings, rootBlock.block, fp.dynarray.slice(state.unittests), sourcePath, source, options);
-	return runDoirCodegen(outcome, engine, strings, rootBlock.block, sourcePath, source, options);
+		return executeDoirUnittests(outcome, engine, strings, rootBlock.block, fp.dynarray.slice(state.unittests), sourcePath, source, options, comptimeSettings(state), sharedBuild);
+	return runDoirCodegen(outcome, engine, strings, rootBlock.block, sourcePath, source, options, comptimeSettings(state), sharedBuild, emittedEntry);
 }
 
-private CompileResult runDoirCodegen(ref CompileResult outcome, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId rootEntity, const(char)[] sourcePath, const(char)[] source, ref const CompileOptions options) @trusted {
+// The comptime settings every DOIR build of one compile takes: host, time limit, and the program size an unset limit is guessed from.
+private struct ComptimeSettings {
+	doir.core.comptime.ComptimeHost host; /// Which comptime engine runs evaluations.
+	double timeout; /// Seconds one evaluation may run, or `0` to guess them from `programBytes`.
+	size_t programBytes; /// Bytes of preprocessed source and embedded stdlib lowered in this compile.
+}
+
+// Collects the comptime settings `state` was configured with.
+private ComptimeSettings comptimeSettings(ref const creek.emit_state.EmitState state) {
+	return ComptimeSettings(state.comptimeHost, state.comptimeTimeout, state.programBytes);
+}
+
+// Copies `settings` onto `build`'s comptime host; call it after the build is opened, which resets the program size.
+private void applyComptimeSettings(ref doir.build.Build build, ComptimeSettings settings) {
+	build.comptime.host = settings.host;
+	build.comptime.timeout = settings.timeout;
+	build.comptime.programBytes = settings.programBytes;
+}
+
+private CompileResult runDoirCodegen(ref CompileResult outcome, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId rootEntity, const(char)[] sourcePath, const(char)[] source, ref const CompileOptions options, ComptimeSettings comptime, doir.build.Build* sharedBuild, bool hasProgramEntry) @trusted {
 	immutable subjectFile = attachSubjectFile(engine, strings, rootEntity, sourcePath, source);
 	if (subjectFile == ecrs.registry.invalidEntity)
 		return failDriver(outcome, "out of memory registering DOIR subject file");
@@ -565,60 +787,228 @@ private CompileResult runDoirCodegen(ref CompileResult outcome, ref doir.query.Q
 		defaultOut = defaultOutputPath(sourcePath, options.action);
 		outPath = fp.string.slice(defaultOut);
 	}
-	return executeDoirBuild(outcome, engine, strings, subjectFile, preludeDir, options.doirModuleRoot, outPath, options.action, options.comptimeHost);
+	immutable isFs = options.freestanding || isFreestandingTarget(options);
+	if (needsExternalHostLinker(options)) {
+		fp.string.String tmpObjPath;
+		scope(exit) fp.string.free(tmpObjPath);
+		if (!fp.string.append(tmpObjPath, outPath, ".creek_tmp.o"))
+			return failDriver(outcome, "out of memory creating temporary object path");
+		const tmpSlice = fp.string.slice(tmpObjPath);
+		auto objOut = executeDoirBuild(outcome, engine, strings, subjectFile, preludeDir, options.doirModuleRoot, tmpSlice, ActionKind.compileObject, comptime, isFs, options.debugInfo, resolvedTargetName(options), sharedBuild, false);
+		if (!objOut.ok) return objOut;
+		scope(exit) cast(void) fp.io.removeFile(tmpSlice);
+		return linkWithHostCompiler(outcome, tmpSlice, outPath, options);
+	}
+	return executeDoirBuild(outcome, engine, strings, subjectFile, preludeDir, options.doirModuleRoot, outPath, options.action, comptime, isFs, options.debugInfo, resolvedTargetName(options), sharedBuild, hasProgramEntry);
+}
+
+private creek.types.TargetDataModel targetDataModelForOptions(ref const CompileOptions options) @safe {
+	if (options.targetName == "x86_32_linux" || options.targetName == "targets.x86_32_linux")
+		return creek.types.TargetDataModel.ilp32;
+	if (options.targetName == "mizu" || options.targetName == "targets.mizu")
+		return creek.types.TargetDataModel.lp64DoubleLdouble;
+	return creek.types.TargetDataModel.lp64;
+}
+
+private bool isFreestandingTarget(ref const CompileOptions options) @safe {
+	return options.targetName == "mizu" || options.targetName == "targets.mizu"
+		|| options.targetName == "x86_freestanding" || options.targetName == "targets.x86_freestanding";
+}
+
+private const(char)[] resolvedTargetName(ref const CompileOptions options) @safe {
+	if (options.targetName.length > 0) {
+		if (fp.string.startsWith(options.targetName, "targets.")) return options.targetName;
+		if (options.targetName == "x86_linux") return "targets.x86_linux";
+		if (options.targetName == "x86_linux_dwarf") return "targets.x86_linux_dwarf";
+		if (options.targetName == "x86_32_linux") return "targets.x86_32_linux";
+		if (options.targetName == "x86_freestanding") return "targets.x86_freestanding";
+		if (options.targetName == "c11") return "targets.c11";
+		if (options.targetName == "mizu") return "targets.mizu";
+	}
+	if (options.freestanding) return "targets.x86_freestanding";
+	return options.debugInfo ? "targets.x86_linux_dwarf" : "targets.x86_linux";
 }
 
 private void configureEmitComptime(ref creek.emit_state.EmitState state, ref const CompileOptions options) {
 	state.comptimeHost = options.comptimeHost;
-	if (options.doirPreludeDir.length > 0)
+	state.comptimeTimeout = options.comptimeTimeout;
+	if (options.doirPreludeDir.length > 0) {
 		cast(void) fp.string.concatenate(state.preludeDir, options.doirPreludeDir);
+	} else {
+		auto discovered = discoverDoirPrelude(null, null);
+		scope(exit) fp.string.free(discovered);
+		if (fp.string.size(discovered) > 0)
+			cast(void) fp.string.concatenate(state.preludeDir, fp.string.slice(discovered));
+	}
 	if (options.doirModuleRoot.length > 0)
 		cast(void) fp.string.concatenate(state.moduleRoot, options.doirModuleRoot);
+	cast(void) fp.string.concatenate(state.targetName, resolvedTargetName(options));
 }
 
-private CompileResult executeDoirBuild(ref CompileResult outcome, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId subjectFile, const(char)[] preludeDir, const(char)[] moduleRoot, const(char)[] outputPath, ActionKind action, doir.core.comptime.ComptimeHost comptimeHost) @trusted {
-	doir.build.Build build;
-	scope(exit) doir.build.free(build);
-	build.comptime.host = comptimeHost;
+private CompileResult executeDoirBuild(ref CompileResult outcome, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId subjectFile, const(char)[] preludeDir, const(char)[] moduleRoot, const(char)[] outputPath, ActionKind action, ComptimeSettings comptime, bool freestanding, bool debugInfo, const(char)[] explicitTarget, doir.build.Build* sharedBuild, bool hasProgramEntry) @trusted {
+	doir.build.Build localBuild;
+	scope(exit) if (sharedBuild is null) doir.build.free(localBuild);
+	auto build = sharedBuild !is null ? sharedBuild : &localBuild;
+	build.comptime.host = comptime.host;
 
 	auto normalizedPrelude = ensureTrailingSlash(preludeDir);
 	scope(exit) fp.string.free(normalizedPrelude);
 	const outputDirectory = splitOutputDirectory(outputPath);
 	const outputLeaf = splitOutputLeaf(outputPath);
 
-	const targetCopy = fp.string.clone("targets.x86_linux");
 	const outCopy = fp.string.clone(outputLeaf);
-	if (fp.string.size(normalizedPrelude) == 0 || targetCopy.isNull || outCopy.isNull) {
-		if (!targetCopy.isNull) { auto owned = cast(fp.string.String) targetCopy.get; fp.string.free(owned); }
+	if (fp.string.size(normalizedPrelude) == 0 || outCopy.isNull) {
 		if (!outCopy.isNull) { auto owned = cast(fp.string.String) outCopy.get; fp.string.free(owned); }
 		return failDriver(outcome, "out of memory configuring DOIR build");
 	}
-	build.explicitTargetName = cast(fp.string.String) targetCopy.get;
+	fp.string.free(build.emission.outputPathOverride);
 	build.emission.outputPathOverride = cast(fp.string.String) outCopy.get;
-	build.emitAsLibrary = action == ActionKind.compileObject;
+	build.emitAsLibrary = action == ActionKind.compileObject || action == ActionKind.compileShared || (freestanding && !hasProgramEntry);
 	build.emission.outputKind = action == ActionKind.compileObject
 		? doir.core.emission.OutputKind.objectFile
-		: doir.core.emission.OutputKind.pieExecutable;
+		: (action == ActionKind.compileShared
+			? doir.core.emission.OutputKind.sharedLibrary
+			: doir.core.emission.OutputKind.pieExecutable);
 
-	const prelude = doir.build.Prelude(fp.string.slice(normalizedPrelude), moduleRoot, null, null);
-	if (!doir.build.openCommitted(build, engine, strings, prelude, subjectFile, doir.build.Role.program))
-		return failDriver(outcome, "out of memory opening DOIR build");
-	build.semantics.evaluation.requireEntryTerminator = action == ActionKind.compileExecutable;
+	if (sharedBuild !is null) {
+		if (!doir.build.bindSharedBaseSubject(*build, subjectFile, doir.build.Role.program))
+			return failDriver(outcome, "out of memory binding DOIR subject to shared base");
+	} else {
+		const targetCopy = fp.string.clone(explicitTarget.length > 0 ? explicitTarget : (debugInfo ? "targets.x86_linux_dwarf" : "targets.x86_linux"));
+		if (targetCopy.isNull) return failDriver(outcome, "out of memory configuring DOIR target");
+		build.explicitTargetName = cast(fp.string.String) targetCopy.get;
+		const prelude = doir.build.Prelude(fp.string.slice(normalizedPrelude), moduleRoot, null, null);
+		if (!doir.build.openCommitted(*build, engine, strings, prelude, subjectFile, doir.build.Role.program))
+			return failDriver(outcome, "out of memory opening DOIR build");
+	}
+	applyComptimeSettings(*build, comptime);
+	build.semantics.evaluation.requireEntryTerminator = action == ActionKind.compileExecutable && hasProgramEntry;
 
-	immutable status = doir.build.evaluate(build);
+	immutable status = doir.build.evaluate(*build);
 	if (status != doir.build.Outcome.built)
-		return failDoirDiagnostics(outcome, build, status);
+		return failDoirDiagnostics(outcome, *build, status);
 
-	immutable written = doir.build.writeArtifacts(build, outputDirectory);
+	immutable written = doir.build.writeArtifacts(*build, outputDirectory);
 	if (written.failed != fp.pointer.notFound || written.files == 0)
-		return failDriver(outcome, "failed writing compiled ELF artifact");
-	if (action == ActionKind.compileExecutable)
+		return failDriver(outcome, "failed writing compiled artifact");
+	immutable isNonExecFormat = explicitTarget == "targets.c11" || explicitTarget == "targets.mizu";
+	if (!isNonExecFormat && (action == ActionKind.compileExecutable || action == ActionKind.compileShared))
 		cast(void) fp.io.setFilePermissions(outputPath, 0x1ED);
 	outcome.ok = true;
 	return outcome;
 }
 
-private CompileResult executeDoirUnittests(ref CompileResult outcome, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId rootEntity, const(creek.emit_state.UnittestRecord)[] tests, const(char)[] sourcePath, const(char)[] source, ref const CompileOptions options) @trusted {
+private CompileResult linkWithHostCompiler(ref CompileResult outcome, const(char)[] objectPath, const(char)[] outputPath, ref const CompileOptions options) @trusted {
+	fp.dynarray.DynamicArray!(fp.string.String) ownedArgs;
+	scope(exit) {
+		foreach (ref item; fp.dynarray.slice(ownedArgs)) fp.string.free(item);
+		fp.dynarray.free(ownedArgs);
+	}
+	fp.dynarray.DynamicArray!(const(char)[]) argv;
+	scope(exit) fp.dynarray.free(argv);
+	if (!fp.dynarray.pushBack(argv, cast(const(char)[]) "cc"))
+		return failDriver(outcome, "out of memory building linker command");
+	if (options.action == ActionKind.compileShared && !fp.dynarray.pushBack(argv, cast(const(char)[]) "-shared"))
+		return failDriver(outcome, "out of memory building linker command");
+	if (options.pthread && !fp.dynarray.pushBack(argv, cast(const(char)[]) "-pthread"))
+		return failDriver(outcome, "out of memory building linker command");
+	if (options.freestanding && !fp.dynarray.pushBack(argv, cast(const(char)[]) "-nostdlib"))
+		return failDriver(outcome, "out of memory building linker command");
+	if (objectPath.length > 0 && !fp.dynarray.pushBack(argv, objectPath))
+		return failDriver(outcome, "out of memory building linker command");
+	foreach (objectFile; options.linkObjects)
+		if (!fp.dynarray.pushBack(argv, objectFile)) return failDriver(outcome, "out of memory building linker command");
+	foreach (dir; options.libraryDirs) {
+		if (!pushPrefixedLinkerArg(ownedArgs, argv, "-L", dir))
+			return failDriver(outcome, "out of memory building linker command");
+	}
+	foreach (flag; options.linkerFlags)
+		if (!fp.dynarray.pushBack(argv, flag)) return failDriver(outcome, "out of memory building linker command");
+	foreach (lib; options.libraries) {
+		if (!pushPrefixedLinkerArg(ownedArgs, argv, "-l", lib))
+			return failDriver(outcome, "out of memory building linker command");
+	}
+	if (!fp.dynarray.pushBack(argv, cast(const(char)[]) "-o") || !fp.dynarray.pushBack(argv, outputPath))
+		return failDriver(outcome, "out of memory building linker command");
+
+	static immutable string[3] linkers = ["cc", "gcc", "clang"];
+	int exitCode = 127;
+	foreach (linker; linkers) {
+		argv[0] = linker;
+		exitCode = fp.os.runProcess(fp.dynarray.slice(argv));
+		if (exitCode != 127) break;
+	}
+	if (exitCode != 0)
+		return failDriver(outcome, "host linker failed linking external objects/libraries");
+	outcome.ok = true;
+	return outcome;
+}
+
+private bool pushPrefixedLinkerArg(ref fp.dynarray.DynamicArray!(fp.string.String) ownedArgs, ref fp.dynarray.DynamicArray!(const(char)[]) argv, const(char)[] prefix, const(char)[] value) {
+	const joined = fp.string.joined(prefix, value);
+	if (joined.isNull) return false;
+	auto owned = cast(fp.string.String) joined.get;
+	if (!fp.dynarray.pushBack(ownedArgs, owned)) {
+		fp.string.free(owned);
+		return false;
+	}
+	return fp.dynarray.pushBack(argv, fp.string.slice(ownedArgs[fp.dynarray.size(ownedArgs) - 1]));
+}
+
+private bool emitMakeDependencies(ref CompileResult outcome, const(char)[] sourcePath, const(creek.preprocess.IncludedDep)[] deps, ref const CompileOptions options) {
+	fp.string.String targetOwned;
+	scope(exit) fp.string.free(targetOwned);
+	const(char)[] target = options.depTarget;
+	if (target.length == 0) {
+		if (options.outputPath.length > 0 && !options.depsOnly) {
+			target = options.outputPath;
+		} else {
+			targetOwned = defaultOutputPath(sourcePath, ActionKind.compileObject);
+			target = fp.string.slice(targetOwned);
+		}
+	}
+	fp.string.String rule;
+	scope(exit) fp.string.free(rule);
+	if (!fp.string.append(rule, target, ": ", sourcePath))
+		return failDriver(outcome, "out of memory formatting Make dependency rule").ok;
+	foreach (ref dep; deps) {
+		if (!fp.string.append(rule, " \\\n  ", fp.string.slice(dep.path)))
+			return failDriver(outcome, "out of memory formatting Make dependency rule").ok;
+	}
+	if (!fp.string.concatenate(rule, "\n"))
+		return failDriver(outcome, "out of memory formatting Make dependency rule").ok;
+	if (options.depPhony) {
+		foreach (ref dep; deps) {
+			if (!fp.string.append(rule, "\n", fp.string.slice(dep.path), ":\n"))
+				return failDriver(outcome, "out of memory formatting phony Make targets").ok;
+		}
+	}
+	if (options.depFilePath.length > 0) {
+		if (!fp.io.writeFile(options.depFilePath, fp.string.slice(rule))) {
+			cast(void) failDriver(outcome, "cannot write Make dependency file (`-MF`)");
+			return false;
+		}
+		return true;
+	}
+	if (options.depsOnly) {
+		outcome.outputText = rule;
+		rule = fp.string.String.init;
+		return true;
+	}
+	fp.string.String defaultDepPath;
+	scope(exit) fp.string.free(defaultDepPath);
+	const stemBase = options.outputPath.length > 0 ? options.outputPath : sourcePath;
+	size_t dot = stemBase.length;
+	while (dot > 0 && stemBase[dot - 1] != '.' && stemBase[dot - 1] != '/') --dot;
+	const stem = (dot > 0 && stemBase[dot - 1] == '.') ? stemBase[0 .. dot - 1] : stemBase;
+	if (!fp.string.append(defaultDepPath, stem, ".d") || !fp.io.writeFile(fp.string.slice(defaultDepPath), fp.string.slice(rule))) {
+		cast(void) failDriver(outcome, "cannot write default `.d` dependency file (`-MD`)");
+		return false;
+	}
+	return true;
+}
+
+private CompileResult executeDoirUnittests(ref CompileResult outcome, ref doir.query.QueryEngine engine, ref doir.core.strings.Strings strings, ecrs.registry.EntityId rootEntity, const(creek.emit_state.UnittestRecord)[] tests, const(char)[] sourcePath, const(char)[] source, ref const CompileOptions options, ComptimeSettings comptime, doir.build.Build* sharedBuild) @trusted {
 	immutable subjectFile = attachSubjectFile(engine, strings, rootEntity, sourcePath, source);
 	if (subjectFile == ecrs.registry.invalidEntity)
 		return failDriver(outcome, "out of memory registering DOIR test subject file");
@@ -633,33 +1023,41 @@ private CompileResult executeDoirUnittests(ref CompileResult outcome, ref doir.q
 	if (preludeDir.length == 0)
 		return failDriver(outcome, "cannot locate DOIR prelude (`builtin.doir`); pass `--doir-prelude <dir>` or set `$DOIR_PRELUDE`");
 
-	doir.build.Build build;
-	scope(exit) doir.build.free(build);
-	build.comptime.host = options.comptimeHost;
+	doir.build.Build localBuild;
+	scope(exit) if (sharedBuild is null) doir.build.free(localBuild);
+	auto build = sharedBuild !is null ? sharedBuild : &localBuild;
+	build.comptime.host = comptime.host;
 
 	auto normalizedPrelude = ensureTrailingSlash(preludeDir);
 	scope(exit) fp.string.free(normalizedPrelude);
-	const prelude = doir.build.Prelude(fp.string.slice(normalizedPrelude), options.doirModuleRoot, null, null);
-	if (!doir.build.openCommitted(build, engine, strings, prelude, subjectFile, doir.build.Role.program))
-		return failDriver(outcome, "out of memory opening DOIR test build");
+	if (sharedBuild !is null) {
+		if (!doir.build.bindSharedBaseSubject(*build, subjectFile, doir.build.Role.program))
+			return failDriver(outcome, "out of memory binding DOIR test subject");
+	} else {
+		const prelude = doir.build.Prelude(fp.string.slice(normalizedPrelude), options.doirModuleRoot, null, null);
+		if (!doir.build.openCommitted(*build, engine, strings, prelude, subjectFile, doir.build.Role.program))
+			return failDriver(outcome, "out of memory opening DOIR test build");
+	}
+	applyComptimeSettings(*build, comptime);
 	build.semantics.evaluation.requireEntryTerminator = false;
 
-	immutable status = doir.build.evaluateForJit(build);
+	immutable status = doir.build.evaluateForJit(*build);
 	if (status != doir.build.Outcome.built)
-		return failDoirDiagnostics(outcome, build, status);
+		return failDoirDiagnostics(outcome, *build, status);
 
-	return runJitUnittestCases(outcome, build, tests, fp.string.slice(normalizedPrelude), options.comptimeHost);
+	return runJitUnittestCases(outcome, *build, tests, fp.string.slice(normalizedPrelude), comptime.host);
 }
 
 private CompileResult runJitUnittestCases(ref CompileResult outcome, ref doir.build.Build build, const(creek.emit_state.UnittestRecord)[] tests, const(char)[] normalizedPrelude, doir.core.comptime.ComptimeHost comptimeHost) @trusted {
 	auto jit = doir.core.jit.create(build.semantics.evaluation);
 	scope(exit) doir.core.jit.free(jit);
 	doir.core.jit_native.NativeJitContext nativeContext;
-	ecrs.registry.EntityId targetRoot = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId targetRoot = build.comptime.defaultNativeTarget;
 	immutable wantMizu = comptimeHost == doir.core.comptime.ComptimeHost.mizu;
 	if (!wantMizu && doir.core.jit_native.supported) {
 		const diskCache = doir.module_cache.backendDiskCache(&build.moduleCache);
-		if (doir.core.jit_native.ensureDefaultComptimeTarget(build.semantics.evaluation, normalizedPrelude, &diskCache, targetRoot)) {
+		if (targetRoot != ecrs.registry.invalidEntity
+			|| doir.core.jit_native.ensureDefaultComptimeTarget(build.semantics.evaluation, normalizedPrelude, &diskCache, targetRoot)) {
 			nativeContext = doir.core.jit_native.NativeJitContext(&build.semantics.evaluation, targetRoot);
 			cast(void) doir.core.jit.setNativeEngine(jit, doir.core.jit_native.nativeEngine(), &nativeContext);
 		}
@@ -737,33 +1135,55 @@ private CompileResult finishTextAction(ref CompileResult outcome, const(char)[] 
 	return outcome;
 }
 
-private CompileResult failSyntax(ref CompileResult outcome, ref const ecrs.context.Context store, const(char)[] sourcePath, const(char)[] preprocessedText, ref const parse.vm.ParseIntoResult parsed) @trusted {
-	size_t errorOffset = 0;
+private CompileResult failSyntax(ref CompileResult outcome, ref const ecrs.context.Context store, ecrs.registry.EntityId unitEntity, const(char)[] sourcePath, const(char)[] preprocessedText, ref const parse.vm.ParseIntoResult parsed) @trusted {
+	size_t errorStart = 0;
+	size_t errorEnd = 0;
+	const(char)[] code = null;
 	const(char)[] detail = "unexpected token";
+	const(char)[] fixTitle = null;
 	if (parsed.root != ecrs.registry.invalidEntity) {
 		if (const diagList = ecrs.context.findComponent!(parse.cst.DocumentDiagnostics)(store, parsed.root)) {
 			const ids = fp.dynarray.slice(diagList.related);
 			if (ids.length > 0) {
 				if (const info = ecrs.context.findComponent!(parse.cst.DiagnosticInfo)(store, ids[0])) {
-					errorOffset = info.startByte;
-					if (fp.string.size(info.message) > 0)
-						detail = fp.string.slice(info.message);
+					errorStart = info.startByte;
+					errorEnd = info.endByte;
+					if (fp.string.size(info.code) > 0) code = fp.string.slice(info.code);
+					if (fp.string.size(info.message) > 0) detail = fp.string.slice(info.message);
+					const fixes = fp.dynarray.slice(info.fixes);
+					if (fixes.length > 0 && fp.string.size(fixes[0].title) > 0)
+						fixTitle = fp.string.slice(fixes[0].title);
 				}
 			}
 		}
 	}
-	immutable location = diagnose.lineColumn(preprocessedText, errorOffset);
+	fp.string.String headline;
+	scope(exit) fp.string.free(headline);
+	if (code.length > 0)
+		cast(void) fp.string.append(headline, "syntax error [", code, "]: ", detail);
+	else
+		cast(void) fp.string.append(headline, "syntax error: ", detail);
+	fp.string.String note;
+	scope(exit) fp.string.free(note);
+	if (fixTitle.length > 0)
+		cast(void) fp.string.append(note, "fix-it: ", fixTitle);
+	fp.string.String rendered;
+	scope(exit) fp.string.free(rendered);
+	if (creek.emit_state.renderLocatedDiagnostic(store, unitEntity, errorStart, errorEnd, sourcePath, preprocessedText, diagnose.Kind.error, fp.string.slice(headline), fp.string.slice(note), rendered))
+		return failDriver(outcome, fp.string.slice(rendered));
+	immutable location = diagnose.lineColumn(preprocessedText, errorStart);
 	fp.string.String message;
 	scope(exit) fp.string.free(message);
 	cast(void) fp.string.append(message, sourcePath, ":");
 	cast(void) fp.string.numbers.appendUnsigned(message, location.line);
 	cast(void) fp.string.concatenate(message, ":");
 	cast(void) fp.string.numbers.appendUnsigned(message, location.column);
-	cast(void) fp.string.append(message, ": syntax error: ", detail);
+	cast(void) fp.string.append(message, ": ", fp.string.slice(headline));
+	if (fp.string.size(note) > 0) cast(void) fp.string.append(message, "\n", fp.string.slice(note));
 	return failDriver(outcome, fp.string.slice(message));
 }
 
-private CompileResult failDoirDiagnostics(ref CompileResult outcome, ref const doir.build.Build build, doir.build.Outcome status) {
+private CompileResult failDoirDiagnostics(ref CompileResult outcome, ref doir.build.Build build, doir.build.Outcome status) @trusted {
 	fp.string.String message;
 	scope(exit) fp.string.free(message);
 	if (status == doir.build.Outcome.refused)
@@ -776,6 +1196,16 @@ private CompileResult failDoirDiagnostics(ref CompileResult outcome, ref const d
 		return failDriver(outcome, "DOIR could not read prelude files");
 	foreach (ref diagnostic; fp.dynarray.slice(build.semantics.evaluation.diagnostics)) {
 		if (fp.string.size(message) > 0) cast(void) fp.string.concatenate(message, "\n");
+		if (build.semantics.evaluation.store !is null && diagnostic.subject != ecrs.registry.invalidEntity) {
+			const located = doir.engine.locations.locate(*build.semantics.evaluation.store, diagnostic.subject);
+			if (!located.isNull && located.get.file.length > 0) {
+				cast(void) fp.string.append(message, located.get.file, ":");
+				cast(void) fp.string.numbers.appendUnsigned(message, located.get.start.line);
+				cast(void) fp.string.concatenate(message, ":");
+				cast(void) fp.string.numbers.appendUnsigned(message, located.get.start.column);
+				cast(void) fp.string.concatenate(message, ": ");
+			}
+		}
 		cast(void) fp.string.append(message, "doir: ", fp.string.slice(diagnostic.message));
 		const hint = fp.string.slice(diagnostic.hint);
 		if (hint.length > 0) cast(void) fp.string.append(message, " (hint: ", hint, ")");
@@ -786,6 +1216,8 @@ private CompileResult failDoirDiagnostics(ref CompileResult outcome, ref const d
 }
 
 private fp.string.String defaultOutputPath(const(char)[] sourcePath, ActionKind action) {
+	if (action == ActionKind.compileShared)
+		return fp.string.clone("liba.so").get(fp.string.String.init);
 	if (action != ActionKind.compileObject)
 		return fp.string.clone("a.out").get(fp.string.String.init);
 	size_t slash = sourcePath.length;
