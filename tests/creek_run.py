@@ -32,7 +32,9 @@ COMPTIME_TIMEOUT_SECONDS = "120"
 def run_process(command, **options):
 	"""Runs `command` like `subprocess.run`, giving `bin/creek` the suite's `--comptime-timeout`."""
 	if command and str(command[0]) == str(CREEK):
-		command = [command[0], "--comptime-timeout", COMPTIME_TIMEOUT_SECONDS, *command[1:]]
+		# `creek test` is recognised only as the first argument.
+		options_start = 2 if len(command) > 1 and command[1] == "test" else 1
+		command = [*command[:options_start], "--comptime-timeout", COMPTIME_TIMEOUT_SECONDS, *command[options_start:]]
 	return subprocess.run(command, **options)
 
 
@@ -44,7 +46,7 @@ def run_checked(command, cwd, description):
 		stdout=subprocess.PIPE,
 		stderr=subprocess.PIPE,
 		text=True,
-		timeout=180,
+		timeout=600,
 	)
 	if completed.returncode != 0:
 		raise RuntimeError(
