@@ -1891,6 +1891,28 @@ def test_phase3_multi_target_and_alias(work_dir, cache_dir):
 				raise RuntimeError(f"missing expected symbol `{needed}` in phase3_alias_used.o; nm=\n{nm_out}")
 
 
+def test_stage0_c11_sanitized(work_dir):
+	"""Builds the Creek subset DOIR v2 is written in through `--target=c11`, with no warnings and no AddressSanitizer or UndefinedBehaviorSanitizer reports."""
+	clang = shutil.which("clang")
+	if clang is None:
+		print("creek_run: creek/stage0_c11_sanitized: skipped, no clang", flush=True)
+		return
+	c11_dir = work_dir / "stage0_c11"
+	c11_dir.mkdir(parents=True, exist_ok=True)
+	flags = ["-std=c11", "-O2", "-g", "-Wall", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
+	# `errno_bridge` and `phase4_simd_distinct_stdlib` hold weak functions their module keeps to itself; `error_propagation_and_chaining` is the largest program here.
+	for name in ("stage0_smoke", "stage0_arithmetic", "errno_bridge", "phase4_simd_distinct_stdlib", "error_propagation_and_chaining"):
+		source = TESTS_DIR / "creek" / f"{name}.ck"
+		generated = c11_dir / f"{name}.c"
+		binary = c11_dir / name
+		run_checked([str(CREEK), "--target=c11", str(source), "-o", str(generated)], c11_dir, f"compile {name}.ck --target=c11")
+		run_checked([clang, *flags, str(generated), "-o", str(binary), "-lm", "-lpthread"], c11_dir, f"compile {name}.c with sanitizers")
+		output = run_checked([str(binary)], c11_dir, f"run {name} with sanitizers").stdout
+		expected = "\n".join(parse_directives(source)["expect"])
+		if output.strip() != expected.strip():
+			raise RuntimeError(f"{name} through C11: got {output!r}, expected {expected!r}")
+
+
 def collect_cases():
 	"""Builds the ordered list of `(label, callable)` test cases discovered from `tests/`."""
 	cases = []
@@ -1919,6 +1941,7 @@ def collect_cases():
 	cases.append(("creek/cxx_abi_interop_v2", lambda work_dir, cache_dir: test_cxx_abi_interop_v2(work_dir, cache_dir)))
 	cases.append(("creek/phase3_abi_comdat_and_cxx_closure", lambda work_dir, cache_dir: test_phase3_abi_comdat_and_cxx_closure(work_dir, cache_dir)))
 	cases.append(("creek/phase3_multi_target_and_alias", lambda work_dir, cache_dir: test_phase3_multi_target_and_alias(work_dir, cache_dir)))
+	cases.append(("creek/stage0_c11_sanitized", lambda work_dir, _cache_dir: test_stage0_c11_sanitized(work_dir)))
 	cases.append(("creek/cxx_unwind_defer", lambda work_dir, cache_dir: test_cxx_unwind_defer(work_dir, cache_dir)))
 	cases.append(("creek/raii_static_warnings", lambda work_dir, cache_dir: test_raii_static_warnings(work_dir, cache_dir)))
 	cases.append(("creek/errno_in_defer_warnings", lambda work_dir, cache_dir: test_errno_in_defer_warnings(work_dir, cache_dir)))
